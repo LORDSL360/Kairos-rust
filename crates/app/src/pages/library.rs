@@ -338,8 +338,7 @@ impl Here {
         if let Some((path, name)) = &mut self.rename {
             ui.modal(&mut open, ModalOptions::default(), |ui| {
                 ui.text(Text::new(t("clips.rename")).size(17.0).semi());
-                let f = TextField::new(name).max(60).show(ui);
-                if !f.focused && f.rect.is_empty() { ui.focus(f.id); }
+                let f = TextField::new(name).max(60).ready().show(ui);
                 let fine = kairos_core::names::typed(name).is_some();
                 ui.row(lay().gap(10.0).justify(Justify::End).pads(0.0, 6.0, 0.0, 0.0), |ui| {
                     if ui.button(&t("clips.cancel")).clicked { done = Some(None); }

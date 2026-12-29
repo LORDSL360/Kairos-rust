@@ -228,7 +228,7 @@ fn progress(ui: &mut Ui, st: &mut EditorState) {
     ui.col(lay().align(Align::Center).gap(8.), |ui| match &st.export.now {
         Now::Closed => {}
         Now::Done(f, replaced) => {
-            ui.stack(lay().size(124., 124.), |ui| { ui.progress_ring(1., 124.); ui.row(lay().over().center(), |ui| { ui.icon("check", 42., accent); }); });
+            ui.stack(lay().size(124., 124.), |ui| { let bg = ui.theme.accent_soft; ui.col(lay().over().radius(62.).bg(bg), |_| {}); ui.row(lay().over().center(), |ui| { ui.icon("check", 42., accent); }); });
             ui.space(6.);
             title(ui, &t("editor.savedTitle"));
             note(ui, ltr(&f.file_name().unwrap_or_default().to_string_lossy()));
@@ -251,7 +251,6 @@ fn progress(ui: &mut Ui, st: &mut EditorState) {
             let (k, left, by) = match now { Now::Writing(e) => (e.progress(), e.left(), e.encoder()), _ => (shown.unwrap_or(0.), shown.map(|_| 42.), if shown.is_some() { "NVIDIA NVENC".into() } else { String::new() }) };
             ui.stack(lay().size(124., 124.), |ui| {
                 if k > 0. || shown.is_some() { ui.progress_ring(k, 124.); } else { ui.row(lay().over().center(), |ui| { ui.spinner(44., accent); }); }
-                if k > 0. { ui.row(lay().over().center(), |ui| { ui.text(Text::new(format!("{}%", (k * 100.).floor())).size(27.).semi().ltr()); }); }
             });
             ui.space(6.);
             title(ui, &t("editor.savingTitle"));

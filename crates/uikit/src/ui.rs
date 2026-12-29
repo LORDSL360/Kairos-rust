@@ -122,6 +122,9 @@ pub struct Ui {
     wish: Option<Cursor>,
     /// The last frame a menu had a line lit: Enter and Space are that line's, not the focused widget's under it.
     pub(crate) menu_lit: Option<u64>,
+    /// The menu or popup open in the last frame, and the one written so far: Escape and the tooltips are not the page's under it.
+    pub(crate) floats: (Option<Id>, Option<Id>),
+    pub(crate) in_float: u32,
     pub(crate) scale: f32,
     pub(crate) size: Vec2,
     pub(crate) pos: Vec2,
@@ -162,7 +165,7 @@ impl Ui {
             theme, rtl: kairos_core::text::rtl(), f: crate::gpu::factory()?, fonts: Fonts::new()?, glyphs: HashMap::new(), thumbs: Thumbs::new(waker.clone()), assets: HashMap::new(),
             tree: Tree::default(), prev: Tree::default(), seen: HashMap::new(), counts: HashMap::new(), cur: NONE, off: false,
             state: HashMap::new(), anims: HashMap::new(), springs: HashMap::new(), scrolls: HashMap::new(), deps: vec![], rows: vec![],
-            now: 0.0, dt: 0.0, frame: 0, moving: false, again: false, wake_in: None, wish: None, menu_lit: None, scale: 1.0, size: Vec2::ZERO,
+            now: 0.0, dt: 0.0, frame: 0, moving: false, again: false, wake_in: None, wish: None, menu_lit: None, floats: (None, None), in_float: 0, scale: 1.0, size: Vec2::ZERO,
             pos: vec2(-1.0, -1.0), inside: false, hot: vec![], press: None, acts: Acts::default(), mods: Mods::NONE, last_click: (-9.0, Vec2::ZERO, Id(0)),
             focus: None, focus_shown: false, focus_ask: None, show_focus: false, tip: None, tip_since: (Id(0), 0.0), drag: None, files_over: false, files: None, files_out: None,
             toasts: vec![], toast_next: 1, toast_hit: None, caret: None, ime: None, cmds: vec![], win: WinState::default(), waker, d3d: None, device_epoch: 0, settled: false, was_moving: false,
@@ -183,6 +186,7 @@ impl Ui {
         self.move_focus();
         for pass in 0..5 {
             self.moving = false;
+            self.floats = (self.floats.1.take(), None);
             self.wake_in = None;
             self.wish = None;
             self.caret = None;
@@ -457,11 +461,15 @@ impl Ui {
     }
     /// Gives a widget the keyboard.
     pub fn focus(&mut self, id: Id) { self.focus_ask = Some(id); }
+    /// Whether a widget of this name was there in the last frame.
+    pub(crate) fn was_there(&self, id: Id) -> bool { self.seen.contains_key(&id) }
     pub fn unfocus(&mut self) { self.focus = None; }
     /// Whether a text field has the keyboard (a page's plain-letter shortcuts wait then).
     pub fn typing(&self) -> bool { self.focus.and_then(|f| self.seen.get(&f)).is_some_and(|&i| self.prev.nodes[i as usize].sense.any(Sense::TEXT)) }
     /// A key pressed since the last frame, with exactly these modifiers; taken, so nobody else sees it.
-    pub fn take_key(&mut self, vk: u16, mods: Mods) -> bool {
+    pub fn take_key(&mut self, vk: u16, mods: Mods) -> bool { !(vk == vk::ESCAPE && self.floats.0.is_some() && self.in_float == 0) && self.take_key_first(vk, mods) }
+    /// The open menu's own: a page under it asks before it, and must not get its Escape.
+    pub(crate) fn take_key_first(&mut self, vk: u16, mods: Mods) -> bool {
         match self.acts.keys.iter().position(|k| k.vk == vk && k.mods == mods) { Some(i) => { self.acts.keys.remove(i); true } None => false }
     }
     /// A shortcut of a page: `take_key`, but a plain one waits while a text field has the keyboard.
@@ -733,7 +741,8 @@ impl Ui {
 
     /// Words beside a widget the pointer rests on.
     pub fn tip(&mut self, r: &Response, words: impl Into<String>) {
-        if !r.hovered || r.down || self.press.is_some() { if self.tip_since.0 == r.id && !r.hovered { self.tip_since = (Id(0), 0.0); } return; }
+        let under = self.in_float == 0 && self.floats.0.is_some();
+        if under || !r.hovered || r.down || self.press.is_some() { if self.tip_since.0 == r.id && (under || !r.hovered) { self.tip_since = (Id(0), 0.0); } return; }
         if self.tip_since.0 != r.id {
             // Going from one to the next while one shows, the next is there at once.
             let warm = self.tip_since.0 != Id(0) && self.now - self.tip_since.1 > TIP;

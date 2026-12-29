@@ -121,9 +121,13 @@ fn take(next: &mut dyn FnMut(&mut Vec<f32>) -> Result<bool, Failure>, length: f6
 /// The track's stretches of speech; a game's own characters are told from its players.
 fn pieces(source: &Source, s: Sound, note: &mut dyn FnMut(String)) -> Vec<Piece> {
     let regions = captions::regions(&s.chances, CHUNK as f64 / RATE as f64);
+    // The detector hears shapes, not loudness: hiss far under the voice of the same track is nobody, and a model would make words of it.
+    let loud: Vec<f32> = s.samples.chunks(CHUNK).map(|c| (c.iter().map(|&v| (v as f32).powi(2)).sum::<f32>() / c.len() as f32).sqrt()).collect();
+    let floor = (loud.iter().copied().fold(0.0, f32::max) / 60.0).max(8.0);
     captions::pieces(&regions).into_iter().filter_map(|(from, to)| {
         let at = |t: f64| ((t * RATE as f64).round() as usize).min(s.samples.len());
         let sound = s.samples.get(at(from)..at(to)).filter(|p| p.len() >= RATE / 4)?;
+        if !loud.get(at(from) / CHUNK..at(to).div_ceil(CHUNK).min(loud.len())).is_some_and(|l| l.iter().any(|&v| v > floor)) { return None; }
         let mut p = Piece { source: source.key(), log: source.log_name(), start: from, sound: sound.to_vec() };
         if let Some(h) = &s.high && p.seconds() < captions::CHARACTER_SECONDS {
             let share = h.share(from, to);

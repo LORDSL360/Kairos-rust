@@ -125,7 +125,7 @@ impl Library {
             let stem = f.path.file_stem().unwrap_or_default().to_string_lossy();
             let camera = if owned.is_empty() || f.kind == Kind::Picture { None } else { owned.get(&key(&camera_of(&f.path))).cloned() };
             Some(Item {
-                title: names::split(&stem).map_or(&*stem, |s| s.0).into(), game: game_of(root, &f.path), time: f.time, size: f.size, kind: f.kind,
+                title: names::title(&stem), game: game_of(root, &f.path), time: f.time, size: f.size, kind: f.kind,
                 seconds: self.lengths.get(&k).filter(|l| l.size == f.size && l.time == f.time).map(|l| l.seconds),
                 starred: kept.contains_key(&k), marks: marks.remove(&k).unwrap_or_default(), camera, local: f.local, path: f.path,
             })

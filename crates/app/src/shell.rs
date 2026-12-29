@@ -262,7 +262,12 @@ impl Shell {
                         if r.clicked { to = Some(id); }
                     });
                 });
-                if let Some(to) = to { self.go(to); }
+                match to {
+                    // The page itself again, from whatever was open in it.
+                    Some(to) if to == self.page => if to == PageId::Gaming { self.pages[to as usize].closed(&mut self.ctx); self.pages[to as usize].opened(&mut self.ctx); }
+                    Some(to) => self.go(to),
+                    None => {}
+                }
             });
             ui.col(lay().pad_xy(3.0, 0.0), |ui| share::foot(ui, &mut self.ctx, icons_only));
         });

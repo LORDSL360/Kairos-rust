@@ -311,17 +311,20 @@ pub fn panel(ui: &mut Ui, st: &mut EditorState) {
     if let Some(j) = &mut st.captions.looking { match j.take() { Some(m) => { st.captions.missing = Some(m); st.captions.looking = None; } None if j.over() => { st.captions.missing = Some((vec![], 0)); st.captions.looking = None; } None => {} } }
     ui.col(lay().gap(12.0), |ui| {
         if busy(st) { return progress(ui, st); }
-        ui.row(lay().gap(10.0), |ui| {
-            ui.text_in(Text::new(t("editor.captions.language")).size(12.5).muted(), lay().grow());
+        let wide = st.captions.open;
+        let mut language = |ui: &mut Ui| {
             let mut now = spoken(st);
             let mut all = vec![(rules::AUTO, t("editor.captions.languageAuto"))];
             all.extend(LANGUAGES.iter().map(|l| (rules::language(l.code.split('-').next().unwrap_or("")), l.name.to_string())));
-            if Dropdown::new(&mut now, &all).width(214.0).show(ui).changed {
+            if { let d = Dropdown::new(&mut now, &all); if wide { d.width(214.0) } else { d } }.show(ui).changed {
                 st.captions.language = Some(now);
                 (st.captions.missing, st.captions.looking) = (None, None);
                 if !st.demo { engine::remember_language(now); }
             }
-        });
+        };
+        let name = Text::new(t("editor.captions.language")).size(12.5).muted();
+        // The editor's side pane is too narrow for both in one line.
+        if wide { ui.row(lay().gap(10.0), |ui| { ui.text_in(name, lay().grow()); language(ui); }); } else { ui.col(lay().gap(6.0), |ui| { ui.text(name); language(ui); }); }
         ui.col(lay().gap(7.0), |ui| { ui.text(Text::new(t("editor.captions.sourcesTip")).size(12.5).muted().wrap()); chips(ui, st, &voices); });
         let (missing, here) = st.captions.missing.clone().unwrap_or_default();
         let known = st.captions.missing.is_some();

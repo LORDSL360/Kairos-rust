@@ -9,7 +9,7 @@ use kairos_core::text::t;
 /// A place to type: one line, or several that grow. Selection, clipboard, undo, the input methods of Windows, and both
 /// directions in one line. `Response::changed` while typing, `entered` on Enter.
 pub struct TextField<'a> {
-    v: &'a mut String, hint: &'a str, icon: Option<&'a str>, w: Option<f32>, h: f32, rows: Option<(u32, u32)>, secret: bool, ltr: bool, most: usize, number: bool, on: bool, clear: bool, bare: bool, size: f32, name: &'a str,
+    v: &'a mut String, hint: &'a str, icon: Option<&'a str>, w: Option<f32>, h: f32, rows: Option<(u32, u32)>, secret: bool, ltr: bool, most: usize, number: bool, on: bool, clear: bool, bare: bool, size: f32, name: &'a str, ready: bool,
 }
 #[derive(Default)]
 struct Edit { caret: usize, anchor: usize, undo: Vec<(String, usize)>, redo: Vec<(String, usize)>, typing: bool, off: Vec2, blink: f64, clicks: (f64, u32), want_x: Option<f32>, tall: f32, ask: Option<(usize, usize)> }
@@ -48,11 +48,13 @@ fn from16(s: &str, at: u32) -> usize { let mut n = 0; for (i, c) in s.char_indic
 
 impl<'a> TextField<'a> {
     pub fn new(v: &'a mut String) -> TextField<'a> {
-        TextField { v, hint: "", icon: None, w: None, h: 36.0, rows: None, secret: false, ltr: false, most: 0, number: false, on: true, clear: false, bare: false, size: 13.0, name: "" }
+        TextField { v, hint: "", icon: None, w: None, h: 36.0, rows: None, secret: false, ltr: false, most: 0, number: false, on: true, clear: false, bare: false, size: 13.0, name: "", ready: false }
     }
     /// Quiet words while it is empty.
     pub fn hint(mut self, s: &'a str) -> Self { self.hint = s; self }
     pub fn icon(mut self, name: &'a str) -> Self { self.icon = Some(name); self }
+    /// Has the keyboard as soon as it shows, with its words selected (a list's search, a name to change).
+    pub fn ready(mut self) -> Self { self.ready = true; self }
     /// A magnifier, and a cross that empties it.
     pub fn search(mut self) -> Self { self.icon = Some("magnifying-glass"); self.clear = true; self }
     pub fn width(mut self, px: f32) -> Self { self.w = Some(px); self }
@@ -81,6 +83,7 @@ impl<'a> TextField<'a> {
     }
     fn draw(mut self, ui: &mut Ui, id: Id) -> Response {
         let sense = Sense::CLICK | Sense::DRAG | Sense::FOCUS | Sense::TEXT;
+        if self.ready && !ui.was_there(id) { ui.focus(id); select(ui, id, 0, self.v.len()); }
         let mut r = ui.respond(id, sense);
         let mut e: Edit = ui.take(id);
         let before = self.v.clone();
@@ -103,7 +106,7 @@ impl<'a> TextField<'a> {
             match &ime { Some((c, _)) => { let i = at(e.caret); (format!("{}{}{}", &base[..i], c, &base[i..]), i, i) } None => (base, at(e.anchor), at(e.caret)) }
         };
         let inner_w = (r.rect.w - pad_s - pad_e).max(1.0);
-        let style = |s: String| { let mut t = Text::new(s).size(self.size); if multi { t = t.wrap(); } if self.ltr || self.number { t = t.ltr(); } t };
+        let style = |s: String| { let mut t = Text::new(s).size(self.size).raw(); if multi { t = t.wrap(); } if self.ltr || self.number { t = t.ltr(); } t };
         let lay_out = |ui: &mut Ui, s: String| -> LaidRef { ui.fonts.lay(&style(s), if multi { inner_w } else { f32::INFINITY }, rtl) };
         let (s, _, _) = shown(self.v, &e);
         let mut l = lay_out(ui, s.clone());

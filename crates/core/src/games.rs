@@ -20,6 +20,7 @@ const NOT_GAMES: &[&str] = &[
     "systemsettings", "applicationframehost", "shellexperiencehost", "searchui", "searchhost", "lockapp", "textinputhost",
     "chrome", "msedge", "firefox", "brave", "opera", "opera_gx", "vivaldi", "arc", "discord", "obs64", "vlc", "mpc-hc64", "mpc-be64",
     "potplayermini64", "wmplayer", "microsoft.media.player", "mpv", "powerpnt", "wwahost", "msedgewebview2", "netflix", "video.ui", "plex", "kodi",
+    "pickerhost", "consent", "credentialuibroker", "powershell", "powershell_ise", "pwsh", "cmd", "conhost", "windowsterminal", "openconsole", "mintty",
     "startmenuexperiencehost", "screenclippinghost", "snippingtool", "claude", "code", "cursor", "slack", "ms-teams", "teams", "whatsapp",
     "telegram", "spotify", "notion", "zoom", "epicgameslauncher", "riotclientservices", "riotclientux", "riotclientuxrender", "leagueclient",
     "leagueclientux", "leagueclientuxrender", "launcher", "socialclubhelper", "bsglauncher", "rsi launcher", "ffxivboot", "ffxivboot64",

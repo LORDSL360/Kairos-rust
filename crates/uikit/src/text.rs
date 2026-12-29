@@ -31,10 +31,11 @@ pub struct Text<'a> {
     pub(crate) underline: bool,
     pub(crate) line_h: f32,
     pub(crate) muted: bool,
+    pub(crate) raw: bool,
 }
 impl<'a> Text<'a> {
     pub fn new(s: impl Into<Cow<'a, str>>) -> Text<'a> {
-        Text { s: s.into(), size: 13.0, weight: Weight::Regular, font: Font::Ui, color: None, lines: 1, align: TextAlign::Start, ltr: false, underline: false, line_h: 0.0, muted: false }
+        Text { s: s.into(), size: 13.0, weight: Weight::Regular, font: Font::Ui, color: None, lines: 1, align: TextAlign::Start, ltr: false, underline: false, line_h: 0.0, muted: false, raw: false }
     }
     pub fn size(mut self, px: f32) -> Self { self.size = px; self }
     pub fn weight(mut self, w: Weight) -> Self { self.weight = w; self }
@@ -54,6 +55,8 @@ impl<'a> Text<'a> {
     pub fn center(self) -> Self { self.align(TextAlign::Center) }
     /// Left-to-right order whatever it holds (a path, a combo, "2560×1440"); it still sits at the layout's start.
     pub fn ltr(mut self) -> Self { self.ltr = true; self }
+    /// Exactly these characters: a field finds the caret by them.
+    pub(crate) fn raw(mut self) -> Self { self.raw = true; self }
     pub fn underline(mut self) -> Self { self.underline = true; self }
     /// The height of a line (1.5 times the size otherwise).
     pub fn line_height(mut self, px: f32) -> Self { self.line_h = px; self }
@@ -68,6 +71,24 @@ fn rtl_letter(c: char) -> bool { let c = c as u32; (arabic(c) && !matches!(c, 0x
 /// Whether a text reads right to left: by its first letter, except that in a right-to-left window any Arabic decides.
 pub(crate) fn reads_rtl(s: &str, ui_rtl: bool) -> bool {
     if ui_rtl { s.chars().any(rtl_letter) } else { s.chars().find(|c| c.is_alphabetic()).is_some_and(rtl_letter) }
+}
+
+/// In a line that reads right to left "651 MB" would stand as "MB 651": a mark before the number keeps it and its unit in order.
+fn units(s: &str) -> Cow<'_, str> {
+    const LRM: char = '\u{200E}';
+    let mut out = String::new();
+    let (mut kept, mut before) = (0, ' ');
+    let mut it = s.char_indices().peekable();
+    while let Some((i, c)) = it.next() {
+        if !c.is_ascii_digit() || before.is_ascii_alphanumeric() || matches!(before, LRM | '\u{2066}') { before = c; continue; }
+        before = c;
+        while let Some(&(_, d)) = it.peek() { if d.is_ascii_digit() || matches!(d, '.' | ',') { before = d; it.next(); } else { break; } }
+        let rest = &s[it.peek().map_or(s.len(), |n| n.0)..];
+        if rest.strip_prefix([' ', '\u{A0}']).unwrap_or(rest).starts_with(|c: char| c.is_ascii_alphabetic()) { out.push_str(&s[kept..i]); out.push(LRM); kept = i; }
+    }
+    if kept == 0 && out.is_empty() { return s.into(); }
+    out.push_str(&s[kept..]);
+    out.into()
 }
 
 /// A laid out text. Its picture starts at `0,0`; aligned inside the width it was laid out for.
@@ -120,10 +141,11 @@ impl Fonts {
     pub fn lay(&mut self, t: &Text, width: f32, rtl: bool) -> LaidRef {
         let one = !width.is_finite();
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        (&t.s, t.size.to_bits(), t.weight, t.font, t.lines, t.align, t.ltr, t.underline, t.line_h.to_bits(), rtl, if one { u32::MAX } else { width.to_bits() }).hash(&mut h);
+        (&t.s, t.size.to_bits(), t.weight, t.font, t.lines, t.align, t.ltr, t.underline, t.line_h.to_bits(), t.raw, rtl, if one { u32::MAX } else { width.to_bits() }).hash(&mut h);
         let key = h.finish();
         if let Some(k) = self.kept.get_mut(&key) { k.used = self.tick; return k.laid.clone(); }
-        let wide: Vec<u16> = t.s.encode_utf16().collect();
+        let s = if t.raw || t.ltr || !reads_rtl(&t.s, rtl) { Cow::Borrowed(&*t.s) } else { units(&t.s) };
+        let wide: Vec<u16> = s.encode_utf16().collect();
         let laid = Rc::new(self.build(t, &wide, width, rtl).or_else(|_| self.build(t, &[], width, rtl)).expect("DirectWrite lays out an empty text"));
         self.kept.insert(key, Kept { laid: laid.clone(), used: self.tick });
         laid
@@ -202,5 +224,11 @@ mod tests {
         assert!(reads_rtl("GTA V: مقطع", true));
         assert!(!reads_rtl("GTA V: مقطع", false));
         assert!(reads_rtl("12 مقطع", false));
+    }
+    #[test]
+    fn a_number_stays_before_its_unit() {
+        assert_eq!(units("حتى 37.5 Mbps، 60fps"), "حتى \u{200E}37.5 Mbps، \u{200E}60fps");
+        assert_eq!(units("611 MB على جهازك"), "\u{200E}611 MB على جهازك");
+        for same in ["12 مقطع", "HDR10 مع HEVC", "أصغر بـ 25%", "\u{2066}30%\u{2069} من", ""] { assert_eq!(units(same), same); }
     }
 }

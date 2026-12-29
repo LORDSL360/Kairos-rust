@@ -119,14 +119,22 @@ impl fmt::Display for Stamp {
         write!(f, "{:04}-{:02}-{:02} {:02}-{:02}-{:02}", self.year, self.month, self.day, self.hour, self.minute, self.second)
     }
 }
-/// A name in Kairos's pattern: what is before the time, and the time; " (2)" after it is no part of either.
+/// A name in Kairos's pattern: what is before the time, and the time; " (2)" or " (edited)" after it is no part of either.
 pub fn split(stem: &str) -> Option<(&str, &str)> {
+    let timed = |s: &'_ str| -> bool { s.bytes().zip(b"0000-00-00 00-00-00").all(|(c, p)| if *p == b'0' { c.is_ascii_digit() } else { c == *p }) };
     let mut s = stem;
-    if let Some(head) = s.strip_suffix(')') && let Some((head, n)) = head.rsplit_once(" (") && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) { s = head; }
-    let at = s.len().checked_sub(19)?;
-    let (head, time) = s.split_at_checked(at)?;
-    let fits = time.bytes().zip(b"0000-00-00 00-00-00").all(|(c, p)| if *p == b'0' { c.is_ascii_digit() } else { c == *p });
-    head.strip_suffix(' ').filter(|h| fits && !h.is_empty()).map(|h| (h, time))
+    loop {
+        let at = s.len().checked_sub(19).filter(|&a| s.is_char_boundary(a));
+        if let Some((head, time)) = at.map(|a| s.split_at(a)) && timed(time) { return head.strip_suffix(' ').filter(|h| !h.is_empty()).map(|h| (h, time)); }
+        s = s.strip_suffix(')')?.rsplit_once(" (")?.0;
+    }
+}
+/// What a clip is called in the library: its app, with what was added to the name in words (" (edited)").
+pub fn title(stem: &str) -> String {
+    let Some((app, time)) = split(stem) else { return stem.into() };
+    let mut out = String::from(app);
+    for add in stem[app.len() + 1 + time.len()..].split_inclusive(')') { if !add.trim_matches([' ', '(', ')']).bytes().all(|b| b.is_ascii_digit()) { out.push_str(add); } }
+    out
 }
 
 /// Where a clip of `app` goes; ask `free` before writing it. `ext` without its dot.
@@ -232,6 +240,9 @@ mod tests {
     fn patterns() {
         assert_eq!(split("Apex Legends 2026-10-15 20-00-00"), Some(("Apex Legends", "2026-10-15 20-00-00")));
         assert_eq!(split("Apex 2026-10-15 20-00-00 (2)"), Some(("Apex", "2026-10-15 20-00-00")));
+        assert_eq!(split("Apex 2026-10-15 20-00-00 (edited) (2)"), Some(("Apex", "2026-10-15 20-00-00")));
+        assert_eq!(title("Apex 2026-10-15 20-00-00 (edited) (2)"), "Apex (edited)");
+        assert_eq!((title("Apex 2026-10-15 20-00-00 (2)"), title("my clip (edited)")), ("Apex".into(), "my clip (edited)".into()));
         for s in ["2026-10-15 20-00-00", " 2026-10-15 20-00-00", "Apex 2026.10.15 20-00-00", "Apex", "", "ع", "عربي عربي عربي عربي (3)"] { assert_eq!(split(s), None, "{s}"); }
     }
 }

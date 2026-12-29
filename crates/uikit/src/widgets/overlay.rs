@@ -81,6 +81,14 @@ impl Ui {
         self.layer(id, place, modal, kind, l, sense, f)
     }
 
+    /// Writes a menu or popup: while one is open, the page under it has no tooltips and no Escape.
+    fn float<R>(&mut self, id: Id, f: impl FnOnce(&mut Ui) -> R) -> R {
+        self.floats.1 = Some(id);
+        self.in_float += 1;
+        let r = f(self);
+        self.in_float -= 1;
+        r
+    }
     /// A box floating beside a widget while `open`; a press elsewhere or Esc closes it. Write it right after the widget.
     pub fn popup<R>(&mut self, by: &Response, open: &mut bool, o: PopupOptions, f: impl FnOnce(&mut Ui) -> R) -> Option<R> {
         if !*open { return None; }
@@ -88,8 +96,8 @@ impl Ui {
         let anchor = self.rect_of(by.id).unwrap_or(by.rect);
         if (self.pressed_below(id) && !self.pressed_on(by.id)) || anchor.is_empty() { *open = false; return None; }
         let place = Place::Beside { anchor, side: o.side, gap: o.gap, match_w: o.match_width };
-        let r = self.floating(id, place, Kind::Col, lay().pad(o.pad).radius(16.0), Sense::BLOCK, false, f);
-        if self.take_key(vk::ESCAPE, Mods::NONE) { *open = false; }
+        let r = self.float(id, |ui| ui.floating(id, place, Kind::Col, lay().pad(o.pad).radius(16.0), Sense::BLOCK, false, f));
+        if self.take_key_first(vk::ESCAPE, Mods::NONE) { *open = false; }
         Some(r)
     }
 
@@ -107,8 +115,8 @@ impl Ui {
         if !self.has::<ContextState>(id) { return; }
         let Some(at) = self.state::<ContextState>(id).open else { return };
         if self.pressed_below(id) { self.state::<ContextState>(id).open = None; return; }
-        let picked = self.floating(id, Place::At(at), Kind::Col, lay().pad(6.0).radius(16.0), Sense::BLOCK, false, |ui| ui.menu_body(id, f));
-        if picked || self.take_key(vk::ESCAPE, Mods::NONE) { self.state::<ContextState>(id).open = None; }
+        let picked = self.float(id, |ui| ui.floating(id, Place::At(at), Kind::Col, lay().pad(6.0).radius(16.0), Sense::BLOCK, false, |ui| ui.menu_body(id, f)));
+        if picked || self.take_key_first(vk::ESCAPE, Mods::NONE) { self.state::<ContextState>(id).open = None; }
     }
     pub(crate) fn has_menu(&mut self, on: Id) -> bool { let id = on.with("context"); self.has::<ContextState>(id) && self.state::<ContextState>(id).open.is_some() }
     fn close_menu(&mut self, id: Id) { if self.has::<MenuState>(id) { self.state::<MenuState>(id).at = None; } }

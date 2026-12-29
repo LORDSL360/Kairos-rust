@@ -386,10 +386,7 @@ fn parts(p: &Path) -> (String, String) {
 /// The game's name in front of the date in a clip's file name ("ELDEN RING 2026-10-12 21-04-55 (2).mp4"), or a renamed file's whole name.
 pub fn game_of_file(path: &Path) -> String {
     let stem = parts(path).1;
-    let mut s = stem.as_str();
-    if let Some((front, n)) = s.strip_suffix(')').and_then(|x| x.rsplit_once(" (")) && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) { s = front; }
-    let stamp = |t: &str| t.len() == 20 && t.bytes().zip(b" 0000-00-00 00-00-00").all(|(a, &b)| if b == b'0' { a.is_ascii_digit() } else { a == b });
-    match s.len().checked_sub(20).filter(|&i| i > 0 && s.is_char_boundary(i)) { Some(i) if stamp(&s[i..]) => s[..i].into(), _ => stem }
+    crate::names::split(&stem).map(|s| s.0.to_string()).unwrap_or(stem)
 }
 /// The clips folder's "Shared", where Copy keeps what it makes.
 pub fn shared_folder(clips: &Path) -> PathBuf { clips.join("Shared") }

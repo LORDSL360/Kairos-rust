@@ -150,7 +150,7 @@ pub fn list_under(ui: &mut Ui, by: &Response, open: &mut bool, width: f32, find:
     let mut hit = None;
     let shut = ui.popup(by, open, PopupOptions { pad: 8.0, ..Default::default() }, |ui| {
         ui.col(lay().w(width).gap(2.0), |ui| {
-            if many { TextField::new(find).search().hint(&t("picker.search")).show(ui); ui.space(4.0); }
+            if many { TextField::new(find).search().ready().hint(&t("picker.search")).show(ui); ui.space(4.0); }
             let want = find.trim().to_lowercase();
             let shown = |l: &Line| !many || want.is_empty() || l.label.to_lowercase().contains(&want) || l.exe.to_lowercase().contains(&want);
             let rows: usize = groups.iter().map(|g| g.1.iter().filter(|l| shown(l)).count()).sum();

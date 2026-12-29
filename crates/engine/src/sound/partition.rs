@@ -110,7 +110,7 @@ pub fn assign(procs: &[Proc], with_sound: &HashSet<u32>, input: &Input, look: &d
     let mut on_device: HashSet<u32> = HashSet::new();
     for &pid in input.on_outputs { on_device.insert(pid); on_device.extend(tree.above(pid)); }
 
-    let (mut result, mut inside, mut above, mut spare) = (HashMap::new(), HashSet::new(), HashSet::new(), vec![]);
+    let (mut result, mut inside, mut above) = (HashMap::new(), HashSet::new(), HashSet::new());
     let claim = |top: u32, inside: &mut HashSet<u32>, above: &mut HashSet<u32>| {
         let mut stack = vec![top];
         while let Some(pid) = stack.pop() {
@@ -119,6 +119,18 @@ pub fn assign(procs: &[Proc], with_sound: &HashSet<u32>, input: &Input, look: &d
             }
         }
         above.extend(tree.above(top));
+    };
+    // A launcher that plays sound itself (Riot's voice chat) is heard with its game; libraries never.
+    let with_launcher = |top: u32, inside: &HashSet<u32>, above: &HashSet<u32>| {
+        let mut pid = top;
+        for _ in 0..3 {
+            let Some(up) = tree.parent(pid) else { break };
+            if NEVER_LAUNCHERS.contains(&up.name.to_lowercase().as_str()) || is_self(&up.name) || is_mixer(&up.name)
+                || inside.contains(&up.pid) || above.contains(&up.pid) || on_device.contains(&up.pid) { break; }
+            pid = up.pid;
+            if with_sound.contains(&pid) { return pid; }
+        }
+        top
     };
     // Apps named outright claim their trees before the game's row.
     let mut rows: Vec<&Row> = input.rows.iter().filter(|r| r.kind != AudioSourceKind::OtherSounds).collect();
@@ -135,32 +147,20 @@ pub fn assign(procs: &[Proc], with_sound: &HashSet<u32>, input: &Input, look: &d
             AudioSourceKind::App => input.targets.get(&row.id).map(|t| tree.tops(procs, |n| n.eq_ignore_ascii_case(t))).unwrap_or_default(),
             _ => continue,
         };
-        let mut free = tops.into_iter().filter(|t| !inside.contains(t) && !above.contains(t) && (!on_device.contains(t) || game && game_own));
-        let Some(mut first) = free.next() else { continue };
-        spare.extend(free);
-        if game {
-            // A launcher that plays sound itself (Riot's voice chat) is heard with its game; libraries never.
-            let mut pid = first;
-            for _ in 0..3 {
-                let Some(up) = tree.parent(pid) else { break };
-                if NEVER_LAUNCHERS.contains(&up.name.to_lowercase().as_str()) || is_self(&up.name) || is_mixer(&up.name)
-                    || inside.contains(&up.pid) || above.contains(&up.pid) || on_device.contains(&up.pid) { break; }
-                pid = up.pid;
-                if with_sound.contains(&pid) { first = pid; break; }
-            }
+        // An app can run as several trees (Discord's own voice helper, a second window): its row records them all.
+        let mut mine = vec![];
+        for mut top in tops {
+            if inside.contains(&top) || above.contains(&top) || on_device.contains(&top) && !(game && game_own) { continue; }
+            if game { top = with_launcher(top, &inside, &above); }
+            claim(top, &mut inside, &mut above);
+            mine.push(top);
         }
-        result.insert(row.id.clone(), vec![first]);
-        claim(first, &mut inside, &mut above);
-    }
-    // An app's second root is heard with the other sounds, as one tree.
-    let mut extra = HashSet::new();
-    for pid in spare {
-        if !inside.contains(&pid) && !above.contains(&pid) { claim(pid, &mut inside, &mut above); extra.insert(pid); }
+        if !mine.is_empty() { result.insert(row.id.clone(), mine); }
     }
     let Some(other) = input.rows.iter().find(|r| r.kind == AudioSourceKind::OtherSounds) else { return result };
     let above_self: HashSet<u32> = procs.iter().filter(|p| is_self(&p.name)).flat_map(|p| tree.above(p.pid)).collect();
-    let take: HashSet<u32> = with_sound.iter().map(|&p| { let t = tree.top(p); if extra.contains(&t) { t } else { p } })
-        .filter(|p| *p != 0 && !on_device.contains(p) && !above.contains(p) && !above_self.contains(p) && (!inside.contains(p) || extra.contains(p)))
+    let take: HashSet<u32> = with_sound.iter().copied()
+        .filter(|p| *p != 0 && !on_device.contains(p) && !above.contains(p) && !above_self.contains(p) && !inside.contains(p))
         .filter(|p| tree.by.get(p).is_some_and(|q| !is_self(&q.name) && !(input.left_out)(&q.name))).collect();
     let mut v: Vec<u32> = take.iter().copied().filter(|&p| !tree.above(p).iter().any(|a| take.contains(a))).collect();
     v.sort();
@@ -187,6 +187,13 @@ mod tests {
         assert_eq!(r["game"], [11]);
         assert_eq!(r["discord"], [20]);
         assert_eq!(r["other"], [31]);
+    }
+    #[test]
+    fn an_app_of_several_trees_is_one_row() {
+        let procs = [p(1, 0, "explorer"), p(20, 1, "Discord"), p(21, 20, "Discord"), p(25, 1, "Discord"), p(26, 25, "Discord"), p(30, 1, "music")];
+        let r = run(&procs, &[21, 26, 30], 0, &[]);
+        assert_eq!(r["discord"], [20, 25]);
+        assert_eq!(r["other"], [30]);
     }
     #[test]
     fn launcher_with_voice_chat() {

@@ -452,6 +452,8 @@ impl EditorState {
 
     // ------------------------------------------------------------ commands
 
+    /// While a stretch plays to show an effect the playhead is not where the user left it: what is added or cut then goes there.
+    pub fn at_rest(&mut self) { if let Some((_, back)) = self.library.looks.once.take() { self.pause(); self.seek(back); } }
     /// Adds an item (its times are set already: `Project::new_item_time`) and chooses it.
     pub fn add(&mut self, item: Item) -> Id {
         let id = item.id;
@@ -461,21 +463,23 @@ impl EditorState {
     }
     /// The same at the playhead, `seconds` long.
     pub fn add_at_playhead(&mut self, seconds: f64, what: What) -> Id {
+        self.at_rest();
         let sound = matches!(what, What::Sound(_));
         let (a, b) = if sound { (self.playhead, (self.playhead + seconds).min(self.p().output())) } else { self.p().new_item_time(self.playhead, seconds) };
         self.add(Item::new(a, b, what))
     }
     /// A sticker, an emoji or a picture ("kairos:sticker/x", or a file), `wide` of the frame.
-    pub fn add_image(&mut self, file: &str, w: u32, h: u32, wide: f64) -> Id { let i = self.p().new_image(file, w, h, wide, self.playhead); self.add(i) }
+    pub fn add_image(&mut self, file: &str, w: u32, h: u32, wide: f64) -> Id { self.at_rest(); let i = self.p().new_image(file, w, h, wide, self.playhead); self.add(i) }
     /// Sounds one after another from the playhead on (what a project keeps for the file, its seconds).
     pub fn add_sounds(&mut self, files: &[(String, f64)]) {
+        self.at_rest();
         let (next, ids) = self.p().with_sounds(files, self.playhead);
         if ids.is_empty() { return; }
         self.edit(|_| next);
         self.choose_items(ids);
     }
     /// Files from the PC, read in the background; what cannot be read is told.
-    pub fn add_files(&mut self, paths: Vec<PathBuf>, place: Place) { self.add_files_at(paths, place, self.playhead) }
+    pub fn add_files(&mut self, paths: Vec<PathBuf>, place: Place) { self.at_rest(); self.add_files_at(paths, place, self.playhead) }
     pub fn add_files_at(&mut self, paths: Vec<PathBuf>, place: Place, at: f64) {
         if paths.is_empty() { return; }
         let (gpu, picture) = (self.gpu.clone(), self.is_picture());
@@ -509,6 +513,7 @@ impl EditorState {
 
     /// Cuts at the playhead: the chosen items there, else the chosen sound track, else the part playing.
     pub fn split(&mut self) {
+        self.at_rest();
         let at = self.playhead;
         if let Some((track, _)) = self.chosen.track { let s = self.source(); if self.try_edit(|p| p.split_track(track, s)) { self.choose_track(track, Some(s)); } return; }
         let ids = self.chosen.items.clone();
@@ -543,6 +548,7 @@ impl EditorState {
     }
     /// The chosen items (else the part playing) start or end at the playhead (Q, W).
     pub fn trim(&mut self, start: bool) {
+        self.at_rest();
         let at = self.playhead;
         if !self.chosen.items.is_empty() {
             let ids = self.chosen.items.clone();
@@ -556,13 +562,14 @@ impl EditorState {
     }
     pub fn copy(&mut self) { let i = self.items(); if !i.is_empty() { self.clipboard = i; } }
     pub fn can_paste(&self) -> bool { !self.clipboard.is_empty() }
-    pub fn paste(&mut self) { if self.clipboard.is_empty() { return; } let (p, ids) = self.p().pasted(&self.clipboard, self.playhead); self.put_copies(p, ids); }
+    pub fn paste(&mut self) { if self.clipboard.is_empty() { return; } self.at_rest(); let (p, ids) = self.p().pasted(&self.clipboard, self.playhead); self.put_copies(p, ids); }
     pub fn duplicate(&mut self) { if self.chosen.items.is_empty() { return; } let (p, ids) = self.p().duplicated(&self.chosen.items); self.put_copies(p, ids); }
     fn put_copies(&mut self, p: Project, ids: Vec<Id>) { if ids.is_empty() { return; } self.edit(|_| p); self.choose_items(ids); }
     /// The chosen items a little earlier or later.
     pub fn nudge(&mut self, by: f64) { let ids = self.chosen.items.clone(); if !ids.is_empty() { self.edit(|p| p.with_bars_moved(&ids, by)); } }
-    pub fn mark(&mut self) { let s = self.source(); if !self.is_picture() { self.edit(|p| p.with_marker(s)); } }
+    pub fn mark(&mut self) { self.at_rest(); let s = self.source(); if !self.is_picture() { self.edit(|p| p.with_marker(s)); } }
     pub fn freeze(&mut self) {
+        self.at_rest();
         let at = self.playhead;
         if self.try_edit(|p| p.freeze_at(at, 2.)) { let i = self.p().parts.iter().position(|k| k.hold > 0. && (k.start - self.source()).abs() < 0.2); if let Some(i) = i { self.choose_part(i, false); } }
     }

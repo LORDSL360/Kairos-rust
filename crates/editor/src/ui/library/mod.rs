@@ -111,6 +111,7 @@ pub fn pane(ui: &mut Ui, st: &mut EditorState, tab: Tab) {
 
 /// A press on a tile: its thing at the playhead.
 pub fn press(st: &mut EditorState, d: Drag) {
+    st.at_rest();
     let at = st.playhead;
     match d {
         Drag::Media(f) => st.add_files(vec![f], Place::End),
@@ -160,6 +161,7 @@ fn add_sound(st: &mut EditorState, file: String, at: f64) { st.library.sound.add
 
 /// Plays a stretch of the edit once and comes back.
 fn show_once(st: &mut EditorState, from: f64, to: f64) {
+    st.at_rest();
     let to = to.min(st.p().output());
     let back = st.playhead;
     st.seek(from.max(0.));
