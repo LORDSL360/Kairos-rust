@@ -5,6 +5,7 @@ mod art;
 mod camera;
 mod capture;
 mod chime;
+mod cost;
 mod displays;
 #[cfg(debug_assertions)]
 mod fake;

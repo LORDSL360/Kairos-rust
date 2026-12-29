@@ -1,6 +1,6 @@
 //! `Kairos.exe --self-test [seconds] [folder]`: everything that only a real PC can prove, in one go, with one report. Each step
 //! runs in a process of its own: a driver that crashes or hangs in one costs that step only. A console shows how it goes.
-//! `--no-codecs` leaves out the encoders one by one, `--only a,b` runs those steps.
+//! `--no-codecs` leaves out the encoders one by one, `--only a,b` runs those steps (`cost`, what a game pays, only when asked).
 use crate::pipeline::{self, Hooks, Pipeline, Want};
 use crate::replay::Job;
 use crate::{capture, displays, perf, shot};
@@ -39,7 +39,8 @@ impl Report {
 }
 
 /// Name, the most seconds it may take beside the recording's own, what it is.
-const STEPS: [(&str, u64, &str); 12] = [
+const STEPS: [(&str, u64, &str); 13] = [
+    ("cost", 200, "what recording costs a game that fills the card"),
     ("system", 60, "this PC"), ("desktop", 180, "the screen and the sound with the chosen settings"), ("window", 90, "one window"), ("sound", 90, "one program's sound"), ("hdr", 150, "HDR"),
     ("rates", 300, "every codec at the screen's size and higher rates"),
     ("colours", 90, "codecs and colours"), ("memory", 90, "what each part takes of the memory"), ("h264", 400, "the H.264 encoder"), ("hevc", 400, "the HEVC encoder"), ("av1", 400, "the AV1 encoder"), ("cpu", 300, "the CPU's encoder"),
@@ -62,7 +63,7 @@ pub fn run(settings: Settings, args: &[String]) -> i32 {
     let _job = end_together();
     let born = kairos_core::log::stamp(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64));
     put(&format!("Kairos {} self-test, {born} (UTC), {seconds} s, in {}", kairos_core::info::VERSION, folder.display()));
-    let steps: Vec<_> = STEPS.into_iter().filter(|s| only.as_ref().is_none_or(|o| o.contains(&s.0)) && !(args.iter().any(|a| a == "--no-codecs") && ["colours", "memory", "h264", "hevc", "av1", "cpu"].contains(&s.0))).collect();
+    let steps: Vec<_> = STEPS.into_iter().filter(|s| only.as_ref().map_or(s.0 != "cost", |o| o.contains(&s.0)) && !(args.iter().any(|a| a == "--no-codecs") && ["colours", "memory", "h264", "hevc", "av1", "cpu"].contains(&s.0))).collect();
     let mut read = 0;
     let mut times = vec![];
     for (i, (name, most, what)) in steps.iter().enumerate() {
@@ -156,6 +157,7 @@ impl Console {
 fn step(settings: Settings, args: &[String]) -> i32 {
     let name = args.first().map(String::as_str).unwrap_or("");
     if name == "stage" { return stage(args.get(1).and_then(|p| p.parse().ok()).unwrap_or(0)); }
+    if name == "load" { return crate::cost::load(args.get(1).and_then(|p| p.parse().ok()).unwrap_or(0)); }
     let seconds = args.get(1).and_then(|a| a.parse().ok()).unwrap_or(15);
     let folder = args.get(2).map(PathBuf::from).unwrap_or_default();
     let _ = FILE.set(folder.join("report.txt"));
@@ -165,6 +167,7 @@ fn step(settings: Settings, args: &[String]) -> i32 {
     let done = match name {
         "system" => { system(&mut r, &settings, &folder); Ok(()) }
         "desktop" => desktop(&mut r, settings, seconds, &folder),
+        "cost" => cost(&mut r, settings, &folder),
         "window" => window(&mut r, settings, &folder),
         "sound" => sound(&mut r, settings, &folder),
         "hdr" => hdr(&mut r, settings, &folder),
@@ -384,6 +387,33 @@ fn sleep(seconds: f64) { std::thread::sleep(Duration::from_secs_f64(seconds)); }
 fn screen_of(s: &Settings) -> Result<displays::Screen, String> { displays::pick(&s.capture.monitor_id, None).ok_or_else(|| "no screen".into()) }
 
 /// The real thing with the user's settings: recording, clip, pause, screenshot, and its cost.
+fn cost(r: &mut Report, mut s: Settings, folder: &Path) -> Result<(), String> {
+    s.replay.enabled = true;
+    s.replay.seconds = 30;
+    let screen = screen_of(&s)?;
+    let load = crate::cost::Load::start()?;
+    perf::busy(true);
+    // The game alone before and after each recording: a card gets warm and slower.
+    let mut alone = load.measure(4.0);
+    for preset in ["p5", "p1"] {
+        s.video.preset = preset.into();
+        let mut sum = [0.0; 4];
+        for _ in 0..3 {
+            let want = Want { settings: s.clone(), screen: screen.clone(), window: None, game: 0, colours: 0.0, replay: true, clips: folder.into(), voice: false };
+            let p = Pipeline::build(want, None, Hooks { lost: Box::new(|_| {}), ear: None }).map_err(|e| format!("the recording does not start: {e}"))?;
+            sleep(1.5);
+            let on = load.measure(4.0);
+            drop(p);
+            sleep(0.7);
+            let after = load.measure(4.0);
+            for (k, v) in sum.iter_mut().zip([(alone.0 + after.0) / 2.0, on.0, (alone.1 + after.1) / 2.0, on.1]) { *k += v / 3.0; }
+            alone = after;
+        }
+        let less = (1.0 - sum[1] / sum[0]) * 100.0;
+        r.check(less < 8.0, format!("a game at the card's limit runs at {:.0} instead of {:.0} FPS ({less:.1} % less) at encoder speed {preset}; its longest waits are {:.1} ms, without Kairos {:.1}", sum[1], sum[0], sum[3], sum[2]));
+    }
+    Ok(())
+}
 fn desktop(r: &mut Report, mut s: Settings, seconds: u32, folder: &Path) -> Result<(), String> {
     s.replay.enabled = true;
     s.replay.seconds = s.replay.seconds.max(seconds + 5);

@@ -75,10 +75,12 @@ pub(crate) struct Rung { pub preset: u8, pub two_pass: bool }
 impl std::fmt::Display for Rung {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { write!(f, "p{}{}", self.preset, if self.two_pass { ", two passes" } else { ", one pass" }) }
 }
+/// Up to this preset nothing that costs a game is asked of the encoder: no first pass, no adaptive quantisation, no B pictures.
+const LIGHT: u8 = 2;
 /// From what is wished for down to the fastest: the first pass goes first, then the preset.
 pub(crate) fn ladder(preset: u8) -> impl Iterator<Item = Rung> {
     let preset = preset.clamp(1, 5);
-    std::iter::once(Rung { preset, two_pass: true }).chain((1..=preset).rev().map(|preset| Rung { preset, two_pass: false }))
+    (preset > LIGHT).then_some(Rung { preset, two_pass: true }).into_iter().chain((1..=preset).rev().map(|preset| Rung { preset, two_pass: false }))
 }
 
 /// How long this way is left alone after it failed.
@@ -100,7 +102,7 @@ pub(crate) fn start(gpu: &Arc<Gpu>, c: &EncoderConfig, how: &How, out: &mut Opti
     let trial = probe::Trial::begin(gpu);
     let wish = how.preset.unwrap_or([1, 3, 5][c.speed.min(2) as usize]).clamp(1, 5);
     let api = api()?;
-    let (rung, note) = if how.leisure { (Rung { preset: wish, two_pass: true }, None) } else { probe::rung(gpu, c, wish, |rung, out| Direct::start(api, gpu, c, rung, &mut Some(out), None)) };
+    let (rung, note) = if how.leisure { (Rung { preset: wish, two_pass: wish > LIGHT }, None) } else { probe::rung(gpu, c, wish, |rung, out| Direct::start(api, gpu, c, rung, &mut Some(out), None)) };
     let mut d = Direct::start(api, gpu, c, rung, out, trial)?;
     if let Some(n) = note { info!("encoder: {n}"); d.notes.push(n); }
     Ok(d)
@@ -192,8 +194,10 @@ fn open(api: &'static Api, gpu: &Gpu, c: &EncoderConfig, rung: Rung) -> Result<O
     let b_ref = b >= 2 && c.codec != Codec::Av1 && cap(NV_ENC_CAPS_SUPPORT_BFRAME_REF_MODE) > 0;
     let (blocks, most) = (c.width.div_ceil(16) as u64 * c.height.div_ceil(16) as u64 * c.fps.0 as u64 / c.fps.1 as u64, cap(NV_ENC_CAPS_MB_PER_SEC_MAX));
     let vbv = cap(NV_ENC_CAPS_SUPPORT_CUSTOM_VBV_BUF_SIZE) != 0;
-    // From everything down to nothing: a card that says it can and then refuses still records.
-    let all = Extras { b, b_ref, aq: true, two_pass: rung.two_pass, high_tier: false };
+    // From everything down to nothing: a card that says it can and then refuses still records. The two fastest speeds are for a
+    // game that needs all of the card: they begin with nothing, which costs it half as much.
+    let light = rung.preset <= LIGHT;
+    let all = if light { Extras { b: 0, b_ref: false, aq: false, two_pass: false, high_tier: false } } else { Extras { b, b_ref, aq: true, two_pass: rung.two_pass, high_tier: false } };
     let mut tries = vec![all];
     if c.codec != Codec::H264 { tries.push(Extras { high_tier: true, ..all }); }
     tries.push(Extras { b_ref: false, ..all });
@@ -207,7 +211,7 @@ fn open(api: &'static Api, gpu: &Gpu, c: &EncoderConfig, rung: Rung) -> Result<O
         match set_up(&mut session, c, rung, x, vbv) {
             Ok((init, config)) => {
                 let mut notes = vec![];
-                if x.b != c.b_frames { notes.push(format!("{} B pictures instead of {}", x.b, c.b_frames)); }
+                if x.b != c.b_frames && !light { notes.push(format!("{} B pictures instead of {}", x.b, c.b_frames)); }
                 if i > 0 { notes.push(format!("not as wished, but with {x:?}")); }
                 info!("encoder: NVENC directly, {:?} {}x{} {}/{} fps, {:?}, {rung}, {} B{}, a key every {}; needs {blocks} blocks a second of {most}", c.codec, c.width, c.height, c.fps.0, c.fps.1, c.rate, x.b, if x.b_ref { " (the middle one a reference)" } else { "" }, c.gop_frames);
                 return Ok(Opened { session, init, config, b: x.b, notes });

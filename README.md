@@ -30,7 +30,8 @@ On a Core i7-12700K with an RTX 5070, Windows 11, recording the desktop at 2560Ã
 | Graphics card, 3D | 1.4 % |
 | Graphics card, video encoder | 30 % (a separate part of the card) |
 | Memory in use | 19 MB, after the first seconds (the driver reserves about 400 MB more that it does not keep in use) |
-| Pictures lost | 0 of 602 |
+| A game that already fills the card (some 225 FPS) | runs about 4 % slower at *Best quality*, about 2 % at the two fastest encoder speeds (`--self-test --only cost`) |
+| Pictures lost | 0 of 602, and 0 of 1,282 in a real game at 100 % of the card |
 | Saving a clip | about 0.2 s, bit for bit what was recorded |
 
 With no game in front and *Only record while gaming* on, nothing is captured or encoded. Your numbers depend on your hardware and on how many apps play sound.
