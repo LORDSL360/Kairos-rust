@@ -194,6 +194,8 @@ section!(FilteredGame {
     look: String = "vivid".into(),
     strength: u32 = 50,
     edges: bool = false,
+    /// When the filters first went in (Unix seconds): later pictures of the game already carry a look.
+    first_on: Option<u64> = None,
 });
 section!(Trophies { on: bool = false, save_clip: bool = false });
 section!(Appearance {

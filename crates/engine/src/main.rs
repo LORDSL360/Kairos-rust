@@ -1,1 +1,126 @@
-fn main() {}
+//! Kairos.exe: the recorder. It waits by the clock and works only while something is recorded.
+#![windows_subsystem = "windows"]
+mod app;
+mod art;
+mod camera;
+mod capture;
+mod chime;
+mod displays;
+mod games;
+mod hotkeys;
+mod lag;
+mod pads;
+mod paint;
+mod perf;
+mod pipeline;
+mod record;
+mod replay;
+mod selftest;
+mod server;
+mod shot;
+mod sound;
+mod store;
+mod toast;
+mod tray;
+mod video;
+
+use kairos_core::ipc::Request;
+use kairos_core::settings::Settings;
+use kairos_core::{info, text};
+use std::sync::atomic::Ordering::Relaxed;
+use std::time::Duration;
+use windows::Win32::Foundation::*;
+use windows::Win32::System::Threading::*;
+use windows::Win32::UI::HiDpi::*;
+
+/// A debug run with made-up picture and sound (KAIROS_FAKE=1).
+#[cfg(debug_assertions)]
+fn fake() -> bool { static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *F.get_or_init(|| std::env::var_os("KAIROS_FAKE").is_some()) }
+#[cfg(not(debug_assertions))]
+const fn fake() -> bool { false }
+
+/// What can be asked of a running Kairos from a command line (a Stream Deck, a macro).
+const ASKS: [(&str, &str); 11] = [("--save", "save"), ("--quick", "quick"), ("--toggle", "toggle"), ("--record", "record"), ("--pause", "pauseRecord"), ("--screenshot", "screenshot"),
+    ("--mark", "mark"), ("--delete-last", "deleteLast"), ("--length1", "length1"), ("--length2", "length2"), ("--length3", "length3")];
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let has = |a: &str| args.iter().any(|x| x == a);
+    kairos_win::start("engine");
+    unsafe { let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2); }
+    let (settings, first_run) = Settings::load(&kairos_win::locale());
+    text::set_language(&settings.general.language);
+    if let Some(i) = args.iter().position(|a| a == "--self-test") { std::process::exit(selftest::run(settings, &args[i + 1..])); }
+
+    // The engine this one takes the place of ends first.
+    if let Some(pid) = args.iter().position(|a| a == "--after").and_then(|i| args.get(i + 1)).and_then(|p| p.parse().ok()) { wait_for(pid); }
+    let asks: Vec<String> = ASKS.iter().filter(|a| has(a.0)).map(|a| a.1.to_string()).collect();
+    let mut lock = None;
+    for _ in 0..if has("--after") { 50 } else { 1 } {
+        lock = kairos_win::OnlyOne::take(kairos_core::info::ENGINE_MUTEX);
+        if lock.is_some() { break; }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let Some(lock) = lock else {
+        let one = |r| { kairos_win::pipe::ask(&r); };
+        if has("--exit") { one(Request::Exit); } else if has("--restart") { one(Request::Restart); }
+        else if !asks.is_empty() { for id in asks { one(Request::Action { id }); } }
+        else if !has("--background") { let _ = kairos_win::spawn_beside(kairos_core::info::UI_EXE, &[]); }
+        return;
+    };
+    if has("--exit") || has("--restart") { return; }
+    info!("Kairos {} started{}", kairos_core::info::VERSION, if has("--crashed") { " after a crash" } else { "" });
+    if first_run { let _ = settings.save(); }
+    guard(has("--crashed"));
+    kairos_win::com(false);
+    if !has("--background") { let _ = kairos_win::spawn_beside(kairos_core::info::UI_EXE, &[]); }
+    // A first recording asked for by a crashed one's successor is no toggle: it only starts.
+    let record = has("--crashed") && has("--record");
+    let first = if record { vec![] } else { asks };
+    let again = app::run(settings, first, has("--paused"), record);
+    drop(lock);
+    info!("Kairos ended");
+    if again { start_again(&[]); }
+    // What a driver's own threads do at an exit is not waited for.
+    std::process::exit(0);
+}
+
+fn wait_for(pid: u32) {
+    unsafe {
+        if let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) { WaitForSingleObject(h, 30_000); let _ = CloseHandle(h); }
+    }
+}
+fn start_again(more: &[&str]) {
+    let Ok(exe) = std::env::current_exe() else { return };
+    let _ = std::process::Command::new(exe).args(["--background", "--after", &std::process::id().to_string()]).args(more).spawn();
+}
+
+/// A crash starts Kairos once more, when it had run for a minute and was not started by a crash a moment ago itself.
+fn guard(crashed: bool) {
+    static BORN: std::sync::OnceLock<(i64, bool)> = std::sync::OnceLock::new();
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    BORN.get_or_init(|| (kairos_win::now(), crashed));
+    fn again() {
+        ONCE.call_once(|| {
+            let Some((born, crashed)) = BORN.get() else { return };
+            let ran = (kairos_win::now() - born) / kairos_core::packet::SECOND;
+            if ran < if *crashed { 600 } else { 60 } { return; }
+            start_again(if app::RECORDING.load(Relaxed) { &["--crashed", "--record"] } else { &["--crashed"] });
+        });
+    }
+    /// An exception's record, as far as it is read here.
+    #[repr(C)]
+    struct Fault { code: u32, flags: u32, next: usize, address: usize }
+    type Filter = unsafe extern "system" fn(*const *const Fault) -> i32;
+    #[link(name = "kernel32")]
+    unsafe extern "system" { fn SetUnhandledExceptionFilter(f: Option<Filter>) -> Option<Filter>; }
+    unsafe extern "system" fn fault(p: *const *const Fault) -> i32 {
+        if let Some(r) = unsafe { p.as_ref().and_then(|p| p.as_ref()) } { kairos_core::warn!("crash: 0x{:08X} at 0x{:X}", r.code, r.address); }
+        again();
+        0
+    }
+    let log = std::panic::take_hook();
+    // A panic ends the program in a release build; in a development build only its thread.
+    std::panic::set_hook(Box::new(move |p| { log(p); if cfg!(panic = "abort") { again(); } }));
+    unsafe { SetUnhandledExceptionFilter(Some(fault)); }
+}

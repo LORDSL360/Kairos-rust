@@ -96,6 +96,8 @@
   "status.encoderFallback": "Aufnahme mit {0}, weil {1} auf diesem PC nicht funktioniert",
   "status.cardFailed": "Deine Grafikkarte konnte nicht aufnehmen, daher nimmt die CPU auf (höchstens 1080p30). Meist hilft es, ihren Treiber neu zu installieren",
   "status.noHdr": "Deine Grafikkarte kann kein HDR aufnehmen, daher sind Clips SDR",
+  "status.encoderCant": "Deine Grafikkarte kann {0} bei {1} nicht aufnehmen, daher wird nichts aufgenommen. Wähle unter „Qualität“ ein anderes Format, eine andere Auflösung oder andere FPS",
+  "status.replayShort": "Für {0} Replay ist nicht genug Speicherplatz frei, daher kann es kürzer sein. Gib Speicherplatz frei oder wähle ein anderes Laufwerk",
   "status.behind": "Die Aufnahme kommt nicht hinterher, daher können Clips eingefroren wirken. Senke unter „Qualität“ die FPS oder die Auflösung, oder begrenze die FPS des Spiels knapp unter die Bildwiederholrate deines Bildschirms",
   "status.audioDevice": "Kairos hört den Ton von {0} nicht. Wähle es unter „Audio“ mit Namen aus oder stelle das Headset auf Stereo",
   "status.spatialSound": "Räumlicher Sound (Windows Sonic, Dolby Atmos oder DTS) entfernt Stimmen aus dem Ton einer einzelnen App. Schalte ihn aus oder nimm den ganzen PC-Ton auf",
@@ -1169,5 +1171,7 @@
   "editor.captions.source.characters": "Spielfiguren",
   "editor.captions.sourcesTip": "Wähle, wessen Stimme Untertitel bekommt",
   "editor.captions.fromGame": "Aus dem Spiel",
-  "general.captionsArabic": "Modell für arabische Untertitel"
+  "general.captionsArabic": "Modell für arabische Untertitel",
+  "uikit.cut": "Ausschneiden",
+  "uikit.paste": "Einfügen"
 }

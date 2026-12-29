@@ -9,7 +9,11 @@ kairos-core.workspace = true
 kairos-win.workspace = true
 kairos-media.workspace = true
 kairos-voice.workspace = true
+kairos-gaming.workspace = true
+nnnoiseless = { version = "0.5", default-features = false }
 windows.workspace = true
+# The name the windows crate's own #[implement] asks for.
+windows-core = "0.101"
 serde.workspace = true
 serde_json.workspace = true
 

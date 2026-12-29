@@ -27,3 +27,18 @@ pub fn delete_value(key: &str, value: &str) -> bool {
     let (k, v) = (wide(key), wide(value));
     unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, PCWSTR(k.as_ptr()), PCWSTR(v.as_ptr())).is_ok() }
 }
+/// The names of a key's subkeys.
+pub fn subkeys(root: HKEY, key: &str) -> Vec<String> {
+    let (k, mut h, mut all) = (wide(key), HKEY::default(), vec![]);
+    unsafe {
+        if RegOpenKeyExW(root, PCWSTR(k.as_ptr()), None, KEY_READ, &mut h).is_err() { return all; }
+        let mut b = [0u16; 256];
+        loop {
+            let mut n = b.len() as u32;
+            if RegEnumKeyExW(h, all.len() as u32, Some(windows::core::PWSTR(b.as_mut_ptr())), &mut n, None, None, None, None).is_err() { break; }
+            all.push(String::from_utf16_lossy(&b[..n as usize]));
+        }
+        let _ = RegCloseKey(h);
+    }
+    all
+}

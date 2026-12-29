@@ -1,0 +1,106 @@
+//! Staying out of a game's way while keeping up with it: priorities, power, memory; and what this process uses.
+use kairos_core::info;
+use kairos_media::Gpu;
+use windows::Win32::Foundation::*;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows::Win32::System::ProcessStatus::*;
+use windows::Win32::System::Threading::*;
+use windows::core::{s, w};
+
+/// While something records: ahead of a game's threads (a few milliseconds a frame) and at full speed in the background.
+/// With nothing to do, an ordinary process again.
+pub fn busy(on: bool) {
+    unsafe {
+        let me = GetCurrentProcess();
+        let now = GetPriorityClass(me);
+        // Something else chosen by the user stays.
+        if on && now == NORMAL_PRIORITY_CLASS.0 { let _ = SetPriorityClass(me, ABOVE_NORMAL_PRIORITY_CLASS); }
+        if !on && now == ABOVE_NORMAL_PRIORITY_CLASS.0 { let _ = SetPriorityClass(me, NORMAL_PRIORITY_CLASS); }
+        let s = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: if on { PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION } else { 0 }, StateMask: 0,
+        };
+        let _ = SetProcessInformation(me, ProcessPowerThrottling, &s as *const _ as _, size_of_val(&s) as u32);
+    }
+}
+/// The thread that paces the pictures: it works for microseconds and must not wait behind a game's busy cores.
+pub fn video_thread() { unsafe { let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL); } }
+/// Files are written behind everything else, the disk too.
+pub fn background_thread() { unsafe { let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN); } }
+
+/// The card's share of time: HIGH (the media crate's) and, where the card does not schedule its own work, REALTIME, as
+/// its driver can hang at REALTIME when it does. Intel graphics stay as they are.
+pub fn raise_gpu(gpu: &Gpu) {
+    const INTEL: u32 = 0x8086;
+    if gpu.vendor == INTEL { return; }
+    gpu.raise_priority();
+    if hardware_scheduling(gpu.luid) { return; }
+    unsafe {
+        if let Some(f) = GetModuleHandleW(w!("gdi32.dll")).ok().and_then(|m| GetProcAddress(m, s!("D3DKMTSetProcessSchedulingPriorityClass"))) {
+            let set: unsafe extern "system" fn(isize, i32) -> i32 = std::mem::transmute(f);
+            info!("graphics priority: realtime, 0x{:08X}", set(GetCurrentProcess().0 as isize, 5));
+        }
+    }
+}
+fn hardware_scheduling(luid: LUID) -> bool {
+    #[repr(C)]
+    struct Open { luid: LUID, adapter: u32 }
+    #[repr(C)]
+    struct Query { adapter: u32, kind: i32, data: *mut u32, size: u32 }
+    const WDDM_2_7_CAPS: i32 = 70;
+    unsafe {
+        let Ok(m) = GetModuleHandleW(w!("gdi32.dll")) else { return false };
+        let (Some(open), Some(query), Some(close)) = (GetProcAddress(m, s!("D3DKMTOpenAdapterFromLuid")), GetProcAddress(m, s!("D3DKMTQueryAdapterInfo")), GetProcAddress(m, s!("D3DKMTCloseAdapter"))) else { return false };
+        let open: unsafe extern "system" fn(*mut Open) -> i32 = std::mem::transmute(open);
+        let query: unsafe extern "system" fn(*mut Query) -> i32 = std::mem::transmute(query);
+        let close: unsafe extern "system" fn(*mut u32) -> i32 = std::mem::transmute(close);
+        let mut o = Open { luid, adapter: 0 };
+        if open(&mut o) != 0 { return false; }
+        let mut caps = 0u32;
+        let ok = query(&mut Query { adapter: o.adapter, kind: WDDM_2_7_CAPS, data: &mut caps, size: 4 }) == 0;
+        close(&mut o.adapter);
+        ok && caps & 2 != 0
+    }
+}
+
+/// Gives Windows back the memory of the start or of a session that ended.
+pub fn trim() { unsafe { let _ = K32EmptyWorkingSet(GetCurrentProcess()); } }
+
+fn ticks(t: FILETIME) -> u64 { (t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64 }
+fn times(h: HANDLE) -> Option<(u64, u64)> {
+    let mut t = [FILETIME::default(); 4];
+    let [a, b, c, d] = &mut t;
+    unsafe { GetProcessTimes(h, a, b, c, d).ok()?; }
+    Some((ticks(t[0]), ticks(t[2]) + ticks(t[3])))
+}
+/// CPU time this process has used, all its threads, in 100 ns.
+pub fn cpu_used() -> u64 { times(unsafe { GetCurrentProcess() }).map_or(0, |t| t.1) }
+pub fn private_bytes() -> u64 {
+    let mut m = PROCESS_MEMORY_COUNTERS_EX { cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32, ..Default::default() };
+    unsafe { let _ = K32GetProcessMemoryInfo(GetCurrentProcess(), &mut m as *mut _ as _, m.cb); }
+    m.PrivateUsage as u64
+}
+/// When a process started, or None when it cannot be opened.
+pub fn started(pid: u32) -> Option<u64> {
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let t = times(h).map(|t| t.0);
+        let _ = CloseHandle(h);
+        t
+    }
+}
+
+/// Free bytes on the drive of `path` (its nearest folder that exists); None: unknown.
+pub fn free_bytes(path: &std::path::Path) -> Option<u64> {
+    let at = path.ancestors().find(|p| p.is_dir())?;
+    let mut free = 0;
+    unsafe { windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(windows::core::PCWSTR(kairos_win::wide(at).as_ptr()), Some(&mut free), None, None).ok()?; }
+    Some(free)
+}
+/// (all, free) memory of the PC.
+pub fn memory() -> (u64, u64) {
+    use windows::Win32::System::SystemInformation::*;
+    let mut m = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    unsafe { let _ = GlobalMemoryStatusEx(&mut m); }
+    (m.ullTotalPhys, m.ullAvailPhys)
+}

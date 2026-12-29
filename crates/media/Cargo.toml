@@ -8,6 +8,7 @@ license.workspace = true
 kairos-core.workspace = true
 kairos-win.workspace = true
 windows.workspace = true
+windows-core = "0.101"
 
 [lints]
 workspace = true

@@ -1,0 +1,141 @@
+//! The pointer and the camera drawn on the finished video picture, on the card. The shaders are built the first time one is
+//! needed, with Windows's own compiler, and kept for the run.
+use crate::capture::PointerImage;
+use kairos_core::settings::CameraKey;
+use kairos_media::Gpu;
+use std::sync::{Arc, OnceLock};
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Direct3D::*;
+use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::System::LibraryLoader::*;
+use windows::core::*;
+
+type Compile = unsafe extern "system" fn(*const u8, usize, PCSTR, *const core::ffi::c_void, *mut core::ffi::c_void, PCSTR, PCSTR, u32, u32, *mut *mut core::ffi::c_void, *mut *mut core::ffi::c_void) -> HRESULT;
+const ENTRIES: [(PCSTR, PCSTR); 5] = [(s!("vs"), s!("vs_4_0")), (s!("pointer_y"), s!("ps_4_0")), (s!("pointer_c"), s!("ps_4_0")), (s!("camera_y"), s!("ps_4_0")), (s!("camera_c"), s!("ps_4_0"))];
+
+fn code() -> Result<&'static [Vec<u8>]> {
+    static CODE: OnceLock<Vec<Vec<u8>>> = OnceLock::new();
+    if let Some(c) = CODE.get() { return Ok(c); }
+    let source = include_str!("paint.hlsl");
+    let made = unsafe {
+        let m = LoadLibraryExW(w!("d3dcompiler_47.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)?;
+        let compile: Option<Compile> = GetProcAddress(m, s!("D3DCompile")).map(|f| std::mem::transmute(f));
+        let all: Result<Vec<Vec<u8>>> = compile.ok_or_else(|| Error::from(E_NOINTERFACE)).and_then(|compile| ENTRIES.iter().map(|(entry, target)| {
+            let (mut out, mut errors) = (std::ptr::null_mut(), std::ptr::null_mut());
+            let hr = compile(source.as_ptr(), source.len(), s!("paint"), std::ptr::null(), std::ptr::null_mut(), *entry, *target, 1 << 15, 0, &mut out, &mut errors);
+            let bytes = |b: ID3DBlob| std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize()).to_vec();
+            let errors = (!errors.is_null()).then(|| bytes(ID3DBlob::from_raw(errors)));
+            if hr.is_err() { kairos_core::warn!("shader: {}", String::from_utf8_lossy(&errors.unwrap_or_default())); return Err(hr.into()); }
+            Ok(bytes(ID3DBlob::from_raw(out)))
+        }).collect());
+        let _ = FreeLibrary(m);
+        all?
+    };
+    Ok(CODE.get_or_init(|| made))
+}
+
+fn some<T>(t: Option<T>) -> Result<T> { t.ok_or_else(|| E_FAIL.into()) }
+
+/// How the camera is drawn.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CameraLook { pub round: bool, pub key: Option<CameraKey> }
+
+#[repr(C)]
+#[derive(Default)]
+struct Constants { place: [f32; 4], from: [f32; 4], how: [f32; 4], key: [f32; 4], size: [f32; 4] }
+
+pub struct Painter {
+    gpu: Arc<Gpu>, size: (u32, u32), hdr: bool, white: f32, vs: ID3D11VertexShader, ps: [ID3D11PixelShader; 4], constants: ID3D11Buffer, blend: ID3D11BlendState, sampler: ID3D11SamplerState,
+    raster: ID3D11RasterizerState, pointer: Option<(u32, ID3D11ShaderResourceView, u32, u32)>,
+}
+impl Painter {
+    /// For video pictures of this size; `hdr`: P010 in BT.2020 PQ, else NV12 in BT.709.
+    pub fn new(gpu: &Arc<Gpu>, size: (u32, u32), hdr: bool, white: f32) -> Result<Painter> {
+        let c = code()?;
+        unsafe {
+            let d = &gpu.device;
+            let mut vs = None;
+            d.CreateVertexShader(&c[0], None, Some(&mut vs))?;
+            let ps = |i: usize| { let mut p = None; d.CreatePixelShader(&c[i], None, Some(&mut p))?; some(p) };
+            let mut constants = None;
+            d.CreateBuffer(&D3D11_BUFFER_DESC { ByteWidth: size_of::<Constants>() as u32, Usage: D3D11_USAGE_DEFAULT, BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32, ..Default::default() }, None, Some(&mut constants))?;
+            let mut desc = D3D11_BLEND_DESC::default();
+            desc.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC { BlendEnable: true.into(), SrcBlend: D3D11_BLEND_SRC_ALPHA, DestBlend: D3D11_BLEND_INV_SRC_ALPHA, BlendOp: D3D11_BLEND_OP_ADD,
+                SrcBlendAlpha: D3D11_BLEND_ONE, DestBlendAlpha: D3D11_BLEND_ZERO, BlendOpAlpha: D3D11_BLEND_OP_ADD, RenderTargetWriteMask: 15 };
+            let mut blend = None;
+            d.CreateBlendState(&desc, Some(&mut blend))?;
+            let mut sampler = None;
+            d.CreateSamplerState(&D3D11_SAMPLER_DESC { Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR, AddressU: D3D11_TEXTURE_ADDRESS_CLAMP, AddressV: D3D11_TEXTURE_ADDRESS_CLAMP, AddressW: D3D11_TEXTURE_ADDRESS_CLAMP, MaxLOD: f32::MAX, ..Default::default() }, Some(&mut sampler))?;
+            let mut raster = None;
+            d.CreateRasterizerState(&D3D11_RASTERIZER_DESC { FillMode: D3D11_FILL_SOLID, CullMode: D3D11_CULL_NONE, ..Default::default() }, Some(&mut raster))?;
+            Ok(Painter { gpu: gpu.clone(), size, hdr, white, vs: some(vs)?, ps: [ps(1)?, ps(2)?, ps(3)?, ps(4)?], constants: some(constants)?, blend: some(blend)?, sampler: some(sampler)?, raster: some(raster)?, pointer: None })
+        }
+    }
+    /// `to`: left, top, width, height on the picture; `version` counts the images.
+    pub fn pointer(&mut self, picture: &ID3D11Texture2D, image: &PointerImage, version: u32, to: (f32, f32, f32, f32)) -> Result<()> {
+        if self.pointer.as_ref().is_none_or(|p| p.0 != version) {
+            let d = D3D11_TEXTURE2D_DESC { Width: image.width, Height: image.height, MipLevels: 1, ArraySize: 1, Format: DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_IMMUTABLE, BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32, ..Default::default() };
+            let init = D3D11_SUBRESOURCE_DATA { pSysMem: image.pixels.as_ptr() as _, SysMemPitch: image.width * 4, SysMemSlicePitch: 0 };
+            let (mut t, mut v) = (None, None);
+            unsafe {
+                self.gpu.device.CreateTexture2D(&d, Some(&init), Some(&mut t))?;
+                self.gpu.device.CreateShaderResourceView(&some(t)?, None, Some(&mut v))?;
+            }
+            self.pointer = Some((version, some(v)?, image.width, image.height));
+        }
+        let Some((_, view, ..)) = &self.pointer else { return Ok(()) };
+        let view = view.clone();
+        self.draw(picture, &[Some(view)], 0, to, [0.0, 0.0, 1.0, 1.0], false, None)
+    }
+    /// `views`: the camera's brightness and colour; `from`: its part to show (0..1).
+    pub fn camera(&mut self, picture: &ID3D11Texture2D, views: &[Option<ID3D11ShaderResourceView>; 2], from: [f32; 4], to: (f32, f32, f32, f32), look: CameraLook) -> Result<()> {
+        self.draw(picture, views, 2, to, from, look.round, look.key)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn draw(&self, picture: &ID3D11Texture2D, views: &[Option<ID3D11ShaderResourceView>], first: usize, to: (f32, f32, f32, f32), from: [f32; 4], round: bool, key: Option<CameraKey>) -> Result<()> {
+        let (w, h) = (self.size.0 as f32, self.size.1 as f32);
+        let (x, y, cw, ch) = to;
+        let c = Constants {
+            place: [x / w * 2.0 - 1.0, 1.0 - y / h * 2.0, (x + cw) / w * 2.0 - 1.0, 1.0 - (y + ch) / h * 2.0], from,
+            how: [round as u8 as f32, key.is_some() as u8 as f32, self.hdr as u8 as f32, self.white],
+            // Each colour's own place in Cb, Cr.
+            key: match key { Some(CameraKey::Blue) => [0.939, 0.460, 0.40, 0.08], Some(CameraKey::Magenta) => [0.841, 0.901, 0.40, 0.08], _ => [0.167, 0.098, 0.40, 0.08] },
+            size: [cw, ch, 0.1, 0.0],
+        };
+        let formats = if self.hdr { [DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16G16_UNORM] } else { [DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM] };
+        unsafe {
+            let mut planes = [None, None];
+            for (f, p) in formats.iter().zip(&mut planes) {
+                let d = D3D11_RENDER_TARGET_VIEW_DESC { Format: *f, ViewDimension: D3D11_RTV_DIMENSION_TEXTURE2D, Anonymous: D3D11_RENDER_TARGET_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_RTV { MipSlice: 0 } } };
+                self.gpu.device.CreateRenderTargetView(picture, Some(&d), Some(p))?;
+            }
+            let x = &self.gpu.context;
+            // The encoder's thread uses the same context: the whole drawing goes as one.
+            let guard: Option<ID3D11Multithread> = x.cast().ok();
+            if let Some(g) = &guard { g.Enter(); }
+            x.UpdateSubresource(&self.constants, 0, None, &c as *const _ as _, 0, 0);
+            x.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+            x.IASetInputLayout(None);
+            x.VSSetShader(&self.vs, None);
+            x.VSSetConstantBuffers(0, Some(&[Some(self.constants.clone())]));
+            x.PSSetConstantBuffers(0, Some(&[Some(self.constants.clone())]));
+            x.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+            x.PSSetShaderResources(0, Some(views));
+            x.RSSetState(&self.raster);
+            x.OMSetBlendState(&self.blend, None, u32::MAX);
+            for (i, p) in planes.into_iter().enumerate() {
+                let k = 1.0 + i as f32;
+                x.RSSetViewports(Some(&[D3D11_VIEWPORT { Width: w / k, Height: h / k, MaxDepth: 1.0, ..Default::default() }]));
+                x.OMSetRenderTargets(Some(&[p]), None);
+                x.PSSetShader(&self.ps[first + i], None);
+                x.Draw(4, 0);
+            }
+            x.OMSetRenderTargets(None, None);
+            x.PSSetShaderResources(0, Some(&[None, None]));
+            if let Some(g) = &guard { g.Leave(); }
+        }
+        Ok(())
+    }
+}

@@ -71,6 +71,8 @@ pub struct Status {
     pub clips_folder: String,
     pub camera_on: bool,
     pub quiet_rows: Vec<String>,
+    /// Hotkeys another app holds ("Alt+F8"): Kairos hears them only where Windows shows it what is typed.
+    pub keys_taken: Vec<String>,
     pub voice: VoiceStatus,
 }
 
@@ -85,6 +87,13 @@ pub struct VoiceStatus {
     pub has_shot_phrase: bool,
     /// The last test: heard the phrase or not.
     pub heard: Option<bool>,
+    /// 0..1, how near the last test came (0.6: just enough), and whether it was nearer the screenshot phrase.
+    pub strength: Option<f64>,
+    pub heard_shot: bool,
+    /// The recording under way is of the screenshot phrase.
+    pub for_shot: bool,
+    /// A key of the language files: how the last recording went ("voice.enrolled", "voice.err.short"...).
+    pub message: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

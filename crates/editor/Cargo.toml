@@ -8,9 +8,10 @@ license.workspace = true
 kairos-core.workspace = true
 kairos-win.workspace = true
 kairos-media.workspace = true
-kairos-uikit.workspace = true
-kairos-captions.workspace = true
 windows.workspace = true
+windows-core = "0.101"
+windows-numerics = "0.101"
+nnnoiseless = { version = "0.5", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 

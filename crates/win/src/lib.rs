@@ -8,6 +8,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::*;
 
 pub mod fore;
+pub mod hash;
+pub mod http;
 pub mod pipe;
 pub mod reg;
 

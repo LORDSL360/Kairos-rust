@@ -1,0 +1,910 @@
+//! The engine's main thread: one hidden window that sleeps until Windows, the window of Kairos or a thread of ours has
+//! something to say, and decides what runs.
+use crate::games::{self, Games};
+use crate::hotkeys::{self, Hotkeys};
+use crate::pipeline::{self, Hooks, Pipeline, Want};
+use crate::record::Done;
+use crate::replay::{Job, Saved};
+use crate::sound::Sound;
+use crate::toast::{self, Icon};
+use crate::tray::{self, Item, Tray};
+use crate::{chime, displays, lag, perf, shot};
+use kairos_core::ipc::*;
+use kairos_core::library::{self, Kind};
+use kairos_core::marks::{Marks, PathList};
+use kairos_core::mp4::FileMeta;
+use kairos_core::names::{self, Stamp};
+use kairos_core::packet::{SECOND, Ticks};
+use kairos_core::settings::{CaptureMode, Settings};
+use kairos_core::{info, text, warn};
+use kairos_gaming::trophies::{self, Card, Watcher};
+use kairos_gaming::vibrance::Vibrance;
+use kairos_voice::{Action, VoiceTrigger};
+use kairos_win::now;
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
+use windows::Win32::Foundation::*;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Power::{ES_CONTINUOUS, ES_SYSTEM_REQUIRED, SetThreadExecutionState};
+use windows::Win32::System::RemoteDesktop::{NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification};
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
+use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT};
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::w;
+
+const WAKE: u32 = WM_APP;
+const BAR: u32 = WM_APP + 2;
+/// Every few seconds while something records; the next look at the window in front; soon again; the monitor's end; keys on again.
+const TICK: usize = 1;
+const FRONT: usize = 2;
+const SOON: usize = 3;
+const LISTEN: usize = 4;
+const TYPED: usize = 5;
+const FLASH: usize = 6;
+const TROPHY: usize = 7;
+const TROPHY_CLIP: usize = 8;
+/// Events that came while the app was at work inside a call.
+const DRAIN: usize = 9;
+const TICK_MS: u32 = 5000;
+/// A recording stops with this much left on its disk; below the second the user is told.
+const FULL: u64 = 1 << 30;
+const LOW: u64 = 10 << 30;
+
+/// What threads tell the main one.
+pub enum Event {
+    Built(u32, Result<Box<Pipeline>, String>),
+    Closed(u32),
+    /// A session ended by itself.
+    Lost(u32, String),
+    Saved(Result<Saved, String>, String, bool),
+    Recorded(Done),
+    Shot(Result<PathBuf, String>, String, bool),
+    Action(String),
+    Heard(Action, Ticks),
+    Trophy(Card),
+    Ask(Request, mpsc::Sender<Reply>),
+}
+/// Hands events to the main thread from any other.
+#[derive(Clone)]
+pub struct Bus { to: mpsc::Sender<Event>, window: isize }
+impl Bus {
+    pub fn send(&self, e: Event) { if self.to.send(e).is_ok() { unsafe { let _ = PostMessageW(Some(HWND(self.window as _)), WAKE, WPARAM(0), LPARAM(0)); } } }
+}
+
+/// The session of recording there is. The number tells a late answer from the one waited for.
+enum Engine { Off, Busy, On(Box<Pipeline>) }
+
+/// Set while a recording runs: a crash starts Kairos again with one.
+pub static RECORDING: AtomicBool = AtomicBool::new(false);
+
+struct App {
+    window: HWND, bus: Bus, events: mpsc::Receiver<Event>, settings: Settings, engine: Engine, number: u32,
+    games: Games, looks: u32, hotkeys: Hotkeys, tray: Tray, voice: Arc<VoiceTrigger>, vibrance: Option<Vibrance>, colours: bool, trophies: Option<Watcher>, cards: trophies::Queue,
+    /// The replay stopped by the user; the PC locked or asleep.
+    paused: bool, away: bool, leaving: Option<bool>,
+    /// The last build's trouble, and when it is tried again. `again`: something changed while a session was built or let go.
+    error: Option<String>, retry: Ticks, failures: u32, again: bool,
+    saving: bool, record: Record, marks: Vec<Ticks>, last_clip: Option<PathBuf>, last_shot: Option<PathBuf>, undo: Option<PathBuf>, flash: bool,
+    listener: Option<Sound>, asked_levels: Ticks, typing: bool, guard: lag::Guard, told_behind: bool, low_disk: Ticks, stopped_pictures: u32, folder_note: Option<String>, trimmed: bool,
+}
+/// The full recording: asked for (the encoder's first picture is waited for), running, or ending.
+enum Record { No, Asked(Ticks), On { name: String, path: PathBuf, since: Ticks, paused: bool }, Ending { name: String, path: PathBuf } }
+
+thread_local!(static APP: RefCell<Option<App>> = const { RefCell::new(None) });
+
+/// Runs until Kairos exits; true: a new one starts in its place.
+pub fn run(settings: Settings, first: Vec<String>, paused: bool, record: bool) -> bool {
+    unsafe {
+        let instance = GetModuleHandleW(None).unwrap_or_default();
+        let class = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: instance.into(), lpszClassName: w!("KairosEngine"), ..Default::default() };
+        RegisterClassW(&class);
+        // Not a message-only window: those hear no broadcast.
+        let window = match CreateWindowExW(WS_EX_TOOLWINDOW, w!("KairosEngine"), w!("Kairos engine"), WS_POPUP, 0, 0, 0, 0, None, None, Some(instance.into()), None) {
+            Ok(w) => w,
+            Err(e) => { warn!("no window: {e}"); return false; }
+        };
+        WINDOW.set(window.0 as isize);
+        let (to, events) = mpsc::channel();
+        let bus = Bus { to, window: window.0 as isize };
+        crate::server::start(bus.clone());
+        APP.with(|a| *a.borrow_mut() = Some(App::new(window, bus, events, settings, paused, record)));
+        TASKBAR.set(RegisterWindowMessageW(w!("TaskbarCreated")));
+        // An app raised to administrator (this one never needs it) would else not hear Explorer.
+        let _ = ChangeWindowMessageFilterEx(window, TASKBAR.get(), MSGFLT_ALLOW, None);
+        let _ = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(front), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        let _ = WTSRegisterSessionNotification(window, NOTIFY_FOR_THIS_SESSION);
+        // The shell tells its bars when a window fills a screen or stops to.
+        let mut bar = APPBARDATA { cbSize: size_of::<APPBARDATA>() as u32, hWnd: window, uCallbackMessage: BAR, ..Default::default() };
+        SHAppBarMessage(ABM_NEW, &mut bar);
+        with(|a| { a.start(); for f in first { a.action(&f, false); } });
+        let mut m = MSG::default();
+        while GetMessageW(&mut m, None, 0, 0).0 > 0 { DispatchMessageW(&m); }
+        SHAppBarMessage(ABM_REMOVE, &mut bar);
+        let app = APP.with(|a| a.borrow_mut().take());
+        let restart = app.as_ref().is_some_and(|a| a.leaving == Some(true));
+        drop(app);
+        restart
+    }
+}
+thread_local! {
+    static TASKBAR: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static WINDOW: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+}
+
+/// Something for the app; nothing while it is at work already (Windows calls back into the window from inside some calls).
+fn with<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> { APP.with(|a| a.try_borrow_mut().ok().and_then(|mut a| a.as_mut().map(f))) }
+
+unsafe extern "system" fn front(_: HWINEVENTHOOK, _: u32, _: HWND, _: i32, _: i32, _: u32, _: u32) { if with(App::front_changed).is_none() { later(FRONT, 200); } }
+/// A timer of the window, from where the app cannot be reached.
+fn later(id: usize, ms: u32) { unsafe { SetTimer(Some(HWND(WINDOW.get() as _)), id, ms, None); } }
+
+unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match m {
+        WAKE => {
+            // One at a time: an event may open a menu or end the loop.
+            loop {
+                match with(|a| a.events.try_recv().ok()) { Some(Some(e)) => { with(|a| a.event(e)); } Some(None) => break, None => { later(DRAIN, 50); break; } }
+            }
+        }
+        WM_HOTKEY => { with(|a| if let Some(id) = a.hotkeys.told(wp.0) { a.action(&id, false); }); }
+        WM_INPUT => { with(|a| for id in a.hotkeys.look() { a.action(&id, false); }); return unsafe { DefWindowProcW(h, m, wp, lp) }; }
+        WM_TIMER if wp.0 == DRAIN => unsafe { let _ = KillTimer(Some(h), DRAIN); let _ = PostMessageW(Some(h), WAKE, WPARAM(0), LPARAM(0)); },
+        WM_TIMER => { with(|a| a.timer(wp.0)); }
+        tray::MESSAGE => match lp.0 as u32 & 0xFFFF {
+            WM_LBUTTONUP => open_window(&[]),
+            WM_CONTEXTMENU => { if let Some(items) = with(|a| a.menu()) && let Some(id) = tray::menu(h, items) { with(|a| a.chosen(id)); } }
+            _ => {}
+        },
+        WM_MEASUREITEM => { if let Some(m) = unsafe { (lp.0 as *mut MEASUREITEMSTRUCT).as_mut() } { tray::measure(m); } return LRESULT(1); }
+        WM_DRAWITEM => { if let Some(d) = unsafe { (lp.0 as *const DRAWITEMSTRUCT).as_ref() } { tray::draw_item(d); } return LRESULT(1); }
+        BAR => { if wp.0 as u32 == ABN_FULLSCREENAPP { with(App::front_changed); } }
+        WM_DISPLAYCHANGE => { with(|a| a.soon(1500)); }
+        WM_DEVICECHANGE => { with(|a| a.hotkeys.devices_changed()); return LRESULT(1); }
+        WM_POWERBROADCAST => { with(|a| a.power(wp.0 as u32)); return LRESULT(1); }
+        WM_WTSSESSION_CHANGE => { with(|a| a.session(wp.0 as u32)); }
+        WM_QUERYENDSESSION => return LRESULT(1),
+        WM_ENDSESSION => { if wp.0 != 0 { with(App::windows_ends); } }
+        WM_CLOSE => { with(|a| a.leave(false)); }
+        WM_DESTROY => unsafe { PostQuitMessage(0) },
+        _ if m != 0 && m == TASKBAR.get() => { with(|a| a.tray.again()); }
+        _ => return unsafe { DefWindowProcW(h, m, wp, lp) },
+    }
+    LRESULT(0)
+}
+fn open_window(args: &[&str]) { if let Err(e) = kairos_win::spawn_beside(kairos_core::info::UI_EXE, args) { warn!("the window did not open: {e}"); } }
+fn local_stamp() -> Stamp {
+    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    Stamp { year: t.wYear as i32, month: t.wMonth as u8, day: t.wDay as u8, hour: t.wHour as u8, minute: t.wMinute as u8, second: t.wSecond as u8 }
+}
+fn size(bytes: u64) -> String { let gb = bytes as f64 / (1u64 << 30) as f64; text::ltr(&if gb >= 1.0 { format!("{gb:.1} {}", text::t("unit.gb")) } else { format!("{} {}", bytes >> 20, text::t("unit.mb")) }) }
+fn detail(seconds: f64, bytes: u64) -> String { format!("{} • {}", text::duration(seconds as u64), size(bytes)) }
+
+impl App {
+    fn new(window: HWND, bus: Bus, events: mpsc::Receiver<Event>, settings: Settings, paused: bool, record: bool) -> App {
+        let (b, v) = (bus.clone(), bus.clone());
+        let voice = VoiceTrigger::new(kairos_core::paths::asset("models"), kairos_core::paths::local().join("voice"),
+            // At a game's own level, in a process that runs a step above it.
+            || unsafe { let _ = windows::Win32::System::Threading::SetThreadPriority(windows::Win32::System::Threading::GetCurrentThread(), windows::Win32::System::Threading::THREAD_PRIORITY_LOWEST); },
+            move |h| v.send(Event::Heard(h.action, h.since)));
+        App {
+            window, hotkeys: Hotkeys::new(window, move |a| b.send(Event::Action(a))), tray: Tray::new(window), bus, events, settings, engine: Engine::Off, number: 0, games: Games::new(), looks: 0,
+            voice: Arc::new(voice), vibrance: None, colours: false, trophies: None, cards: Default::default(), paused, away: false, leaving: None, error: None, retry: 0, failures: 0, again: false, saving: false,
+            record: if record { Record::Asked(now()) } else { Record::No }, marks: vec![], last_clip: None, last_shot: None, undo: None, flash: false, listener: None, asked_levels: 0, typing: false,
+            guard: Default::default(), told_behind: false, low_disk: 0, stopped_pictures: 0, folder_note: None, trimmed: false,
+        }
+    }
+    fn timer_in(&self, id: usize, ms: u32) { unsafe { SetCoalescableTimer(Some(self.window), id, ms, None, if ms > 1000 { ms / 5 } else { 0 }); } }
+    fn stop_timer(&self, id: usize) { unsafe { let _ = KillTimer(Some(self.window), id); } }
+    fn soon(&self, ms: u32) { self.timer_in(SOON, ms); }
+
+    fn start(&mut self) {
+        self.keys();
+        self.voice.configure(&self.settings.voice);
+        self.side_things();
+        autostart(self.settings.general.start_with_windows);
+        self.clips_folder();
+        let folder = self.settings.clips();
+        let begun = std::time::SystemTime::now();
+        // Half-written clips of a run that ended badly.
+        behind(move || { library::clear_parts(&folder, begun); });
+        self.last_clip = None;
+        self.front_changed();
+        self.update();
+    }
+    fn keys(&mut self) {
+        if self.typing { return; }
+        let keys: Vec<(String, String)> = self.settings.hotkeys.by_action(&self.settings.replay).into_iter().filter(|k| !k.1.is_empty()).collect();
+        self.hotkeys.set(&keys);
+    }
+    /// Game colours and trophies: only what is on has a thread.
+    fn side_things(&mut self) {
+        let c = &self.settings.colours;
+        if !c.games.is_empty() || self.vibrance.is_some() {
+            let v = self.vibrance.get_or_insert_with(|| Vibrance::start(|_| {}));
+            self.colours = v.configure(c);
+            if !self.colours { self.vibrance = None; }
+        }
+        match (self.settings.trophies.on, self.trophies.is_some()) {
+            (true, false) => { let b = self.bus.clone(); self.trophies = Watcher::start(move |c| b.send(Event::Trophy(c))); }
+            (false, true) => self.trophies = None,
+            _ => {}
+        }
+    }
+
+    // ------------------------------------------------------------ what should run
+
+    fn window_mode(&self) -> bool { self.settings.capture.mode == CaptureMode::Window && !self.settings.capture.apps.is_empty() }
+    fn waits_for_game(&self) -> bool { self.settings.capture.mode == CaptureMode::Screen && self.settings.general.only_when_gaming && self.games.now.is_none() }
+    fn wants_replay(&self) -> bool { self.settings.replay.enabled && !self.paused && !self.away && !self.waits_for_game() && self.leaving.is_none() }
+    fn records(&self) -> bool { !matches!(self.record, Record::No) }
+
+    /// Brings what runs in line with what should.
+    fn update(&mut self) {
+        let (replay, any) = (self.wants_replay(), self.wants_replay() || self.records());
+        match &mut self.engine {
+            Engine::Busy => self.again = true,
+            Engine::On(p) if any => {
+                if p.replay_on() != replay { p.replay(replay); info!("replay: {}", if replay { "running" } else { "stopped" }); }
+            }
+            Engine::On(_) => self.build(false),
+            Engine::Off if any && now() >= self.retry => self.build(true),
+            Engine::Off if any => self.soon(((self.retry - now()) / 10_000).clamp(100, 600_000) as u32),
+            Engine::Off => {
+                self.error = None;
+                self.failures = 0;
+                if self.leaving.is_some() { unsafe { let _ = DestroyWindow(self.window); } return; }
+                // The start's and the last session's memory goes back once, not again and again.
+                if !std::mem::replace(&mut self.trimmed, true) { self.stop_timer(TICK); perf::busy(false); perf::trim(); }
+            }
+        }
+        self.listen();
+        self.show();
+    }
+    /// Lets the session go, and builds a new one when asked to; on a thread of its own, as both take a while.
+    fn build(&mut self, new: bool) {
+        let old = match std::mem::replace(&mut self.engine, Engine::Busy) { Engine::On(p) => Some(*p), _ => None };
+        self.number += 1;
+        let (n, bus) = (self.number, self.bus.clone());
+        self.again = false;
+        self.guard.reset();
+        self.told_behind = false;
+        if !new { spawn("Close", move || { drop(old); bus.send(Event::Closed(n)); }); return; }
+        // Only one capture of the microphone at a time.
+        self.listener = None;
+        self.trimmed = false;
+        perf::busy(true);
+        let clips = self.clips_folder();
+        let window = if self.window_mode() { games::chosen_window(&self.settings.capture.apps, None).map(|a| a.hwnd) } else { None };
+        let Some(screen) = self.screen() else {
+            self.engine = Engine::Off;
+            self.retry = now() + 5 * SECOND;
+            return;
+        };
+        let want = Want { settings: self.settings.clone(), screen, window, game: self.games.now.as_ref().map_or(0, |g| g.pid), replay: self.wants_replay(), clips };
+        let voice = self.hears().then(|| { let v = self.voice.clone(); Box::new(move |s: &[f32], t| v.feed(s, t)) as crate::sound::Ear });
+        let b = bus.clone();
+        spawn("Build", move || {
+            kairos_win::com(true);
+            let p = Pipeline::build(want, old, Hooks { lost: Box::new(move |e| b.send(Event::Lost(n, e))), ear: voice });
+            bus.send(Event::Built(n, p.map(Box::new)));
+        });
+    }
+    fn hears(&self) -> bool { self.settings.voice.enabled || self.voice.listening() }
+    fn screen(&self) -> Option<displays::Screen> {
+        if self.settings.capture.mode == CaptureMode::Window { return displays::pick("", None); }
+        displays::pick(&self.settings.capture.monitor_id, self.games.now.as_ref().map(|g| g.hwnd))
+    }
+    /// A microphone or levels asked for while nothing records: sound alone, encoded nowhere.
+    fn listen(&mut self) {
+        let idle = matches!(self.engine, Engine::Off);
+        let want = idle && self.leaving.is_none() && (now() - self.asked_levels < 4 * SECOND || self.voice.listening() && !self.settings.voice.enabled);
+        if want && self.listener.is_none() {
+            let v = self.voice.clone();
+            self.listener = Sound::start(pipeline::sound_config(&self.settings, true), self.games.now.as_ref().map_or(0, |g| g.pid), None, Some(Box::new(move |s: &[f32], t| v.feed(s, t))))
+                .inspect_err(|e| warn!("sound: {e}")).ok().map(|s| s.0);
+        }
+        if !want && self.listener.take().is_some() { perf::trim(); }
+        if self.listener.is_some() { self.timer_in(LISTEN, 2000); }
+        let sound = self.sound();
+        self.voice.mic(sound.is_some_and(|s| !s.no_mic()));
+    }
+    fn sound(&self) -> Option<&Sound> { match &self.engine { Engine::On(p) => p.sound(), _ => self.listener.as_ref() } }
+    fn pipeline(&self) -> Option<&Pipeline> { match &self.engine { Engine::On(p) => Some(p), _ => None } }
+
+    /// The clips folder, or Videos\Kairos while that one cannot be written.
+    fn clips_folder(&mut self) -> PathBuf {
+        let own = self.settings.clips();
+        if usable(&own) { self.folder_note = None; return own; }
+        let other = kairos_core::settings::default_clips();
+        self.folder_note = Some(if usable(&other) { text::tf("status.folderFallback", &[&text::ltr(&other.to_string_lossy())]) } else { text::t("status.folderNone") });
+        other
+    }
+
+    // ------------------------------------------------------------ events
+
+    fn front_changed(&mut self) {
+        let changed = self.games.look();
+        if self.colours && let (Some(v), Some(a)) = (&self.vibrance, self.games.front()) { v.front(a); }
+        if self.window_mode() && matches!(self.engine, Engine::On(_)) {
+            let now = self.pipeline().and_then(|p| p.want().window);
+            let to = games::chosen_window(&self.settings.capture.apps, now).map(|a| a.hwnd);
+            if let Engine::On(p) = &mut self.engine && to.is_some() { p.window(to); }
+        }
+        if changed {
+            let (game, screen) = (self.games.now.as_ref().map_or(0, |g| g.pid), self.screen());
+            if let Engine::On(p) = &mut self.engine {
+                if game != 0 { p.game(game); if let Some(s) = screen { p.screen(s); } }
+            } else if let Some(l) = &self.listener { l.game(game); }
+            self.guard.reset();
+            self.update();
+        }
+        // A window may fill its screen a while after it came to the front; a game left is over a while after.
+        self.looks = 0;
+        self.look_again();
+    }
+    fn look_again(&mut self) {
+        const LATER: [u32; 4] = [1000, 2500, 6000, 15_000];
+        if self.games.waiting() { self.timer_in(FRONT, 16_000); }
+        else if self.games.now.is_none() && self.waits_for_game() && let Some(&ms) = LATER.get(self.looks as usize) { self.looks += 1; self.timer_in(FRONT, ms); }
+        else { self.stop_timer(FRONT); }
+    }
+    fn timer(&mut self, id: usize) {
+        match id {
+            TICK => self.tick(),
+            FRONT => { let n = self.looks; if self.games.look() { self.front_changed(); } else { self.looks = n; self.look_again(); } }
+            SOON => {
+                self.stop_timer(SOON);
+                if let Some(v) = &self.vibrance { v.screens_changed(); }
+                let screen = self.screen();
+                if let (Engine::On(p), Some(s)) = (&mut self.engine, screen) { p.screen(s); }
+                if matches!(self.record, Record::Asked(_)) { self.try_record(); }
+                self.update();
+            }
+            LISTEN => { self.stop_timer(LISTEN); self.listen(); }
+            TYPED => { self.stop_timer(TYPED); self.typing(false); }
+            FLASH => { self.stop_timer(FLASH); self.flash = false; self.show(); }
+            TROPHY => { self.stop_timer(TROPHY); self.next_card(); }
+            TROPHY_CLIP => { self.stop_timer(TROPHY_CLIP); let (quick, seconds) = trophies::clip_of(&self.settings.replay); self.save(if quick { Which::Quick } else { Which::Last(seconds) }, None); }
+            hotkeys::TIMER => for a in self.hotkeys.look() { self.action(&a, false); },
+            _ => self.stop_timer(id),
+        }
+    }
+    fn event(&mut self, e: Event) {
+        match e {
+            Event::Built(n, _) if n != self.number => {}
+            Event::Built(_, Ok(p)) => {
+                self.engine = Engine::On(p);
+                (self.error, self.failures) = (None, 0);
+                self.timer_in(TICK, TICK_MS);
+                if self.again { self.again = false; self.apply_to_pipeline(); }
+                self.try_record();
+                self.update();
+            }
+            Event::Built(_, Err(e)) => {
+                warn!("pipeline: {e}");
+                self.engine = Engine::Off;
+                self.failures += 1;
+                // Not again and again: the card may be busy for a moment, or never do it.
+                self.retry = now() + match self.failures { 1 => 3, 2 => 15, 3 => 60, _ => 300 } * SECOND;
+                if self.error.as_deref() != Some(&e) { toast::show(&text::t(if self.records() { "toast.recordFailed" } else { "status.error" }), &e, Icon::Warning); }
+                self.error = Some(e);
+                self.record = Record::No;
+                self.update();
+            }
+            Event::Closed(n) => if n == self.number {
+                self.engine = Engine::Off;
+                self.update();
+            },
+            Event::Lost(n, e) => if n == self.number && matches!(self.engine, Engine::On(_)) {
+                warn!("pipeline: lost: {e}");
+                // The file ends with what it has; a new one goes on when the card is back.
+                let on = matches!(self.record, Record::On { .. });
+                if let Some(p) = self.pipeline() { p.stop_recording(); }
+                if on { self.record = Record::Asked(now()); }
+                self.build(true);
+                self.show();
+            },
+            Event::Saved(r, name, voice) => self.saved(r, name, voice),
+            Event::Recorded(d) => self.recorded(d),
+            Event::Shot(r, name, voice) => self.shot_taken(r, name, voice),
+            Event::Action(a) => self.action(&a, false),
+            Event::Heard(Action::Clip, t) => self.save(Which::All, Some(t)),
+            Event::Heard(Action::Shot, _) => self.shot(true),
+            Event::Trophy(c) => {
+                self.cards.add(c);
+                self.next_card();
+                if self.settings.trophies.save_clip && self.wants_replay() { self.timer_in(TROPHY_CLIP, trophies::CLIP_DELAY_MS as u32); }
+            }
+            Event::Ask(r, to) => { let _ = to.send(self.ask(r)); }
+        }
+    }
+    fn next_card(&mut self) {
+        let (card, again) = self.cards.next((now() / 10_000) as u64);
+        if let Some(c) = card {
+            if let Some(p) = trophies::theme::sound(c.tier) { chime::file(&p); }
+            toast::trophy(c, trophies::Theme::load());
+        }
+        if let Some(ms) = again { self.timer_in(TROPHY, ms as u32 + 1); }
+    }
+    fn power(&mut self, what: u32) {
+        match what {
+            PBT_APMSUSPEND => { info!("the PC goes to sleep"); self.away = true; if let Some(p) = self.pipeline() { p.stop_recording(); } self.update(); }
+            PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => if self.away {
+                info!("the PC is awake");
+                self.away = false;
+                // The card's driver and the screens take a moment.
+                self.retry = now() + 3 * SECOND;
+                self.soon(3200);
+            },
+            _ => {}
+        }
+    }
+    fn session(&mut self, what: u32) {
+        match what {
+            // Nothing to see on a locked PC; a recording under way goes on.
+            WTS_SESSION_LOCK | WTS_CONSOLE_DISCONNECT => { self.away = true; self.update(); }
+            WTS_SESSION_UNLOCK | WTS_CONSOLE_CONNECT => { self.away = false; self.retry = 0; self.front_changed(); self.update(); }
+            _ => {}
+        }
+    }
+    /// Windows shuts down: the recording's file is ended in the time there is.
+    fn windows_ends(&mut self) {
+        info!("Windows ends the session");
+        if let Some(p) = self.pipeline() { p.stop_recording(); }
+        let until = now() + 4 * SECOND;
+        while matches!(self.record, Record::On { .. } | Record::Ending { .. }) && now() < until {
+            if let Ok(Event::Recorded(d)) = self.events.recv_timeout(Duration::from_millis(100)) { self.recorded(d); }
+        }
+    }
+    fn leave(&mut self, restart: bool) {
+        if self.leaving.is_some() { return; }
+        info!("leaving{}", if restart { ", to start again" } else { "" });
+        self.leaving = Some(restart);
+        self.hotkeys.clear();
+        if self.saving || matches!(self.record, Record::On { .. }) { toast::show(&text::t("toast.leaving"), &text::t(if restart { "toast.leaving.restart" } else { "toast.leaving.close" }), Icon::Saved); }
+        if matches!(self.record, Record::On { .. }) { self.toggle_record(); } else if matches!(self.record, Record::Asked(_)) { self.record = Record::No; }
+        self.leave_when_done();
+    }
+    fn leave_when_done(&mut self) { if self.leaving.is_some() && !self.saving && !self.records() { self.update(); } }
+
+    // ------------------------------------------------------------ every five seconds while recording
+
+    fn tick(&mut self) {
+        let t = now();
+        self.show();
+        let Engine::On(p) = &self.engine else { return };
+        let s = p.stats();
+        let (due, bad) = (s.due.load(Relaxed), s.late.load(Relaxed) + s.lost.load(Relaxed));
+        self.guard.look(t, bad, due);
+        // No picture out of the encoder for ten seconds while it gets them: it hangs.
+        let stuck = p.newest() != 0 && t - p.newest() > 10 * SECOND && !self.away;
+        if self.guard.behind_for(t, 60 * SECOND) && !std::mem::replace(&mut self.told_behind, true) {
+            warn!("recording cannot keep up: {:.0} % of the pictures", self.guard.share().unwrap_or(0.0) * 100.0);
+            toast::show(&text::t("status.error"), &text::t("status.behind"), Icon::Warning);
+        }
+        if let Some(e) = p.replay_failed() {
+            warn!("replay: {e}");
+            if let Engine::On(p) = &mut self.engine { p.replay(true); }
+        }
+        if stuck && self.stopped_pictures < 3 {
+            self.stopped_pictures += 1;
+            warn!("no picture for ten seconds: a new session");
+            self.event(Event::Lost(self.number, "no picture".into()));
+            return;
+        }
+        if let Record::On { .. } = self.record && let Some(r) = self.pipeline().and_then(Pipeline::recorder) && let Some(free) = perf::free_bytes(&r.path) {
+            if free < FULL { warn!("recording: the disk is full"); self.toggle_record(); toast::show(&text::t("toast.recordSaved"), &text::t("toast.notSaved.disk"), Icon::Warning); }
+            else { self.low(free, &r.path); }
+        }
+        self.listen();
+    }
+    fn low(&mut self, free: u64, on: &Path) {
+        let t = now();
+        if free >= LOW || self.low_disk != 0 && t - self.low_disk < 6 * 3600 * SECOND { return; }
+        self.low_disk = t;
+        let drive = crate::store::drive_of(on).unwrap_or_else(|| on.to_string_lossy().into_owned());
+        toast::show(&text::t("toast.lowDisk"), &text::tf("toast.lowDiskBody", &[&size(free), &text::ltr(&drive)]), Icon::Warning);
+    }
+
+    // ------------------------------------------------------------ what the user asks for
+
+    fn action(&mut self, id: &str, by_voice: bool) {
+        info!("asked: {id}");
+        match id {
+            "save" => self.save(Which::All, None),
+            "quick" => self.save(Which::Quick, None),
+            "toggle" => { self.paused = !self.paused; self.retry = 0; self.update(); }
+            "record" => self.toggle_record(),
+            "pauseRecord" => self.pause_record(),
+            "screenshot" => self.shot(by_voice),
+            "mark" => self.mark(),
+            "exit" => self.leave(false),
+            "restart" => self.leave(true),
+            "deleteLast" => self.delete_last(),
+            _ => if let Some(l) = id.strip_prefix("length").and_then(|n| n.parse::<usize>().ok()).and_then(|n| self.settings.hotkeys.lengths.get(n.wrapping_sub(1))) { let s = l.seconds; self.save(Which::Last(s), None); },
+        }
+    }
+    /// Why there is no replay to save.
+    fn off_reason(&self) -> &'static str {
+        if !self.settings.replay.enabled { "toast.notSaved.off" } else if self.paused { "toast.notSaved.paused" } else if self.waits_for_game() { "toast.notSaved.waiting" }
+        else if self.error.is_some() { "toast.notSaved.failed" } else { "toast.notSaved.starting" }
+    }
+    fn not_saved(&self, why: &str) {
+        warn!("not saved: {why}");
+        let key = &self.settings.hotkeys.toggle_buffer;
+        let why = if why == "toast.notSaved.paused" && !key.is_empty() { text::tf("toast.notSaved.pausedKey", &[&text::ltr(key)]) } else { text::t(why) };
+        toast::show(&text::t("toast.notSaved"), &why, Icon::Warning);
+    }
+    /// The folder of what is recorded now.
+    fn name(&mut self, seconds: u32) -> String {
+        if self.window_mode() && let Some(p) = self.pipeline() && !p.stats().window_gone.load(Relaxed) && let Some(h) = p.want().window && let Some(a) = kairos_win::fore::of_window(HWND(h as _)) { return games::folder_of(&a); }
+        self.games.folder(seconds)
+    }
+    fn meta(&self, path: &Path, name: &str) -> FileMeta {
+        let created = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+        FileMeta { title: path.file_stem().unwrap_or_default().to_string_lossy().into_owned(), game: name.into(), created_unix: created, marks: vec![] }
+    }
+    /// `heard`: a phrase asked for it, begun then; the clip ends before it.
+    fn save(&mut self, which: Which, heard: Option<Ticks>) {
+        if self.saving { return self.not_saved("toast.notSaved.busy"); }
+        let (held, camera) = match self.pipeline() { Some(p) if p.replay_on() => (p.replay_seconds(), self.settings.camera.enabled && self.settings.camera.separate_file), _ => return self.not_saved(self.off_reason()) };
+        if held < 1.0 { return self.not_saved("toast.notSaved.starting"); }
+        let want = match which { Which::All => self.settings.replay.seconds, Which::Quick => self.settings.replay.quick_seconds, Which::Last(s) => s.min(self.settings.replay.seconds) };
+        let name = self.name(want);
+        let clips = self.clips_folder();
+        self.marks.retain(|m| now() - m < 21 * 60 * SECOND);
+        let path = names::free(&names::clip_file(&clips, &name, local_stamp(), self.settings.output.per_app_folders, "mp4"), None);
+        let Some(p) = self.pipeline() else { return };
+        if perf::free_bytes(&clips).is_some_and(|f| f < p.save_bytes(want.min(held as u32 + 1)) + (64 << 20)) { return self.not_saved("toast.notSaved.disk"); }
+        let t = now();
+        let job = Job { until: heard.unwrap_or(t), last: want, meta: self.meta(&path, &name), marks: self.marks.clone(), camera: (camera && matches!(which, Which::All)).then(|| library::camera_of(&path)), path, fresh: self.settings.replay.fresh_after_save };
+        let bus = self.bus.clone();
+        match p.save(job, move |r| bus.send(Event::Saved(r.map_err(|e| { warn!("save: {e}"); reason(&e).into() }), name, heard.is_some()))) {
+            Ok(()) => {
+                self.saving = true;
+                // A save during a recording marks its moment too.
+                if let Record::On { paused: false, .. } = self.record && let Some(r) = self.pipeline().and_then(Pipeline::recorder) { r.mark(); }
+            }
+            Err(e) => { warn!("save: {e}"); self.not_saved("toast.notSaved.write"); }
+        }
+    }
+    fn saved(&mut self, r: Result<Saved, String>, name: String, voice: bool) {
+        self.saving = false;
+        match r {
+            Ok(s) => {
+                info!("clip saved: {} ({:.1} s, {} MB)", s.path.display(), s.seconds, s.bytes >> 20);
+                self.keep(&s.path, &s.marks);
+                self.last_clip = Some(s.path.clone());
+                self.undo = Some(s.path.clone());
+                self.flash();
+                if self.settings.general.sound_on_save { self.chime(chime::saved); }
+                if self.settings.general.toast_on_save {
+                    let mut d = format!("{name} • {}", text::duration(s.seconds.round() as u64));
+                    if voice { d += &format!(" • {}", text::t("toast.byVoice")); }
+                    toast::show(&text::t("toast.saved"), &d, Icon::Saved);
+                }
+                if let Some(free) = perf::free_bytes(&s.path) { self.low(free, &s.path); }
+            }
+            Err(why) => self.not_saved(&why),
+        }
+        self.show();
+        self.leave_when_done();
+    }
+    /// Kairos's own lists, and the folder's limit.
+    fn keep(&mut self, path: &Path, marks: &[Ticks]) {
+        let (path, folder, limit) = (path.to_path_buf(), self.settings.clips(), self.settings.output.max_folder_gb);
+        let marks: Vec<f64> = marks.iter().map(|&m| m as f64 / SECOND as f64).collect();
+        behind(move || {
+            if let Err(e) = PathList::saved().add(&path) { warn!("clips list: {e}"); }
+            if !marks.is_empty() && let Err(e) = Marks::standard().add(&path, &marks) { warn!("marks: {e}"); }
+            if limit > 0 {
+                let n = library::clean_up(&folder, limit, false, &PathList::saved(), &PathList::kept(), &mut |p| if kairos_win::recycle(&[p.to_path_buf()]) { Ok(()) } else { Err(std::io::Error::other("held")) });
+                if n > 0 { info!("clips folder: {n} old ones removed"); }
+            }
+        });
+    }
+    /// Plays a sound; what records the whole PC leaves it out.
+    fn chime(&self, play: fn() -> u32) {
+        let ms = play();
+        if let Some(s) = self.sound() { s.chime(now() + (ms as i64 + 150) * 10_000); }
+    }
+    fn flash(&mut self) { self.flash = true; self.timer_in(FLASH, 1500); }
+
+    fn toggle_record(&mut self) {
+        match &self.record {
+            Record::No => { self.record = Record::Asked(now()); self.retry = 0; self.try_record(); self.update(); }
+            // Pressed again before it began.
+            Record::Asked(t) if now() - t > SECOND => { self.record = Record::No; self.update(); }
+            // A double press.
+            Record::On { since, .. } if now() - since < SECOND && self.leaving.is_none() => {}
+            Record::On { name, path, .. } => {
+                let (name, path) = (name.clone(), path.clone());
+                if let Some(p) = self.pipeline() { p.stop_recording(); }
+                self.record = Record::Ending { name, path };
+                self.show();
+            }
+            _ => {}
+        }
+    }
+    /// Starts the recording that was asked for, once there are pictures.
+    fn try_record(&mut self) {
+        let Record::Asked(since) = self.record else { return };
+        if !matches!(self.engine, Engine::On(_)) { return; }
+        let name = self.name(0);
+        let clips = self.clips_folder();
+        let path = names::free(&names::clip_file(&clips, &name, local_stamp(), self.settings.output.per_app_folders, "mp4"), None);
+        let meta = self.meta(&path, &name);
+        let Some(p) = self.pipeline() else { return };
+        if perf::free_bytes(&clips).is_some_and(|f| f < FULL) { self.record = Record::No; self.not_saved("toast.notSaved.disk"); return self.update(); }
+        let bus = self.bus.clone();
+        match p.record(path.clone(), meta, move |d| bus.send(Event::Recorded(d))) {
+            Ok(()) => {
+                info!("recording: started");
+                self.record = Record::On { name, path, since: now(), paused: false };
+                let key = &self.settings.hotkeys.record;
+                toast::show(&text::t("toast.recordStarted"), &if key.is_empty() { String::new() } else { text::tf("toast.recordHint", &[&text::ltr(key)]) }, Icon::Saved);
+            }
+            Err(_) if now() - since < 6 * SECOND => { self.soon(60); return; }
+            Err(e) => { warn!("recording: {e}"); self.record = Record::No; toast::show(&text::t("toast.recordFailed"), &text::t(reason(&e)), Icon::Warning); self.update(); }
+        }
+        self.show();
+    }
+    fn pause_record(&mut self) {
+        let Record::On { paused, .. } = &mut self.record else { return };
+        *paused = !*paused;
+        let on = *paused;
+        let Some(p) = self.pipeline() else { return };
+        p.pause_recording(on);
+        let d = p.recorder().map(|r| detail(r.seconds(), r.bytes())).unwrap_or_default();
+        toast::show(&text::t(if on { "toast.recordPaused" } else { "toast.recordResumed" }), &d, Icon::Saved);
+        self.show();
+    }
+    fn recorded(&mut self, d: Done) {
+        // Another one than the recording under way: a lost session's file.
+        let mine = match &self.record { Record::On { name, path, .. } | Record::Ending { name, path } if *path == d.path => Some(name.clone()), _ => None };
+        if mine.is_some() { self.record = Record::No; if let Some(p) = self.pipeline() { p.recording_done(); } }
+        let name = mine.unwrap_or_default();
+        info!("recording: {} ({:.1} s, {} MB)", d.path.display(), d.seconds, d.bytes >> 20);
+        if d.seconds > 0.0 {
+            self.keep(&d.path, &[]);
+            self.last_clip = Some(d.path.clone());
+        } else { let _ = std::fs::remove_file(&d.path); }
+        match &d.error {
+            Some(e) => { warn!("recording: {e}"); toast::show(&text::t("toast.recordSaved"), &text::t(reason(e)), Icon::Warning); }
+            None => {
+                self.flash();
+                if self.settings.general.toast_on_save { toast::show(&text::t("toast.recordSaved"), &format!("{name}{}{}", if name.is_empty() { "" } else { " • " }, detail(d.seconds, d.bytes)), Icon::Saved); }
+                if self.settings.general.sound_on_save { self.chime(chime::saved); }
+            }
+        }
+        // Settings changed meanwhile waited for its end.
+        self.apply_to_pipeline();
+        self.update();
+        self.leave_when_done();
+    }
+
+    fn shot(&mut self, voice: bool) {
+        let name = self.name(0);
+        let clips = self.clips_folder();
+        let path = names::free(&names::clip_file(&clips, &name, local_stamp(), self.settings.output.per_app_folders, "png"), None);
+        let copy = self.pipeline().map(Pipeline::shot);
+        let window = if self.window_mode() { games::chosen_window(&self.settings.capture.apps, None).map(|a| a.hwnd) } else { None };
+        let (screen, bus) = (self.screen(), self.bus.clone());
+        spawn("Screenshot", move || {
+            kairos_win::com(true);
+            unsafe { let _ = windows::Win32::System::Threading::SetThreadPriority(windows::Win32::System::Threading::GetCurrentThread(), windows::Win32::System::Threading::THREAD_PRIORITY_LOWEST); }
+            let make = || -> Result<PathBuf, String> {
+                let image = match copy.and_then(|rx| rx.recv_timeout(Duration::from_secs(3)).ok()) {
+                    Some(Ok(raw)) => raw.image(),
+                    _ => shot::alone(&screen.ok_or("no screen")?, window),
+                }.map_err(|e| e.to_string())?;
+                if let Some(d) = path.parent() { std::fs::create_dir_all(d).map_err(|e| e.to_string())?; }
+                let part = path.with_extension("png.tmp");
+                kairos_media::save_png(&part, &image).map_err(|e| e.to_string())?;
+                std::fs::rename(&part, &path).map_err(|e| e.to_string())?;
+                Ok(path)
+            };
+            bus.send(Event::Shot(make(), name, voice));
+        });
+    }
+    fn shot_taken(&mut self, r: Result<PathBuf, String>, name: String, voice: bool) {
+        match r {
+            Ok(p) => {
+                info!("screenshot: {}", p.display());
+                self.keep(&p, &[]);
+                self.last_shot = Some(p.clone());
+                self.undo = Some(p);
+                self.flash();
+                if self.settings.general.sound_on_save { self.chime(chime::shot); }
+                if self.settings.general.toast_on_save { toast::show(&text::t("toast.shot"), &if voice { format!("{name} • {}", text::t("toast.byVoice")) } else { name }, Icon::Saved); }
+            }
+            Err(e) => { warn!("screenshot: {e}"); toast::show(&text::t("toast.shotFailed"), "", Icon::Warning); }
+        }
+        self.show();
+    }
+    fn mark(&mut self) {
+        let recorder = if let Record::On { paused: false, .. } = self.record { self.pipeline().and_then(Pipeline::recorder) } else { None };
+        let replay = self.pipeline().is_some_and(Pipeline::replay_on);
+        if !replay && recorder.is_none() { toast::show(&text::t("toast.notMarked"), &text::t(self.off_reason()), Icon::Warning); return; }
+        if replay { self.marks.push(now()); }
+        if let Some(r) = recorder { r.mark(); }
+        toast::show(&text::t("toast.marked"), "", Icon::Saved);
+    }
+    fn delete_last(&mut self) {
+        let Some(p) = self.undo.take() else { return };
+        let files = library::files_of(&p);
+        info!("deleted: {}", p.display());
+        behind(move || { kairos_win::recycle(&files); });
+        if self.last_clip.as_ref() == Some(&p) { self.last_clip = None; }
+        if self.last_shot.as_ref() == Some(&p) { self.last_shot = None; }
+        self.show();
+    }
+
+    // ------------------------------------------------------------ settings and answers
+
+    fn apply(&mut self, s: Settings) {
+        let old = std::mem::replace(&mut self.settings, s);
+        let s = &self.settings;
+        text::set_language(&s.general.language);
+        if (&s.hotkeys, s.replay.quick_enabled) != (&old.hotkeys, old.replay.quick_enabled) { self.keys(); }
+        if self.settings.voice != old.voice { self.voice.configure(&self.settings.voice); }
+        if (&self.settings.colours, &self.settings.trophies) != (&old.colours, &old.trophies) { self.side_things(); }
+        if self.settings.general.start_with_windows != old.general.start_with_windows { autostart(self.settings.general.start_with_windows); }
+        if self.settings.output.folder != old.output.folder { self.clips_folder(); }
+        self.retry = 0;
+        self.apply_to_pipeline();
+        self.front_changed();
+        self.update();
+    }
+    /// Takes the settings over; a session they need anew waits for the end of a recording.
+    fn apply_to_pipeline(&mut self) {
+        let hears = self.hears();
+        let s = self.settings.clone();
+        let new = match &mut self.engine { Engine::On(p) => p.apply(&s, hears), Engine::Busy => { self.again = true; false } Engine::Off => false };
+        if let Some(l) = &self.listener { l.configure(pipeline::sound_config(&s, true)); }
+        if new && !matches!(self.record, Record::On { .. } | Record::Ending { .. }) { info!("settings: a new session"); self.build(true); }
+    }
+    fn typing(&mut self, on: bool) {
+        if on { self.typing = true; self.hotkeys.clear(); self.timer_in(TYPED, 6000); } else if std::mem::take(&mut self.typing) { self.stop_timer(TYPED); self.keys(); }
+    }
+    fn ask(&mut self, r: Request) -> Reply {
+        match r {
+            Request::Action { id } => self.action(&id, false),
+            Request::Status => return Reply::Status(Box::new(self.status())),
+            Request::Apply => { let (s, _) = Settings::load(&kairos_win::locale()); self.apply(s); }
+            Request::Live { rows } => { if let Some(s) = self.sound() { s.live(rows); } }
+            Request::Levels => { self.asked_levels = now(); self.listen(); return Reply::Levels { rows: self.sound().map(Sound::levels).unwrap_or_default() }; }
+            Request::Typing { on } => self.typing(on),
+            Request::Voice { op } => {
+                match op {
+                    VoiceOp::Enroll => self.voice.enroll(Action::Clip), VoiceOp::EnrollShot => self.voice.enroll(Action::Shot), VoiceOp::Test => self.voice.test(), VoiceOp::Cancel => self.voice.cancel(),
+                    VoiceOp::Delete => self.voice.delete(Action::Clip), VoiceOp::DeleteShot => self.voice.delete(Action::Shot),
+                }
+                self.listen();
+            }
+            Request::TrophyTest => for c in trophies::samples() { self.cards.add(c); self.next_card(); },
+            Request::DeleteLast => self.delete_last(),
+            Request::Exit => self.leave(false),
+            Request::Restart => self.leave(true),
+            // Answered on the pipe's thread.
+            Request::Caps => return Reply::Error { text: "caps".into() },
+        }
+        Reply::Ok
+    }
+    /// The trouble to show, the worst first.
+    fn trouble(&self) -> Option<String> {
+        if let Some(e) = &self.error { return Some(e.clone()); }
+        let note = self.folder_note.clone();
+        let Some(p) = self.pipeline() else { return note };
+        let s = p.stats();
+        if self.stopped_pictures >= 3 { return Some(text::t("status.error")); }
+        if self.guard.behind_for(now(), 60 * SECOND) { return Some(text::t("status.behind")); }
+        note.or_else(|| p.facts.notice.clone()).or_else(|| s.camera_silent.load(Relaxed).then(|| text::t("status.cameraBusy"))).or_else(|| match self.settings.capture.mode {
+            CaptureMode::Window if self.settings.capture.apps.is_empty() => Some(text::t("status.captureNoApp")),
+            CaptureMode::Window if p.want().window.is_none() => Some(text::t("status.captureGone")),
+            CaptureMode::Window if s.window_gone.load(Relaxed) => Some(text::t(if p.want().window.is_some_and(|h| unsafe { IsWindow(Some(HWND(h as _))) }.as_bool()) { "status.captureNoPicture" } else { "status.captureGone" })),
+            _ => None,
+        })
+    }
+    fn status(&mut self) -> Status {
+        let p = self.pipeline();
+        let r = p.and_then(Pipeline::recorder);
+        let facts = p.map(|p| p.facts.clone()).unwrap_or_default();
+        Status {
+            version: kairos_core::info::VERSION.into(), pid: std::process::id(), replay: p.is_some_and(Pipeline::replay_on), paused: self.paused, waiting_for_game: self.settings.replay.enabled && !self.paused && self.waits_for_game(),
+            replay_seconds: p.map_or(0, |p| p.replay_seconds() as u32), replay_target: self.settings.replay.seconds, replay_on_disk: facts.on_disk,
+            recording: matches!(self.record, Record::On { .. }), recording_paused: matches!(self.record, Record::On { paused: true, .. }),
+            recording_seconds: r.as_ref().map_or(0.0, |r| r.seconds()), recording_bytes: r.as_ref().map_or(0, |r| r.bytes()),
+            fps: p.map_or(0.0, |p| p.stats().fps_milli.load(Relaxed) as f64 / 1000.0), dropped: p.map_or(0, |p| p.stats().late.load(Relaxed) + p.stats().lost.load(Relaxed)),
+            encoder: facts.encoder, gpu: facts.gpu, width: facts.size.0, height: facts.size.1, game: self.games.now.as_ref().map(|g| g.name.clone()).unwrap_or_default(),
+            last_clip: self.last_clip.as_ref().map(|p| p.to_string_lossy().into_owned()), last_shot: self.last_shot.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            error: self.trouble(), clips_folder: self.settings.output.folder.clone(), camera_on: self.settings.camera.enabled && p.is_some_and(|p| !p.stats().camera_silent.load(Relaxed)),
+            quiet_rows: self.sound().map(Sound::quiet).unwrap_or_default(), keys_taken: self.hotkeys.taken.clone(), voice: self.voice.status(),
+        }
+    }
+
+    // ------------------------------------------------------------ the icon
+
+    fn show(&mut self) {
+        let recording = matches!(self.record, Record::On { .. });
+        RECORDING.store(recording, Relaxed);
+        let hold = matches!(self.record, Record::On { paused: false, .. });
+        unsafe { SetThreadExecutionState(if hold { ES_CONTINUOUS | ES_SYSTEM_REQUIRED } else { ES_CONTINUOUS }); }
+        let on = self.pipeline().is_some_and(Pipeline::replay_on);
+        let key = |k: &str, id: &str| if k.is_empty() { String::new() } else { text::tf(id, &[k]) };
+        let h = &self.settings.hotkeys;
+        let (state, parts) = if self.error.is_some() && !on { (tray::State::Error, [text::t("status.error"), String::new()]) }
+            else if recording { (tray::State::Recording, [text::t("status.recording"), key(&h.record, "toast.recordHint")]) }
+            else if !self.settings.replay.enabled { (tray::State::Paused, [text::t("status.off"), String::new()]) }
+            else if self.paused { (tray::State::Paused, [text::t("status.paused"), key(&h.toggle_buffer, "tray.tipResume")]) }
+            else if self.waits_for_game() { (tray::State::Waiting, [text::t("status.waiting"), String::new()]) }
+            else if on { (tray::State::Active, [text::tf("tray.tipOn", &[&text::duration(self.settings.replay.seconds as u64)]), key(&h.save, "tray.tipSave")]) }
+            else { (tray::State::Waiting, [text::t("status.starting"), String::new()]) };
+        let words: Vec<String> = parts.into_iter().filter(|p| !p.is_empty()).collect();
+        let tip = text::tf("tray.tip", &[&words.join(" · ")]);
+        let tip = if text::rtl() { format!("\u{202B}{tip}\u{202C}") } else { tip };
+        self.tray.set(if self.flash { tray::State::Saved } else { state }, tip);
+    }
+    fn menu(&mut self) -> Vec<Item> {
+        let h = &self.settings.hotkeys;
+        let item = |id, words: String, key: &str| Item { id, text: words, key: key.into() };
+        let line = Item::default;
+        let (recording, rec_paused) = match self.record { Record::On { paused, .. } => (true, paused), _ => (false, false) };
+        let mut v = vec![item("save", text::t("tray.save"), &h.save)];
+        if self.settings.replay.quick_enabled { v.push(item("quick", text::tf("tray.quick", &[&text::duration(self.settings.replay.quick_seconds as u64)]), &h.quick)); }
+        v.push(item("screenshot", text::t("tray.screenshot"), &h.screenshot));
+        if recording { v.push(item("pauseRecord", text::t(if rec_paused { "tray.resumeRecord" } else { "tray.pauseRecord" }), &h.effective_pause())); }
+        else { v.push(item("toggle", text::t(if self.paused { "tray.resume" } else { "tray.pause" }), &h.toggle_buffer)); }
+        v.push(item("record", text::t(if recording { "tray.recordStop" } else { "tray.recordStart" }), &h.record));
+        v.push(line());
+        v.push(item("folder", text::t("tray.openFolder"), ""));
+        self.undo = self.undo.take().filter(|p| p.exists());
+        let picture = |p: &PathBuf| library::kind_of(p) == Some(Kind::Picture);
+        if let Some(p) = self.last() { v.push(item("share", text::t(if picture(&p) { "tray.shareLastShot" } else { "tray.share" }), "")); }
+        if let Some(p) = &self.undo { v.push(item("deleteLast", text::t(if picture(p) { "tray.deleteLastShot" } else { "tray.deleteLast" }), "")); }
+        v.push(item("open", text::t("tray.settings"), ""));
+        v.push(line());
+        v.push(item("exit", text::t("tray.exit"), ""));
+        v
+    }
+    /// The last thing saved, still there.
+    fn last(&self) -> Option<PathBuf> { self.undo.clone().or_else(|| self.last_clip.clone()).or_else(|| self.last_shot.clone()).filter(|p| p.exists()) }
+    fn chosen(&mut self, id: &str) {
+        match id {
+            "folder" => { let f = self.clips_folder(); let _ = std::fs::create_dir_all(&f); kairos_win::open(f); }
+            "share" => if let Some(p) = self.last() { open_window(&["--share", &p.to_string_lossy()]); },
+            "open" => open_window(&[]),
+            id => self.action(id, false),
+        }
+    }
+}
+#[derive(Clone, Copy)]
+enum Which { All, Quick, Last(u32) }
+
+fn spawn(name: &str, f: impl FnOnce() + Send + 'static) { if let Err(e) = std::thread::Builder::new().name(name.into()).spawn(f) { warn!("no thread for {name}: {e}"); } }
+/// Small file work, behind everything else.
+fn behind(f: impl FnOnce() + Send + 'static) { spawn("Files", move || { perf::background_thread(); kairos_win::com(false); f(); }); }
+fn usable(folder: &Path) -> bool {
+    if folder.as_os_str().is_empty() || std::fs::create_dir_all(folder).is_err() { return false; }
+    let probe = folder.join(format!(".kairos-{}", std::process::id()));
+    let ok = std::fs::write(&probe, b"").is_ok();
+    let _ = std::fs::remove_file(probe);
+    ok
+}
+/// What a failed write is to the user.
+fn reason(e: &std::io::Error) -> &'static str { if matches!(e.raw_os_error(), Some(112 | 39)) || e.kind() == std::io::ErrorKind::StorageFull { "toast.notSaved.disk" } else { "toast.notSaved.write" } }
+/// The run value. A run with a data folder of its own never touches the installed one's.
+fn autostart(on: bool) {
+    if kairos_core::paths::own_data() { return; }
+    const KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+    let value = kairos_core::info::RUN_VALUE;
+    let has = kairos_win::reg::read_string(windows::Win32::System::Registry::HKEY_CURRENT_USER, KEY, value);
+    let Ok(exe) = std::env::current_exe() else { return };
+    let command = format!("\"{}\" --background", exe.display());
+    if on && has.as_deref() != Some(&command) { kairos_win::reg::write_string(KEY, value, &command); }
+    if !on && has.is_some() { kairos_win::reg::delete_value(KEY, value); }
+}

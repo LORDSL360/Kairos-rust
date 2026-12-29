@@ -1,0 +1,231 @@
+//! One session of recording: the card's device, the picture thread, the sound thread and where their packets go. It is built
+//! off the main thread and gone whole when nothing records.
+use crate::capture;
+use crate::displays::Screen;
+use crate::record::{Done, Recorder};
+use crate::replay::{Job, Router, Saved};
+use crate::sound::{self, Sound};
+use crate::store;
+use crate::video::{self, Cmd, Video, Which};
+use crate::{camera, perf, shot};
+use kairos_core::quality;
+use kairos_core::mp4::FileMeta;
+use kairos_core::packet::{Codec, TrackInfo, TrackKind};
+use kairos_core::ring::{MemStore, Ring, RingStore};
+use kairos_core::settings::{Video as VideoSettings, *};
+use kairos_core::{info, text, warn};
+use kairos_media::{EncoderConfig, Gpu, RateMode};
+use kairos_win::now;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, mpsc};
+use windows::core::{Error, Result};
+
+/// What to build.
+#[derive(Clone)]
+pub struct Want {
+    pub settings: Settings,
+    pub screen: Screen,
+    pub window: Option<isize>,
+    pub game: u32,
+    pub replay: bool,
+    pub clips: PathBuf,
+}
+/// What the status page shows of it.
+#[derive(Clone, Debug, Default)]
+pub struct Facts {
+    pub encoder: String, pub gpu: String, pub size: (u32, u32), pub fps: u32, pub on_disk: bool,
+    /// What did not go as chosen, in words.
+    pub notice: Option<String>,
+}
+
+/// Media Foundation started for as long as this lives.
+struct Media;
+impl Media { fn new() -> Result<Media> { kairos_media::startup()?; Ok(Media) } }
+impl Drop for Media { fn drop(&mut self) { kairos_media::shutdown(); } }
+
+// Fields drop in this order: the threads that make packets before the place they go to, the device last.
+pub struct Pipeline { video: Video, sound: Option<Sound>, router: Arc<Router>, pub facts: Facts, want: Want, seconds_kbps: u32, camera_file: bool, sound_config: sound::Config, hdr: bool, codec: Codec, _gpu: Arc<Gpu>, _media: Media }
+
+pub struct Hooks {
+    /// The pipeline ended by itself.
+    pub lost: Box<dyn FnOnce(String) + Send>,
+    pub ear: Option<sound::Ear>,
+}
+
+/// The size of the picture: the chosen one, or the 9:16 layout's of the same height.
+pub fn size_of(v: &VideoSettings, camera: &Camera, screen: (u32, u32)) -> (u32, u32) {
+    let (w, h) = quality::output_size(v.resolution, screen.0.max(2), screen.1.max(2));
+    if camera.enabled && camera.layout == CameraLayout::Vertical { camera::vertical_size(h.min(w)) } else { (w, h) }
+}
+/// How many bits these settings mean: a preset's quality under its cap, or the user's own bitrate to the number.
+pub fn rate(v: &VideoSettings, size: (u32, u32)) -> RateMode {
+    if v.quality == QualityPreset::Custom { return RateMode::Bitrate { kbps: v.custom_mbps * 1000 }; }
+    let p = quality::plan(v.codec, v.quality, size.0, size.1, v.fps, v.custom_cq, v.custom_mbps);
+    RateMode::Quality { cq: p.cq, max_kbps: p.max_kbps }
+}
+/// Seconds between key pictures: what a save starts at.
+const KEY_SECONDS: u32 = 1;
+/// What the encoder is asked for: exactly what was chosen. Only its speed gives way when it does not start so.
+fn encoders(v: &VideoSettings, size: (u32, u32), hdr: bool) -> Vec<EncoderConfig> {
+    let level: u32 = v.preset.trim_start_matches('p').parse().unwrap_or(5);
+    let speed = match level { 0..=2 => 0, 3 | 4 => 1, _ => 2 };
+    (0..=speed).rev().map(|speed| EncoderConfig {
+        codec: v.codec.into(), width: size.0, height: size.1, fps: (v.fps, 1), rate: rate(v, size),
+        gop_frames: KEY_SECONDS * v.fps, b_frames: 0, hdr,
+        // The made-up run's only: a PC without a card's encoder is told so.
+        software: crate::fake(), speed,
+    }).collect()
+}
+/// "2560×1440, 60 FPS".
+fn shape(size: (u32, u32), fps: u32) -> String { text::ltr(&format!("{}×{}, {fps} FPS", size.0, size.1)) }
+
+impl Pipeline {
+    /// Takes a few tenths of a second; an error is in words for the user. `old` is let go first (a screen is copied and an encoder held by one session only).
+    pub fn build(want: Want, old: Option<Pipeline>, hooks: Hooks) -> std::result::Result<Pipeline, String> {
+        drop(old);
+        Self::make(want, hooks).map_err(|e| e.message())
+    }
+    fn make(want: Want, hooks: Hooks) -> Result<Pipeline> {
+        let begun = now();
+        let media = Media::new()?;
+        let gpu = Gpu::new(capture::adapter_of(&want.screen.device).as_ref())?;
+        perf::raise_gpu(&gpu);
+        let s = &want.settings;
+        let v = &s.video;
+        let size = size_of(v, &s.camera, want.screen.size());
+        // HDR is a matter of HEVC and AV1, and of a screen that shows it.
+        let hdr = v.hdr && want.screen.hdr && v.codec != VideoCodec::H264;
+
+        let sound_config = sound_config(s, hooks.ear.is_some());
+        let router = Arc::new(Router::default());
+        // A PC with no sound service still records its picture.
+        let sound = match Sound::start(sound_config.clone(), want.game, Some(router.sound()), hooks.ear) {
+            Ok((sound, tracks)) => { router.sound_tracks(tracks); Some(sound) }
+            Err(e) => { warn!("sound: cannot start: {e}"); None }
+        };
+        let camera_file = s.camera.enabled && s.camera.separate_file;
+        let lost = Arc::new(Mutex::new(Some(hooks.lost)));
+        let r = router.clone();
+        let (video, started) = Video::start(gpu.clone(), video::Config {
+            screen: want.screen.clone(), window: want.window, cursor: s.capture.capture_cursor, camera: s.camera.clone(), encoders: encoders(v, size, hdr),
+            // The camera's file has the camera's own size and rate.
+            camera_file: camera_file.then(|| EncoderConfig { codec: Codec::H264, fps: (v.fps.min(30), 1), rate: RateMode::Quality { cq: 21, max_kbps: 16_000 }, gop_frames: v.fps.min(30), speed: 0, software: crate::fake(), ..Default::default() }),
+        }, Box::new(move |track, which| r.video(track, which == Which::Camera)), Box::new(move |e: Error| {
+            if let Some(f) = lost.lock().unwrap_or_else(|e| e.into_inner()).take() { f(e.message()); }
+        })).map_err(|e| {
+            // Nothing else is recorded in its place: the user decides.
+            warn!("the encoder did not start: {e}");
+            let name = format!("{}{}", Codec::from(v.codec).label(), if hdr { " HDR" } else { "" });
+            Error::new(e.code(), text::tf("status.encoderCant", &[&name, &shape(size, v.fps)]))
+        })?;
+        let e = &started.config;
+        let facts = Facts { encoder: format!("{} {}", started.encoder, e.codec.label()), gpu: gpu.name.clone(), size: (e.width, e.height), fps: e.fps.0, on_disk: false, notice: None };
+        info!("pipeline: {} on {}, {}x{} at {}{}, in {} ms", facts.encoder, facts.gpu, e.width, e.height, e.fps.0, if e.hdr { " HDR" } else { "" }, (now() - begun) / 10_000);
+        let audio = router.sound_track_list().len() as u32 * s.audio.bitrate_kbps;
+        let mut p = Pipeline { video, sound, router, facts, seconds_kbps: e.rate.max_kbps() + audio, camera_file, sound_config, hdr: e.hdr, codec: e.codec, want: want.clone(), _gpu: gpu, _media: media };
+        p.replay(want.replay);
+        Ok(p)
+    }
+
+    /// The replay on or off; what it held goes.
+    pub fn replay(&mut self, on: bool) {
+        self.want.replay = on;
+        if !on { self.router.replay(None, None); return; }
+        let r = self.want.settings.replay.clone();
+        let seconds = r.seconds.max(if r.quick_enabled { r.quick_seconds } else { 0 }) + KEY_SECONDS + 2;
+        let ring = self.ring("replay", seconds, self.seconds_kbps, self.tracks());
+        self.facts.on_disk = ring.as_ref().is_some_and(|r| r.1);
+        if r.on_disk && !self.facts.on_disk && self.facts.notice.is_none() { self.facts.notice = Some(text::t("status.diskReplayFailed")); }
+        let camera = if self.camera_file { self.ring("camera", seconds, 20_000, self.tracks().into_iter().take(2).collect()).map(|r| r.0) } else { None };
+        self.router.replay(ring.map(|r| r.0), camera);
+    }
+    fn tracks(&self) -> Vec<TrackInfo> {
+        let (w, h) = self.facts.size;
+        let video = TrackInfo { codec: self.codec, name: "Video".into(), kind: TrackKind::Video { width: w, height: h, fps: (self.facts.fps, 1), hdr: self.hdr }, bitrate: self.seconds_kbps * 1000, config: vec![] };
+        std::iter::once(video).chain(self.router.sound_track_list()).collect()
+    }
+    /// The second value: it is on a drive. One with less room than the chosen length can need says so.
+    fn ring(&mut self, name: &str, seconds: u32, kbps: u32, tracks: Vec<TrackInfo>) -> Option<(Ring, bool)> {
+        let span = seconds as i64 * kairos_core::packet::SECOND;
+        // The most it can take, at the highest bitrate all along.
+        let bytes = quality::ring_bytes(kbps, seconds);
+        let enough = kbps as u64 * 125 * seconds as u64;
+        let r = self.want.settings.replay.clone();
+        if r.on_disk && let Some(store) = store::open(name, r.disk_drive.as_deref(), &self.want.clips, bytes) {
+            if store.capacity() < enough { self.short(); }
+            match Ring::new(Box::new(store), span, tracks.clone()) { Ok(r) => return Some((r, true)), Err(e) => warn!("replay: {e}") }
+        }
+        // A quarter of the PC's memory at most, and half of what is free: the game needs the rest.
+        let (all, free) = perf::memory();
+        let bytes = quality::ring_bytes_in_ram(kbps, seconds, all, free);
+        if bytes < enough { self.short(); }
+        info!("replay: {} MB of memory at most", bytes >> 20);
+        Ring::new(Box::new(MemStore::new(bytes)), span, tracks).inspect_err(|e| warn!("replay: {e}")).ok().map(|r| (r, false))
+    }
+
+    fn short(&mut self) { self.facts.notice.get_or_insert(text::tf("status.replayShort", &[&text::duration(self.want.settings.replay.seconds as u64)])); }
+    pub fn replay_seconds(&self) -> f64 { self.router.ring().map_or(0.0, |r| r.seconds()) }
+    pub fn replay_on(&self) -> bool { self.router.ring().is_some() }
+    /// Why the replay takes nothing more.
+    pub fn replay_failed(&self) -> Option<String> { self.router.ring()?.failed() }
+    pub fn save(&self, job: Job, done: impl FnOnce(std::io::Result<Saved>) + Send + 'static) -> std::io::Result<()> { self.router.save(job, done) }
+    pub fn save_bytes(&self, seconds: u32) -> u64 { self.seconds_kbps as u64 * 125 * seconds as u64 / 2 }
+
+    /// False: no picture came out of the encoder yet.
+    pub fn record(&self, path: PathBuf, meta: FileMeta, done: impl FnOnce(Done) + Send + 'static) -> std::io::Result<()> {
+        let (tracks, camera) = self.router.tracks().ok_or_else(|| std::io::Error::other("no picture yet"))?;
+        let camera = camera.and_then(|t| Recorder::start(camera_of(&path), t, meta.clone(), |d| if let Some(e) = d.error { warn!("camera recording: {e}"); }).inspect_err(|e| warn!("camera recording: {e}")).ok());
+        let main = Recorder::start(path, tracks, meta, done)?;
+        self.router.set_recorders(Some(Arc::new(main)), camera.map(Arc::new));
+        self.video.send(Cmd::Key);
+        Ok(())
+    }
+    pub fn recorder(&self) -> Option<Arc<Recorder>> { self.router.recorder() }
+    pub fn stop_recording(&self) { self.router.each_recorder(Recorder::stop); }
+    pub fn pause_recording(&self, on: bool) {
+        self.router.each_recorder(if on { Recorder::pause } else { Recorder::resume });
+        if !on { self.video.send(Cmd::Key); }
+    }
+    /// The recording's file is closed.
+    pub fn recording_done(&self) { self.router.set_recorders(None, None); }
+
+    pub fn window(&mut self, w: Option<isize>) { if self.want.window != w { self.want.window = w; self.video.send(Cmd::Window(w)); } }
+    pub fn screen(&mut self, s: Screen) { if self.want.screen != s { self.want.screen = s.clone(); self.video.send(Cmd::Screen(Box::new(s))); } }
+    pub fn game(&mut self, pid: u32) { self.want.game = pid; if let Some(s) = &self.sound { s.game(pid); } }
+    pub fn shot(&self) -> mpsc::Receiver<Result<shot::Raw>> { let (tx, rx) = mpsc::channel(); self.video.send(Cmd::Shot(tx)); rx }
+    pub fn sound(&self) -> Option<&Sound> { self.sound.as_ref() }
+    pub fn stats(&self) -> &video::Stats { self.video.stats() }
+    pub fn newest(&self) -> i64 { self.router.newest() }
+    pub fn want(&self) -> &Want { &self.want }
+
+    /// Whether other settings need another session; else they are taken over now.
+    pub fn apply(&mut self, s: &Settings, voice: bool) -> bool {
+        let old = &self.want.settings;
+        let video = |s: &Settings| { let mut v = s.video.clone(); v.more = Default::default(); v };
+        let camera = |s: &Settings| (s.camera.enabled, s.camera.device.clone(), s.camera.layout, s.camera.separate_file);
+        let mode = |s: &Settings| (s.capture.mode, s.capture.monitor_id.clone());
+        let sound = sound_config(s, voice);
+        if video(s) != video(old) || camera(s) != camera(old) && (s.camera.enabled || old.camera.enabled) || mode(s) != mode(old)
+            || sound.plan().tracks != self.sound_config.plan().tracks || s.audio.bitrate_kbps != old.audio.bitrate_kbps || voice != self.sound_config.voice { return true; }
+        if s.camera != old.camera { self.video.send(Cmd::Camera(s.camera.clone())); }
+        if s.capture.capture_cursor != old.capture.capture_cursor { self.video.send(Cmd::Cursor(s.capture.capture_cursor)); }
+        if s.audio != old.audio && let Some(x) = &self.sound { x.configure(sound.clone()); }
+        self.sound_config = sound;
+        // What the replay holds stays when only what a save takes of it changed.
+        let ring = |r: &Replay| (r.on_disk, r.disk_drive.clone(), r.seconds.max(if r.quick_enabled { r.quick_seconds } else { 0 }));
+        let replay = ring(&s.replay) != ring(&old.replay);
+        self.want.settings = s.clone();
+        if replay && self.want.replay { self.replay(true); }
+        false
+    }
+}
+
+/// "….camera.mp4": where a clip's own camera file is.
+pub fn camera_of(clip: &std::path::Path) -> PathBuf { clip.with_extension("camera.mp4") }
+
+/// The sound rows of these settings.
+pub fn sound_config(s: &Settings, voice: bool) -> sound::Config {
+    sound::Config { audio: s.audio.clone(), game_only: s.capture.mode == CaptureMode::Screen, voice, start: session_start() }
+}
+/// One start for every session of this run, so a new session's sound goes on where the last one's clock was.
+fn session_start() -> i64 { static T: std::sync::OnceLock<i64> = std::sync::OnceLock::new(); *T.get_or_init(now) }

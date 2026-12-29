@@ -96,6 +96,8 @@
   "status.encoderFallback": "Gravando com {0}, porque {1} não funciona neste PC",
   "status.cardFailed": "Sua placa de vídeo não conseguiu gravar, então a CPU grava (até 1080p30). Reinstalar o driver dela costuma resolver",
   "status.noHdr": "Sua placa de vídeo não consegue gravar em HDR, então os clipes ficam em SDR",
+  "status.encoderCant": "Sua placa de vídeo não consegue gravar em {0} a {1}, então nada é gravado. Escolha outro formato, resolução ou FPS em Qualidade",
+  "status.replayShort": "Não há espaço livre suficiente para {0} de replay, então ele pode guardar menos. Libere espaço ou escolha outra unidade",
   "status.behind": "A gravação não está dando conta, então os clipes podem sair congelados. Diminua o FPS ou a resolução em Qualidade, ou limite o FPS do jogo um pouco abaixo do da sua tela",
   "status.audioDevice": "O Kairos não ouve o som de {0}. Em Áudio, escolha-o pelo nome ou coloque o headset em Estéreo",
   "status.spatialSound": "O som espacial (Windows Sonic, Dolby Atmos ou DTS) tira as vozes do som de um único app. Desative-o ou grave todo o som do PC",
@@ -1169,5 +1171,7 @@
   "editor.captions.source.characters": "Personagens do jogo",
   "editor.captions.sourcesTip": "Escolha quais vozes recebem legendas",
   "editor.captions.fromGame": "Do jogo",
-  "general.captionsArabic": "Modelo de legendas em árabe"
+  "general.captionsArabic": "Modelo de legendas em árabe",
+  "uikit.cut": "Recortar",
+  "uikit.paste": "Colar"
 }

@@ -96,6 +96,8 @@
   "status.encoderFallback": "Recording with {0}, because {1} doesn't work on this PC",
   "status.cardFailed": "Your graphics card couldn't start recording, so the CPU does (1080p30 max). Reinstalling its driver usually fixes it",
   "status.noHdr": "Your graphics card can't record HDR, so clips are SDR",
+  "status.encoderCant": "Your graphics card can't record {0} at {1}, so nothing is recorded. Choose another format, resolution or FPS on the Quality page",
+  "status.replayShort": "There isn't enough free space for {0} of replay, so it may hold less. Free some space or choose another drive",
   "status.behind": "Recording can't keep up, so clips may come out frozen. Lower the FPS or resolution on the Quality page, or cap the game's FPS a little below your screen's",
   "status.audioDevice": "Kairos can't hear the sound from {0}. In Audio, pick it by name, or set the headset to Stereo",
   "status.spatialSound": "Spatial sound (Windows Sonic, Dolby Atmos or DTS) leaves voices out of a single app's sound. Turn it off, or record all PC sound",
@@ -1169,5 +1171,7 @@
   "editor.captions.source.characters": "Game characters",
   "editor.captions.sourcesTip": "Choose whose voice gets captions",
   "editor.captions.fromGame": "From the game",
-  "general.captionsArabic": "Arabic captions model"
+  "general.captionsArabic": "Arabic captions model",
+  "uikit.cut": "Cut",
+  "uikit.paste": "Paste"
 }

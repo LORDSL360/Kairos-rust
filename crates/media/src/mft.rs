@@ -1,0 +1,191 @@
+//! Small helpers over Media Foundation's attributes, types, samples and encoder lists.
+use crate::Gpu;
+use kairos_core::packet::Codec;
+use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG};
+use windows::Win32::Media::MediaFoundation::*;
+use windows::Win32::System::Com::{CoTaskMemFree, IAgileObject};
+use windows::Win32::System::Variant::VARIANT;
+use windows::core::{GUID, Interface, PWSTR, Result};
+
+/// A Media Foundation object used from another thread than its maker's: they are all free-threaded, the bindings only do not say so.
+#[derive(Clone)]
+pub struct Free<T>(pub T);
+unsafe impl<T> Send for Free<T> {}
+unsafe impl<T> Sync for Free<T> {}
+impl<T> std::ops::Deref for Free<T> { type Target = T; fn deref(&self) -> &T { &self.0 } }
+
+/// Two 32-bit halves in one attribute (sizes and ratios).
+pub fn pair(a: u32, b: u32) -> u64 { (a as u64) << 32 | b as u64 }
+pub fn unpair(v: u64) -> (u32, u32) { ((v >> 32) as u32, v as u32) }
+
+pub fn subtype(codec: Codec) -> GUID {
+    match codec { Codec::H264 => MFVideoFormat_H264, Codec::Hevc => MFVideoFormat_HEVC, Codec::Av1 => MFVideoFormat_AV1, Codec::Aac => MFAudioFormat_AAC }
+}
+pub fn attributes(n: u32) -> Result<IMFAttributes> {
+    let mut a = None;
+    unsafe { MFCreateAttributes(&mut a, n)?; }
+    a.ok_or_else(|| E_FAIL.into())
+}
+pub fn text(a: &IMFAttributes, key: &GUID) -> Option<String> {
+    let (mut p, mut n) = (PWSTR::null(), 0);
+    unsafe {
+        a.GetAllocatedString(key, &mut p, &mut n).ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as _));
+        s
+    }
+}
+pub fn blob(a: &IMFAttributes, key: &GUID) -> Option<Vec<u8>> {
+    unsafe {
+        let mut b = vec![0; a.GetBlobSize(key).ok()? as usize];
+        a.GetBlob(key, &mut b, None).ok()?;
+        Some(b)
+    }
+}
+
+/// A video type with everything both sides of an encoder agree on: size, rate, square pixels, and how colours are stored.
+pub fn video_type(subtype: &GUID, width: u32, height: u32, fps: (u32, u32), hdr: bool) -> Result<IMFMediaType> {
+    unsafe {
+        let t = MFCreateMediaType()?;
+        t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+        t.SetGUID(&MF_MT_SUBTYPE, subtype)?;
+        t.SetUINT64(&MF_MT_FRAME_SIZE, pair(width, height))?;
+        t.SetUINT64(&MF_MT_FRAME_RATE, pair(fps.0, fps.1))?;
+        t.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pair(1, 1))?;
+        t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+        let (primaries, transfer, matrix) = if hdr { (MFVideoPrimaries_BT2020.0, MFVideoTransFunc_2084.0, MFVideoTransferMatrix_BT2020_10.0) }
+            else { (MFVideoPrimaries_BT709.0, MFVideoTransFunc_709.0, MFVideoTransferMatrix_BT709.0) };
+        t.SetUINT32(&MF_MT_VIDEO_PRIMARIES, primaries as u32)?;
+        t.SetUINT32(&MF_MT_TRANSFER_FUNCTION, transfer as u32)?;
+        t.SetUINT32(&MF_MT_YUV_MATRIX, matrix as u32)?;
+        t.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)?;
+        Ok(t)
+    }
+}
+
+/// The encoders for `codec`, best first: the hardware ones of `gpu`'s own adapter, or the CPU's.
+pub fn encoders(gpu: &Gpu, codec: Codec, software: bool) -> Vec<IMFActivate> {
+    let output = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: subtype(codec) };
+    let (mut list, mut n) = (std::ptr::null_mut(), 0);
+    let found = unsafe {
+        if software {
+            MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER, None, Some(&output), &mut list, &mut n)
+        } else {
+            attributes(1).and_then(|a| {
+                let luid = [gpu.luid.LowPart.to_le_bytes(), gpu.luid.HighPart.to_le_bytes()].concat();
+                a.SetBlob(&MFT_ENUM_ADAPTER_LUID, &luid)?;
+                MFTEnum2(MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER, None, Some(&output), &a, &mut list, &mut n)
+            })
+        }
+    };
+    let mut all = unsafe { take_list(list, n) };
+    if found.is_err() || software { return all; }
+    // Drivers name their maker ("VEN_10DE"): another card's encoder cannot read this one's textures.
+    let rank = |a: &IMFActivate| match vendor(a) { Some(v) if v == gpu.vendor => 0, None => 1, Some(_) => 2 };
+    all.retain(|a| rank(a) < 2);
+    all.sort_by_key(rank);
+    all
+}
+/// Takes over a list Media Foundation allocated.
+pub unsafe fn take_list(list: *mut Option<IMFActivate>, n: u32) -> Vec<IMFActivate> {
+    if list.is_null() { return vec![]; }
+    unsafe {
+        let all = (0..n as usize).filter_map(|i| std::ptr::read(list.add(i))).collect();
+        CoTaskMemFree(Some(list as _));
+        all
+    }
+}
+pub fn vendor(a: &IMFAttributes) -> Option<u32> {
+    let s = text(a, &MFT_ENUM_HARDWARE_VENDOR_ID_Attribute)?;
+    let hex = s.to_ascii_uppercase();
+    let hex = hex.split("VEN_").nth(1)?.get(..4)?;
+    u32::from_str_radix(hex, 16).ok()
+}
+/// The encoder as people know it.
+pub fn encoder_name(vendor: Option<u32>, friendly: &str, software: bool) -> String {
+    match vendor {
+        _ if software => "CPU".into(),
+        Some(0x10DE) => "NVIDIA NVENC".into(),
+        Some(0x1002 | 0x1022) => "AMD AMF".into(),
+        Some(0x8086) => "Intel Quick Sync".into(),
+        _ if friendly.is_empty() => "Media Foundation".into(),
+        _ => friendly.into(),
+    }
+}
+
+/// Encoder properties. Which exist differs by maker, so each is a wish; what was refused is kept for one log line.
+pub struct Props { api: Option<ICodecAPI>, pub refused: Vec<&'static str> }
+impl Props {
+    pub fn of(mft: &IMFTransform) -> Props { Props { api: mft.cast().ok(), refused: vec![] } }
+    pub fn set(&mut self, name: &'static str, key: &GUID, value: impl Into<VARIANT>) -> bool {
+        let value = value.into();
+        let done = self.api.as_ref().is_some_and(|a| unsafe { a.SetValue(key, &value).is_ok() });
+        if !done && !self.refused.contains(&name) { self.refused.push(name); }
+        done
+    }
+    /// What a property is now, when the encoder says.
+    pub fn get(&self, key: &GUID) -> Option<u32> { unsafe { self.api.as_ref()?.GetValue(key).ok() }.and_then(|v| u32::try_from(&v).ok()) }
+    /// The highest value a property takes, when the encoder says.
+    pub fn highest(&self, key: &GUID) -> Option<u64> {
+        let (mut low, mut high, mut step) = (VARIANT::default(), VARIANT::default(), VARIANT::default());
+        unsafe { self.api.as_ref()?.GetParameterRange(key, &mut low, &mut high, &mut step).ok()?; }
+        u64::try_from(&high).ok().or_else(|| u32::try_from(&high).ok().map(u64::from)).filter(|&v| v > 0)
+    }
+}
+
+/// Lives in a sample: what it holds is let go when the last reader of the sample is done.
+#[windows::core::implement(IAgileObject)]
+pub struct Hold(#[allow(dead_code)] pub crate::Picture);
+impl windows::Win32::System::Com::IAgileObject_Impl for Hold_Impl {}
+/// Where a sample keeps its `Hold`.
+pub const HELD: GUID = GUID::from_u128(0x6b2f7d0e_3c51_4b7e_9d0a_51c4a1f0e7b3);
+
+/// A buffer's bytes while they are locked.
+pub fn with_bytes<R>(buffer: &IMFMediaBuffer, f: impl FnOnce(&[u8]) -> R) -> Result<R> {
+    let (mut p, mut n) = (std::ptr::null_mut(), 0);
+    unsafe {
+        buffer.Lock(&mut p, None, Some(&mut n))?;
+        let r = f(if p.is_null() { &[] } else { std::slice::from_raw_parts(p, n as usize) });
+        buffer.Unlock()?;
+        Ok(r)
+    }
+}
+/// A new sample with `size` bytes that `fill` writes.
+pub fn memory_sample(size: usize, fill: impl FnOnce(&mut [u8])) -> Result<IMFSample> {
+    unsafe {
+        let size32 = u32::try_from(size).map_err(|_| E_INVALIDARG)?;
+        let buffer = MFCreateMemoryBuffer(size32)?;
+        let mut p = std::ptr::null_mut();
+        buffer.Lock(&mut p, None, None)?;
+        fill(std::slice::from_raw_parts_mut(p, size));
+        buffer.Unlock()?;
+        buffer.SetCurrentLength(size32)?;
+        let s = MFCreateSample()?;
+        s.AddBuffer(&buffer)?;
+        Ok(s)
+    }
+}
+/// One ProcessOutput. None: it wants more input. `size`: room to give when the transform brings no samples of its own.
+pub fn output(mft: &IMFTransform, provides: bool, size: u32) -> Result<Option<IMFSample>> {
+    for _ in 0..4 {
+        let own = if provides { None } else {
+            let s = unsafe { MFCreateSample()? };
+            unsafe { s.AddBuffer(&MFCreateMemoryBuffer(size.max(1))?)?; }
+            Some(s)
+        };
+        let mut out = [MFT_OUTPUT_DATA_BUFFER { dwStreamID: 0, pSample: std::mem::ManuallyDrop::new(own), dwStatus: 0, pEvents: std::mem::ManuallyDrop::new(None) }];
+        let mut status = 0;
+        let done = unsafe { mft.ProcessOutput(0, &mut out, &mut status) };
+        let [out] = out;
+        let sample = std::mem::ManuallyDrop::into_inner(out.pSample);
+        drop(std::mem::ManuallyDrop::into_inner(out.pEvents));
+        match done {
+            Ok(()) => return Ok(sample),
+            Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(None),
+            // The output type became more exact (sequence header, level): take what it offers now.
+            Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => unsafe { mft.SetOutputType(0, &mft.GetOutputAvailableType(0, 0)?, 0)?; },
+            Err(e) => return Err(e),
+        }
+    }
+    Err(MF_E_TRANSFORM_STREAM_CHANGE.into())
+}

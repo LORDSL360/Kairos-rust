@@ -96,6 +96,8 @@
   "status.encoderFallback": "Grabando con {0}, porque {1} no funciona en este PC",
   "status.cardFailed": "Tu tarjeta gráfica no pudo empezar a grabar, así que graba la CPU (1080p30 como máximo). Reinstalar su controlador suele solucionarlo",
   "status.noHdr": "Tu tarjeta gráfica no puede grabar en HDR, así que los clips son SDR",
+  "status.encoderCant": "Tu tarjeta gráfica no puede grabar en {0} a {1}, así que no se graba nada. Elige otro formato, resolución o FPS en Calidad",
+  "status.replayShort": "No hay espacio libre suficiente para {0} de repetición, así que puede guardar menos. Libera espacio o elige otra unidad",
   "status.behind": "La grabación no da abasto, así que los clips pueden salir congelados. Baja los FPS o la resolución en Calidad, o limita los FPS del juego un poco por debajo de los de tu pantalla",
   "status.audioDevice": "Kairos no oye el sonido de {0}. En Audio, elígelo por su nombre o pon los auriculares en estéreo",
   "status.spatialSound": "El sonido espacial (Windows Sonic, Dolby Atmos o DTS) quita las voces del sonido de una sola aplicación. Desactívalo o graba todo el sonido del PC",
@@ -1169,5 +1171,7 @@
   "editor.captions.source.characters": "Personajes del juego",
   "editor.captions.sourcesTip": "Elige qué voces llevan subtítulos",
   "editor.captions.fromGame": "Del juego",
-  "general.captionsArabic": "Modelo de subtítulos en árabe"
+  "general.captionsArabic": "Modelo de subtítulos en árabe",
+  "uikit.cut": "Cortar",
+  "uikit.paste": "Pegar"
 }

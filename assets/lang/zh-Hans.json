@@ -96,6 +96,8 @@
   "status.encoderFallback": "正在使用 {0} 录制，因为 {1} 在这台电脑上无法使用",
   "status.cardFailed": "显卡无法开始录制，正在用 CPU 录制（最高 1080p30）。重新安装显卡驱动通常可以解决",
   "status.noHdr": "显卡无法录制 HDR，因此片段为 SDR",
+  "status.encoderCant": "显卡无法以 {1} 录制 {0}，因此没有录制。请在“画质”中选择其他格式、分辨率或帧率",
+  "status.replayShort": "可用空间不足以保存 {0} 的回放，因此可能会更短。请释放空间或选择其他磁盘",
   "status.behind": "录制跟不上，片段可能会卡住不动。请在“画质”中降低帧率（FPS）或分辨率，或把游戏帧率限制在略低于屏幕刷新率",
   "status.audioDevice": "Kairos 无法捕获 {0} 的声音。请在“音频”中按名称选择该设备，或把耳机设为立体声",
   "status.spatialSound": "空间音效（Windows Sonic、Dolby Atmos 或 DTS）会去掉单个应用声音中的人声。请关闭空间音效，或录制电脑的全部声音",
@@ -1160,5 +1162,7 @@
   "editor.captions.source.characters": "游戏角色",
   "editor.captions.sourcesTip": "选择为哪些声音生成字幕",
   "editor.captions.fromGame": "来自游戏",
-  "general.captionsArabic": "阿拉伯语字幕模型"
+  "general.captionsArabic": "阿拉伯语字幕模型",
+  "uikit.cut": "剪切",
+  "uikit.paste": "粘贴"
 }
