@@ -241,7 +241,12 @@ impl Pictures {
         // The first picture says how the reader counts.
         if self.times.as_ref().is_some_and(|t| t.shift.is_none()) { self.decode()?; }
         (self.ready, self.last, self.jumped) = (None, None, true);
-        go_to(&self.reader, t - self.times.as_ref().and_then(|t| t.shift).unwrap_or(0))
+        // By the reader's count a trimmed clip is longer than it says, and it refuses to go behind the end it says: from a
+        // little before there, `next` decodes on to the picture wanted.
+        let most = (duration(&self.reader) - SECOND / 10).max(0);
+        let to = t - self.times.as_ref().and_then(|t| t.shift).unwrap_or(0);
+        let to = if self.times.is_some() && most > 0 { to.min(most) } else { to };
+        go_to(&self.reader, to).or_else(|e| if e.code() == MF_E_INVALID_POSITION && to > 0 { go_to(&self.reader, (to - 2 * SECOND).max(0)) } else { Err(e) })
     }
     /// The key picture at or before `t`.
     pub fn near(&mut self, t: Ticks) -> Result<Option<Picture>> {
