@@ -363,6 +363,6 @@ pub fn facts(ui: &mut Ui, s: &Share) {
         let mut pill = |words: String| { n += 1; ui.key(n, |ui| ui.row(lay().fit().h(26.0).pad_xy(12.0, 0.0).radius(13.0).bg(bg).center(), |ui| { ui.text(Text::new(words.as_str()).size(12.0).mono().muted().ltr()); })); };
         pill(format!("{} – {}", tenths(s.start), tenths(s.end)));
         if s.moved || s.length() < s.seconds() - 0.05 { pill(tenths(s.length())); }
-        if let Some(b) = size { pill(format!("≈ {}", b.trim_matches(['\u{2066}', '\u{2069}']))); }
+        if let Some(b) = size { pill(format!("≈ {}", b.trim_matches(['\u{2066}', '\u{2069}', '\u{200E}']))); }
     }));
 }

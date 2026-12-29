@@ -64,7 +64,7 @@ pub fn project(folder: &Path, ar: bool) -> Project {
 /// The editor on it, with no player: its picture is a still.
 pub fn editor(folder: &Path, p: Project, waker: Waker) -> Editor {
     let gpu = Gpu::new(None).ok();
-    let mut st = EditorState::new(&folder.join("VALORANT 2026-11-28 22-41-07.mp4"), p, About { codec: Some(Codec::Av1), kbps: 24_000, ..About::default() }, Settings::default(), waker.clone(), None);
+    let mut st = EditorState::new(&folder.join("Northwind 2026-11-28 22-41-07.mp4"), p, About { codec: Some(Codec::Av1), kbps: 24_000, ..About::default() }, Settings::default(), waker.clone(), None);
     st.pictures = super::pictures::Pictures::new(gpu, std::sync::Arc::new(move || waker.wake()));
     st.demo = true;
     st.waves.make_up();

@@ -13,6 +13,9 @@
 
 هذه إعادة كتابة كاملة بلغة Rust لبرنامج [كايروس من BasilForge](https://github.com/BasilForge/Kairos). يؤدي العمل نفسه من دون libobs ولا FFmpeg ولا ‎.NET، ويخاطب ويندوز وبطاقة الرسوميات مباشرة.
 
+<p align="center"><img src="media/screens/status-ar.webp" alt="صفحة الحالة: الإعادة الفورية تعمل وتحتها ما تستهلكه" width="820"></p>
+<p align="center"><img src="media/screens/studio-ar.webp" alt="المحرر بطبقاته وتسمياته ومؤثراته" width="820"></p>
+
 ## لماذا هو خفيف
 
 - **التسجيل برنامج صغير مستقل.** يحمل `Kairos.exe` الإعادة الفورية والاختصارات وأيقونة شريط المهام. أما النافذة والمكتبة والمحرر فهي `KairosStudio.exe`، ويخرج من الذاكرة حين تغلقه.

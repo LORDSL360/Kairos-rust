@@ -168,8 +168,6 @@ impl Here {
         let paused = s.is_some_and(|s| s.paused);
         let h = ctx.settings.hotkeys.clone();
         let mut act = None;
-        // The keys show where there is room for them.
-        let keys = ui.size().x > 1240.0;
         // And the icons, unless a language's words are too long for both.
         let words = match recording {
             true => ["status.saveNow", "tray.recordStop", if rec_paused { "tray.resumeRecord" } else { "tray.pauseRecord" }, "status.shot"],
@@ -179,6 +177,9 @@ impl Here {
         let room = ui.size().x - if ui.size().x < 900.0 { 188.0 } else { 334.0 };
         let each = words.map(|w| ui.measure(Text::new(t(w)).size(14.0).semi()).x + 36.0 + 28.0);
         let icons = each.iter().sum::<f32>() < room;
+        // The keys show where every button has room for its own.
+        let combos = if recording { ["", "", "", ""] } else { [&*h.save, &*h.record, &*h.screenshot, &*h.toggle_buffer] };
+        let keys = each.iter().zip(combos).all(|(w, k)| w + k.split('+').count() as f32 * 30.0 < (room - 30.0) / 4.0);
         let least = each.map(|w| if icons { w } else { w - 28.0 });
         // Then the pause gives up its words: its icon is known, and its tip says them.
         let short = least.iter().sum::<f32>() > room;

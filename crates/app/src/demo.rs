@@ -50,13 +50,13 @@ fn act(s: &mut Stage, app: &mut Shell, step: &str) {
 
 fn clips() -> Vec<Item> {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
-    let games = ["VALORANT", "ELDEN RING", "Counter-Strike 2", "Minecraft", "Rocket League", "Forza Horizon 5"];
+    let games = ["Northwind", "Ashfall", "Neon Harbor", "Pixel Cove", "Skyline Rush", "Red Mesa"];
     (0..64usize).map(|n| {
         let picture = n % 5 == 0;
         let ago = match n { 0..=6 => n as i64 * 47, 7..=13 => 1500 + n as i64 * 31, _ => 1440 * (n as i64 / 6) + 90 * (n as i64 % 6) };
         let game = games[(n * 7 / 3) % games.len()];
         Item {
-            path: PathBuf::from(format!(r"C:\demo\{n}.{}", if picture { "png" } else { "mp4" })), title: if n == 3 { "Ace on Haven, last round".into() } else { game.into() }, game: game.into(), time: now - ago * 60_000,
+            path: PathBuf::from(format!(r"C:\demo\{n}.{}", if picture { "png" } else { "mp4" })), title: if n == 3 { "Last round, two seconds left".into() } else { game.into() }, game: game.into(), time: now - ago * 60_000,
             size: if picture { 1_900_000 + n as u64 * 90_000 } else { (20 + n as u64 * 13 % 190) << 20 }, kind: if picture { Kind::Picture } else { Kind::Video }, seconds: (!picture).then_some([75.0, 45.0, 30.0, 300.0, 18.0][n % 5]),
             starred: n % 7 == 1, marks: if n % 4 == 1 { vec![9.0, 21.0, 33.0] } else { vec![] }, camera: None, local: n != 11,
         }
@@ -73,7 +73,7 @@ pub fn picture(path: &std::path::Path, max: u32) -> Option<Pixels> {
 fn pretend(ctx: &mut Ctx, what: &str) {
     let mut s = Status {
         version: kairos_core::info::VERSION.into(), pid: 1, replay: true, replay_seconds: 214, replay_target: 300, replay_on_disk: true, fps: 60.0, encoder: "AV1".into(), gpu: "NVIDIA GeForce RTX 4070 Ti SUPER".into(), width: 2560, height: 1440,
-        game: "VALORANT".into(), clips_folder: ctx.settings.output.folder.clone(), ..Default::default()
+        game: "Northwind".into(), clips_folder: ctx.settings.output.folder.clone(), ..Default::default()
     };
     match what.split(',').next().unwrap_or("") {
         "recording" => { s.recording = true; s.recording_seconds = 754.0; s.recording_bytes = 1_340_000_000; s.replay_seconds = 300; }
@@ -85,7 +85,7 @@ fn pretend(ctx: &mut Ctx, what: &str) {
     }
     let caps = Caps {
         monitors: vec![Monitor { id: "a".into(), name: "ASUS VG27AQ".into(), width: 2560, height: 1440, hz: 240, primary: true, hdr: true }, Monitor { id: "b".into(), name: "DELL U2415".into(), width: 1920, height: 1200, hz: 60, primary: false, hdr: false }],
-        windows: vec![Named { id: "VALORANT:UnrealWindow:VALORANT-Win64-Shipping.exe".into(), name: "VALORANT".into() }],
+        windows: vec![Named { id: "Northwind:UnrealWindow:Northwind-Win64-Shipping.exe".into(), name: "Northwind".into() }],
         mics: vec![Named { id: "m".into(), name: "Microphone (HyperX QuadCast)".into() }], speakers: vec![Named { id: "s".into(), name: "Headphones (Realtek Audio)".into() }], cameras: vec![Named { id: "c".into(), name: "Logitech StreamCam".into() }],
         encoders: vec!["h264".into(), "hevc".into(), "av1".into()], gpu: "NVIDIA GeForce RTX 4070 Ti SUPER".into(), audio_apps: vec![Named { id: "Spotify".into(), name: "Spotify".into() }],
     };

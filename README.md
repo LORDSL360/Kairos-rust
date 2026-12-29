@@ -12,6 +12,12 @@
 This is a full rewrite in Rust of [Kairos by BasilForge](https://github.com/BasilForge/Kairos). It does the same job without libobs, FFmpeg or .NET:
 it talks to Windows and your graphics card directly.
 
+<p align="center"><img src="docs/media/screens/status-en.webp" alt="The Status page: the instant replay is on, with what it costs under it" width="820"></p>
+
+| Library | Editor |
+|---|---|
+| ![The library, by day and by game](docs/media/screens/library-en.webp) | ![The editor with layers, captions and effects](docs/media/screens/studio-en.webp) |
+
 ## Why it is light
 
 - **Recording is its own small program.** `Kairos.exe` holds the replay, the hotkeys and the tray icon. The window, the library and the editor are `KairosStudio.exe`, which leaves memory when you close it.

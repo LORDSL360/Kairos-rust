@@ -202,7 +202,7 @@ fn entry(ui: &mut Ui, st: &mut EditorState, e: &Entry) {
 fn ui_width(ui: &mut Ui) -> f32 { let id = ui.id(); let w = ui.rect_of(id).map_or(0.0, |r| r.w); ui.canvas_id(id, lay().h(0.0).wide(), Sense::NONE, |_, _| {}); w }
 
 fn demo() -> Vec<Entry> {
-    ["VALORANT", "Rocket League", "Elden Ring", "Hades II", "VALORANT", "Fortnite", "Rocket League", "Elden Ring"].iter().enumerate()
+    ["Northwind", "Skyline Rush", "Ashfall", "Neon Harbor", "Northwind", "Pixel Cove", "Skyline Rush", "Ashfall"].iter().enumerate()
         .map(|(i, g)| Entry { path: format!("C:\\Clips\\{g}\\{i}.mp4").into(), name: g.to_string(), what: What::Video, seconds: 14. + 17. * i as f32, game: g.to_string(), time: i as i64, local: true }).collect()
 }
 /// A made-up game picture for pictures of the window.

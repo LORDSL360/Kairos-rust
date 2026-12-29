@@ -65,7 +65,7 @@ pub fn plural(language: &str, n: u64) -> &'static str {
     }
 }
 /// Keeps a left-to-right run (like "2560×1440") in order inside Arabic text.
-pub fn ltr(s: &str) -> String { if rtl() { format!("\u{2066}{s}\u{2069}") } else { s.to_string() } }
+pub fn ltr(s: &str) -> String { if rtl() { format!("\u{2066}\u{200E}{s}\u{200E}\u{2069}") } else { s.to_string() } }
 /// "5:00", or "1:02:05" from an hour on.
 pub fn duration(s: u64) -> String {
     if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }
