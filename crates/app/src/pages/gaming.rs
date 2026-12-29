@@ -85,7 +85,8 @@ impl Page for GamingPage {
             back |= ui.icon_toggle("arrow-left", &t("editor.back"), 38.0, false).clicked;
             ui.col(lay().fit_w(), |ui| {
                 ui.text(Text::new(t("nav.looks")).size(12.0).muted());
-                ui.text(Text::new(t(self.view.title())).size(24.0).bold());
+                let size = if ui.size().x < 1000.0 { 19.0 } else { 24.0 };
+                ui.text(Text::new(t(self.view.title())).size(size).bold());
             });
             ui.space(8.0);
             match self.view { View::Colours => self.add_colours(ui, ctx), View::Filters => self.add_filters(ui, ctx), _ => {} }

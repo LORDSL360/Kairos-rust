@@ -205,7 +205,8 @@ pub fn wide_button(ui: &mut Ui, icon: &str, words: &str, on: bool) -> Response {
             let k = ui.fade(r.id.with("over"), r.hovered);
             ui.under(|p| { let b = p.rect(); p.fill(b, 10.0, if on { lit } else { fill.mix(over, k) }); });
             if !icon.is_empty() { ui.icon(icon, 16.0, if on { accent } else { quiet }); }
-            ui.text(Text::new(words).size(12.0).medium().color(ink));
+            let (long, room) = (ui.measure(Text::new(words).size(12.0).medium()).x, r.rect.w - if icon.is_empty() { 16.0 } else { 39.0 });
+            ui.text(Text::new(words).size(if room > 20.0 && long > room { (12.0 * room / long).max(9.5) } else { 12.0 }).medium().color(ink));
         });
         ui.name(r.id, words, Role::Button);
         r

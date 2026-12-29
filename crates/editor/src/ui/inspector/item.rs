@@ -64,6 +64,7 @@ pub fn transform(ui: &mut Ui, st: &mut EditorState) {
         let s = ui.key("wh", |ui| ui.row(lay().h(34.0).gap(6.0), |ui| {
             let a = ui.row(lay().grow(), |ui| { let k = wide(ui); ui.enabled(ow > 0., |ui| NumberField::new(&mut w, 1.0..=frame.0).label(&t("editor.width.short")).width(k).show(ui)) });
             let b = ui.row(lay().grow(), |ui| { let k = wide(ui); ui.enabled(oh > 0., |ui| NumberField::new(&mut h, 1.0..=frame.1).label(&t("editor.height.short")).width(k).show(ui)) });
+            if poses(&first) && !st.is_picture() { ui.space(if first.keys.iter().any(|k| k.prop == Prop::Position) { 46.0 } else { 18.0 }); }
             (a, b)
         }));
         if s.0.changed || s.1.changed {

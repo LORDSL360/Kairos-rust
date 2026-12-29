@@ -1,5 +1,7 @@
 //! Auto captions: whose voices and which language, the download that is asked about first, the listening, and the lines it gives.
 mod lines;
+#[cfg(test)]
+mod tests;
 
 use super::state::EditorState;
 use super::text_edit::measure;
@@ -309,7 +311,7 @@ pub fn panel(ui: &mut Ui, st: &mut EditorState) {
             let mut now = spoken(st);
             let mut all = vec![(rules::AUTO, t("editor.captions.languageAuto"))];
             all.extend(LANGUAGES.iter().map(|l| (rules::language(l.code.split('-').next().unwrap_or("")), l.name.to_string())));
-            if Dropdown::new(&mut now, &all).width(190.0).show(ui).changed {
+            if Dropdown::new(&mut now, &all).width(214.0).show(ui).changed {
                 st.captions.language = Some(now);
                 (st.captions.missing, st.captions.looking) = (None, None);
                 if !st.demo { engine::remember_language(now); }

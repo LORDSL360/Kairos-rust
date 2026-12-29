@@ -2,7 +2,7 @@
 use crate::shell::{Ctx, Task};
 use kairos_core::ipc::{Caps, Monitor, Request, Status};
 use kairos_core::settings::*;
-use kairos_core::text::{ltr, t, tf};
+use kairos_core::text::{ltr, t};
 use kairos_uikit::*;
 use kairos_win::wide;
 use std::path::{Path, PathBuf};
