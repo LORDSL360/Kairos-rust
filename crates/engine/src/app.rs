@@ -65,6 +65,8 @@ pub enum Event {
     /// A session ended by itself.
     Lost(u32, String),
     Saved(Result<Saved, String>, String, bool),
+    /// The last run's replay, which ended without closing it, was looked at.
+    Recovered(Option<(Saved, String)>),
     Recorded(Done),
     Shot(Result<PathBuf, String>, String, bool),
     Action(String),
@@ -103,7 +105,7 @@ enum Record { No, Asked(Ticks), On { name: String, path: PathBuf, since: Ticks, 
 thread_local!(static APP: RefCell<Option<App>> = const { RefCell::new(None) });
 
 /// Runs until Kairos exits. Some: a new one starts in its place, its replay paused or not.
-pub fn run(settings: Settings, first: Vec<String>, paused: bool, record: bool) -> Option<bool> {
+pub fn run(settings: Settings, first: Vec<String>, paused: bool, record: bool, crashed: bool) -> Option<bool> {
     unsafe {
         let instance = GetModuleHandleW(None).unwrap_or_default();
         let class = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: instance.into(), lpszClassName: w!("KairosEngine"), ..Default::default() };
@@ -124,7 +126,7 @@ pub fn run(settings: Settings, first: Vec<String>, paused: bool, record: bool) -
         let _ = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(front), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
         let _ = WTSRegisterSessionNotification(window, NOTIFY_FOR_THIS_SESSION);
         shell_bar(window, true);
-        with(|a| { a.start(); for f in first { a.action(&f, false); } });
+        with(|a| { a.start(crashed); for f in first { a.action(&f, false); } });
         let mut m = MSG::default();
         while GetMessageW(&mut m, None, 0, 0).0 > 0 { DispatchMessageW(&m); }
         let app = APP.with(|a| a.borrow_mut().take());
@@ -220,7 +222,7 @@ impl App {
     fn stop_timer(&self, id: usize) { unsafe { let _ = KillTimer(Some(self.window), id); } }
     fn soon(&self, ms: u32) { self.timer_in(SOON, ms); }
 
-    fn start(&mut self) {
+    fn start(&mut self, crashed: bool) {
         self.keys();
         self.voice.configure(&self.settings.voice);
         // A run that ended badly may have left a screen in a game's colours: starting gives it its own back.
@@ -232,7 +234,14 @@ impl App {
         let begun = std::time::SystemTime::now();
         // Half-written clips of a run that ended badly.
         let drive = self.settings.replay.disk_drive.clone();
-        behind(move || { library::clear_parts(&folder, begun); crate::store::sweep(drive.as_deref(), &folder); });
+        // Before a replay of this run takes their place.
+        let left = crate::recover::take(drive.as_deref(), &folder);
+        let (bus, per_app) = (self.bus.clone(), self.settings.output.per_app_folders);
+        in_time(move || {
+            library::clear_parts(&folder, begun);
+            crate::store::sweep(drive.as_deref(), &folder);
+            for l in left { bus.send(Event::Recovered(l.save(&folder, per_app, crashed))); }
+        });
         let filters = self.settings.filters.clone();
         if !filters.games.is_empty() || !filters.leftovers.is_empty() { behind(move || kairos_gaming::filters::repair(&filters)); }
         self.last_clip = None;
@@ -449,6 +458,7 @@ impl App {
                 self.show();
             },
             Event::Saved(r, name, voice) => self.saved(r, name, voice),
+            Event::Recovered(r) => self.recovered(r),
             Event::Recorded(d) => self.recorded(d),
             Event::Shot(r, name, voice) => self.shot_taken(r, name, voice),
             Event::Action(a) => self.action(&a, false),
@@ -508,6 +518,8 @@ impl App {
         while (self.saving || matches!(self.record, Record::On { .. } | Record::Ending { .. })) && now() < until {
             match self.events.recv_timeout(Duration::from_millis(100)) { Ok(Event::Recorded(d)) => self.recorded(d), Ok(Event::Saved(r, name, voice)) => self.saved(r, name, voice), _ => {} }
         }
+        // Windows ends the process as it is: that is no crash.
+        if let Engine::On(p) = &mut self.engine { p.replay(false); }
         while UNDER_WAY.load(Relaxed) > 0 && now() < until { std::thread::sleep(Duration::from_millis(20)); }
     }
     fn leave(&mut self, restart: bool) {
@@ -526,6 +538,7 @@ impl App {
     fn tick(&mut self) {
         let t = now();
         self.show();
+        self.note();
         let Engine::On(p) = &self.engine else { return };
         let s = p.stats();
         let (due, bad) = (s.due.load(Relaxed), s.late.load(Relaxed) + s.lost.load(Relaxed));
@@ -648,6 +661,19 @@ impl App {
         }
         self.show();
         self.leave_when_done();
+    }
+    fn recovered(&mut self, r: Option<(Saved, String)>) {
+        if let Engine::On(p) = &mut self.engine { p.more_room(); }
+        let Some((s, name)) = r else { return };
+        self.keep(&s.path, &[], vec![]);
+        self.last_clip.get_or_insert(s.path.clone());
+        self.toast_file("toast.recovered", &text::tf("toast.recoveredDetail", &[&text::ltr(&name), &text::duration(s.seconds.round() as u64)]), &s.path);
+        self.show();
+    }
+    /// What the replay needs to come back after a crash.
+    fn note(&mut self) {
+        let name = self.name(0);
+        if let Some((notes, note)) = self.pipeline().and_then(|p| p.note(&name)) { behind(move || notes.write(note)); }
     }
     /// A card for a file; away from games a click on it opens the file.
     fn toast_file(&self, title: &str, detail: &str, file: &Path) {

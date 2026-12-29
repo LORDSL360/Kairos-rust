@@ -17,6 +17,7 @@ mod paint;
 mod perf;
 mod pipeline;
 mod record;
+mod recover;
 mod replay;
 mod selftest;
 mod server;
@@ -91,7 +92,7 @@ fn main() {
     // A first recording asked for by a crashed one's successor is no toggle: it only starts.
     let record = has("--crashed") && has("--record");
     let first = if record { vec![] } else { asks };
-    let again = app::run(settings, first, has("--paused"), record);
+    let again = app::run(settings, first, has("--paused"), record, has("--crashed"));
     drop(lock);
     info!("Kairos ended");
     if let Some(paused) = again { start_again(if paused { &["--paused"] } else { &[] }); }

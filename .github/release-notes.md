@@ -1,3 +1,7 @@
+**New in 2.0.1: a crash no longer costs you the moment.** If Kairos stops unexpectedly or the power goes while you play, the last minutes of your replay are saved as a clip the next time Kairos starts. Closing Kairos yourself still deletes the replay.
+
+---
+
 Kairos, rewritten from the ground up in Rust: the same program, much lighter.
 
 **Download `Kairos-Setup.exe` below and run it.** It needs no administrator and brings your settings over from the original Kairos. Windows may show a blue notice because the file is not signed: *More info*, then *Run anyway*.
@@ -13,6 +17,8 @@ Kairos, rewritten from the ground up in Rust: the same program, much lighter.
 Needs Windows 10 (2004) or later, 64-bit.
 
 ---
+
+**الجديد في 2.0.1:** إذا توقف كايروس فجأة أو انقطعت الكهرباء وأنت تلعب، تُحفظ آخر دقائق الإعادة الفورية مقطعًا عند التشغيل التالي. وإذا أغلقته بنفسك تُحذف الإعادة كالمعتاد.
 
 **كايروس مكتوب من الصفر بلغة Rust**: البرنامج نفسه، وأخف بكثير. حمّل `Kairos-Setup.exe` من الأسفل وشغّله. لا يحتاج صلاحيات المسؤول، وينقل إعداداتك من كايروس الأصلي. قد يعرض ويندوز نافذة زرقاء لأن الملف غير موقَّع: اضغط «مزيد من المعلومات» ثم «تشغيل على أي حال».
 

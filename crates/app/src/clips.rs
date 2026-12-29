@@ -335,21 +335,4 @@ pub fn item_of(path: &Path) -> Option<Item> {
     let game = path.parent().and_then(|p| p.file_name()).unwrap_or_default().to_string_lossy().into_owned();
     Some(Item { title: names::title(&stem), game, time, size: m.len(), kind: library::kind_of(path)?, seconds: None, starred: false, marks: vec![], camera: None, local: true, path: path.into() })
 }
-/// A moment (milliseconds since 1970) on the user's clock.
-pub fn local(ms: i64) -> names::Stamp {
-    use windows::Win32::Foundation::SYSTEMTIME;
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn FileTimeToSystemTime(from: *const FILETIME, to: *mut SYSTEMTIME) -> i32;
-        fn SystemTimeToTzSpecificLocalTime(zone: *const std::ffi::c_void, utc: *const SYSTEMTIME, to: *mut SYSTEMTIME) -> i32;
-    }
-    let secs = ms.div_euclid(1000);
-    unsafe {
-        let t = (secs + 11_644_473_600) as u64 * 10_000_000;
-        let f = FILETIME { dwLowDateTime: t as u32, dwHighDateTime: (t >> 32) as u32 };
-        let (mut utc, mut here): (SYSTEMTIME, SYSTEMTIME) = Default::default();
-        // By that day's own rule, so a summer's clip keeps its summer time.
-        if FileTimeToSystemTime(&f, &mut utc) == 0 || SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut here) == 0 { return names::Stamp::new(secs, 0); }
-        names::Stamp { year: here.wYear as i32, month: here.wMonth as u8, day: here.wDay as u8, hour: here.wHour as u8, minute: here.wMinute as u8, second: here.wSecond as u8 }
-    }
-}
+pub use kairos_win::local;

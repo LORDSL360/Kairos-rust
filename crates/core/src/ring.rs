@@ -1,6 +1,7 @@
 //! The replay: the last minutes of encoded packets, in a file on a drive or in RAM. Packets are written one after the
 //! other, each behind a small head, into blocks of 1 MiB; only the open block, the key pictures' places and the blocks'
-//! order are kept in memory. What reaches a drive is encrypted with a key that exists only here.
+//! order are kept in memory. What reaches a drive is encrypted. A store may keep an index beside the blocks: with it and
+//! the ring's secret, what a program that crashed left can be read again (`Ring::left`).
 use crate::packet::{Packet, SECOND, Ticks, TrackInfo, TrackKind};
 use aes::Aes128;
 use ctr::cipher::{KeyIvInit, StreamCipher, StreamCipherSeek};
@@ -29,6 +30,8 @@ pub trait RingStore {
     fn capacity(&self) -> u64;
     /// Memory: written at once on the caller's thread and not encrypted.
     fn in_memory(&self) -> bool { false }
+    /// What `Ring::left` needs of the block just written, at a place of its own in the index. Losing it loses only that.
+    fn index(&mut self, _at: u64, _entry: &[u8; ENTRY]) {}
 }
 
 /// In RAM; a block takes its room when it is first written.
@@ -72,6 +75,34 @@ impl RingStore for FileStore {
     fn capacity(&self) -> u64 { self.capacity }
 }
 
+/// One place's line in the index; the first line says where the replay was last emptied.
+pub const ENTRY: usize = 64;
+/// A block on its way to the store: where the packet that ran over its end began, how far the picture had come, and the
+/// first key picture that begins in it.
+#[derive(Clone, Copy)]
+struct Facts { whole: u64, newest: Ticks, key: Option<Key> }
+struct Line { number: u64, sum: u64, facts: Facts }
+impl Line {
+    fn bytes(&self, nonce: &[u8; 16]) -> [u8; ENTRY] {
+        let mut e = [0; ENTRY];
+        let (at, pts) = self.facts.key.map_or((u64::MAX, 0), |k| (k.at, k.pts));
+        for (i, v) in [self.number, self.sum, self.facts.whole, self.facts.newest as u64, at, pts as u64].into_iter().enumerate() { e[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes()); }
+        let check = sum(nonce, &e[..56]);
+        e[56..].copy_from_slice(&check.to_le_bytes());
+        e
+    }
+    /// None: never written, half written, or another ring's.
+    fn read(e: &[u8], nonce: &[u8; 16]) -> Option<Line> {
+        let v = |i: usize| u64::from_le_bytes(e[i * 8..i * 8 + 8].try_into().expect("8 bytes"));
+        (e.len() == ENTRY && sum(nonce, &e[..56]) == v(7)).then(|| Line { number: v(0), sum: v(1), facts: Facts { whole: v(2), newest: v(3) as i64, key: (v(4) != u64::MAX).then(|| Key { at: v(4), pts: v(5) as i64 }) } })
+    }
+}
+/// Tells damage, not a forger.
+fn sum(nonce: &[u8; 16], b: &[u8]) -> u64 {
+    let word = |c: &[u8]| u64::from_le_bytes(c.try_into().expect("8 bytes"));
+    b.chunks_exact(8).fold(word(&nonce[..8]), |h, c| (h.rotate_left(5) ^ word(c)).wrapping_mul(0x517C_C1B7_2722_0A95))
+}
+
 #[repr(C, align(4096))]
 struct Block([u8; BLOCK]);
 // Any byte is a valid u8; the megabyte never passes through the stack.
@@ -89,8 +120,10 @@ struct State {
     open: Arc<Block>,
     /// Bytes ever written: the stream's end. Its last block is the open one.
     end: u64,
+    /// The first key picture that begins in the open block.
+    open_key: Option<Key>,
     /// Full blocks on their way to the store, from number `placed` on.
-    queue: VecDeque<Arc<Block>>,
+    queue: VecDeque<(Arc<Block>, Facts)>,
     spare: Vec<Arc<Block>>,
     /// The places of the blocks in the store, from number `first` on.
     places: VecDeque<u32>,
@@ -141,7 +174,7 @@ impl Ring {
         let video = tracks.iter().position(|t| matches!(t.kind, TrackKind::Video { .. })).map(|i| i as u16);
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
-                open: shared_block(), end: 0, queue: VecDeque::new(), spare: vec![], places: VecDeque::new(), first: 0, free: VecDeque::new(), unused: 0,
+                open: shared_block(), end: 0, open_key: None, queue: VecDeque::new(), spare: vec![], places: VecDeque::new(), first: 0, free: VecDeque::new(), unused: 0,
                 origin: 0, keys: VecDeque::new(), newest: Ticks::MIN, span, pins: vec![], held: false, closing: false, failed: None,
             }),
             work: Condvar::new(), store: Mutex::new(store), blocks, memory, key, nonce, failed: AtomicBool::new(false),
@@ -151,6 +184,42 @@ impl Ring {
             Some(std::thread::Builder::new().name("kairos-ring".into()).stack_size(256 << 10).spawn(move || s.write_blocks())?)
         };
         Ok(Ring { shared, tracks: Mutex::new(tracks), video, writer })
+    }
+
+    /// Opens what is in the store to whoever has it.
+    pub fn secret(&self) -> [u8; 32] {
+        let mut s = [0; 32];
+        s[..16].copy_from_slice(&self.shared.key);
+        s[16..].copy_from_slice(&self.shared.nonce);
+        s
+    }
+    /// A ring whose program ended without closing it: its newest whole stretch, up to `span`, to take a `snapshot` of. Every
+    /// block is looked at first: one that was being written, or that a power cut kept from the drive, ends it.
+    pub fn left(mut store: Box<dyn RingStore + Send>, index: &[u8], secret: &[u8; 32], tracks: Vec<TrackInfo>, span: Ticks) -> io::Result<Ring> {
+        let (key, nonce): ([u8; 16], [u8; 16]) = (secret[..16].try_into().expect("16 bytes"), secret[16..].try_into().expect("16 bytes"));
+        let mut lines = index.chunks_exact(ENTRY).map(|e| Line::read(e, &nonce));
+        let emptied = lines.next().flatten().map_or(0, |l| l.number);
+        let blocks = (store.capacity() / BLOCK as u64).min(u32::MAX as u64) as u32;
+        let mut lines: Vec<(u32, Line)> = (0..blocks).zip(lines).filter_map(|(place, l)| Some((place, l?))).collect();
+        lines.sort_unstable_by_key(|l| std::cmp::Reverse(l.1.number));
+        let (mut run, mut sealed, mut enough) = (VecDeque::<(u32, Line)>::new(), block(), 0);
+        for (place, l) in lines {
+            if run.front().is_some_and(|f| f.1.number != l.number + 1) || (l.number + 1).saturating_mul(BLOCK as u64) <= emptied || enough == 2 { break; }
+            if store.read(place as u64 * BLOCK as u64, &mut sealed.0).is_err() || sum(&nonce, &sealed.0) != l.sum { if run.is_empty() { continue } else { break } }
+            // One key picture before the span, and one more for the sound that was encoded before it.
+            if let Some(k) = l.facts.key && k.pts <= run.back().map_or(l.facts.newest, |b| b.1.facts.newest).saturating_sub(span) { enough += 1; }
+            run.push_front((place, l));
+        }
+        let (Some(first), Some(last)) = (run.front().map(|f| f.1.number), run.back().map(|b| b.1.facts)) else { return Err(io::ErrorKind::NotFound.into()) };
+        let keys: VecDeque<Key> = run.iter().filter_map(|l| l.1.facts.key).filter(|k| k.at >= emptied && k.at < last.whole).collect();
+        let Some(origin) = keys.front().map(|k| k.at) else { return Err(io::ErrorKind::NotFound.into()) };
+        let video = tracks.iter().position(|t| matches!(t.kind, TrackKind::Video { .. })).map(|i| i as u16);
+        let state = State {
+            open: shared_block(), end: last.whole, open_key: None, queue: VecDeque::new(), spare: vec![], places: run.iter().map(|l| l.0).collect(), first, free: VecDeque::new(), unused: blocks,
+            origin, keys, newest: last.newest, span, pins: vec![], held: false, closing: false, failed: None,
+        };
+        let shared = Arc::new(Shared { state: Mutex::new(state), work: Condvar::new(), store: Mutex::new(store), blocks, memory: false, key, nonce, failed: AtomicBool::new(false) });
+        Ok(Ring { shared, tracks: Mutex::new(tracks), video, writer: None })
     }
 
     pub fn tracks(&self) -> Vec<TrackInfo> { lock(&self.tracks).clone() }
@@ -176,6 +245,7 @@ impl Ring {
         let mut s = lock(&self.shared.state);
         let at = s.end;
         let main = match self.video { Some(v) => p.track == v, None => p.track == 0 };
+        if main && p.key { s.open_key.get_or_insert(Key { at, pts: p.pts }); }
         self.shared.append(&mut s, &head, at);
         self.shared.append(&mut s, &p.data, at);
         if !main { return; }
@@ -201,7 +271,11 @@ impl Ring {
         s.keys.clear();
         s.origin = s.end;
         s.newest = Ticks::MIN;
+        s.open_key = None;
         s.release();
+        let emptied = Line { number: s.end, sum: 0, facts: Facts { whole: 0, newest: 0, key: None } };
+        drop(s);
+        if !self.shared.memory { lock(&self.shared.store).index(0, &emptied.bytes(&self.shared.nonce)); }
     }
 
     /// The last `last` of the ring as it is now, from the key picture at or before it; read later, on any thread, while
@@ -286,11 +360,12 @@ impl Shared {
         }
         let next = s.spare.pop().unwrap_or_else(shared_block);
         let full = std::mem::replace(&mut s.open, next);
-        s.queue.push_back(full);
+        let facts = Facts { whole, newest: s.newest, key: s.open_key.take() };
+        s.queue.push_back((full, facts));
         if self.memory {
             while !s.queue.is_empty() && let Some(place) = s.place(self.blocks, whole) {
                 let b = s.queue.pop_front().expect("not empty");
-                let r = lock(&self.store).write(place as u64 * BLOCK as u64, &b.0);
+                let r = lock(&self.store).write(place as u64 * BLOCK as u64, &b.0.0);
                 s.places.push_back(place);
                 if let Err(e) = r { self.fail(s, e.to_string()); return; }
             }
@@ -322,7 +397,7 @@ impl Shared {
                 s = self.work.wait(s).unwrap_or_else(|e| e.into_inner());
                 continue;
             };
-            let (number, plain) = (s.placed(), s.queue[0].clone());
+            let (number, (plain, facts)) = (s.placed(), s.queue[0].clone());
             drop(s);
             self.cipher(number).apply_keystream_b2b(&plain.0, &mut sealed.0);
             drop(plain);
@@ -331,9 +406,13 @@ impl Shared {
                 let r = lock(&self.store).write(place as u64 * BLOCK as u64, &sealed.0);
                 match (&r, waits.next()) { (Err(_), Some(&ms)) if !lock(&self.state).closing => std::thread::sleep(Duration::from_millis(ms)), _ => break r }
             };
+            if r.is_ok() {
+                let line = Line { number, sum: sum(&self.nonce, &sealed.0), facts }.bytes(&self.nonce);
+                lock(&self.store).index((place as u64 + 1) * ENTRY as u64, &line);
+            }
             s = lock(&self.state);
             if let Err(e) = r { self.fail(&mut s, e.to_string()); return; }
-            if let Some(mut b) = s.queue.pop_front() && s.spare.len() < 2 && Arc::get_mut(&mut b).is_some() { s.spare.push(b); }
+            if let Some((mut b, _)) = s.queue.pop_front() && s.spare.len() < 2 && Arc::get_mut(&mut b).is_some() { s.spare.push(b); }
             s.places.push_back(place);
             s.release();
         }
@@ -349,7 +428,7 @@ impl Shared {
             if let Some(why) = &s.failed { return Err(io::Error::other(why.clone())); }
             let waiting = s.queue.get((number - placed) as usize).cloned();
             match waiting {
-                Some(b) => { drop(s); into.0.copy_from_slice(&b.0); }
+                Some((b, _)) => { drop(s); into.0.copy_from_slice(&b.0); }
                 None => { let n = (s.end % BLOCK as u64) as usize; into.0[..n].copy_from_slice(&s.open.0[..n]); }
             }
             return Ok(());
@@ -369,6 +448,7 @@ pub struct Snapshot { shared: Arc<Shared>, pin: Arc<Pin>, video: u16, at: u64, k
 impl Snapshot {
     /// How long it is.
     pub fn length(&self) -> Ticks { self.until - self.key.pts }
+    pub fn bytes(&self) -> u64 { self.end - self.at }
     /// The first picture's time, on the packets' clock.
     pub fn start(&self) -> Ticks { self.key.pts }
 
@@ -500,6 +580,77 @@ mod tests {
             assert!(r.failed().is_none());
         }
         let _ = std::fs::remove_file(path);
+    }
+
+    /// A drive that outlives its ring, and its index.
+    #[derive(Clone)]
+    struct Kept(Arc<Mutex<(Vec<u8>, Vec<u8>)>>);
+    impl Kept { fn new(mb: usize) -> Kept { Kept(Arc::new(Mutex::new((vec![0; mb << 20], vec![])))) } }
+    impl RingStore for Kept {
+        fn write(&mut self, at: u64, b: &[u8]) -> io::Result<()> { lock(&self.0).0[at as usize..][..BLOCK].copy_from_slice(b); Ok(()) }
+        fn read(&mut self, at: u64, b: &mut [u8]) -> io::Result<()> { b.copy_from_slice(&lock(&self.0).0[at as usize..][..BLOCK]); Ok(()) }
+        fn capacity(&self) -> u64 { lock(&self.0).0.len() as u64 }
+        fn index(&mut self, at: u64, e: &[u8; ENTRY]) {
+            let i = &mut lock(&self.0).1;
+            let end = at as usize + ENTRY;
+            if i.len() < end { i.resize(end, 0); }
+            i[at as usize..end].copy_from_slice(e);
+        }
+    }
+    fn settle(r: &Ring) { while !lock(&r.shared.state).queue.is_empty() { std::thread::sleep(Duration::from_millis(1)); } }
+    /// The frames of what is left, checked: the first and the end.
+    fn left(k: &Kept, secret: &[u8; 32], seconds: i64) -> io::Result<(i64, i64)> {
+        let index = lock(&k.0).1.clone();
+        let r = Ring::left(Box::new(k.clone()), &index, secret, tracks(), seconds * SECOND)?;
+        let v = take(&r, seconds);
+        let video: Vec<_> = v.iter().filter(|p| p.track == 0).collect();
+        let first = (video[0].pts * 60 + SECOND / 2) / SECOND;
+        let end = first + video.len() as i64;
+        check_late(&v, first, 0..end, SECOND / 8);
+        Ok((first, end))
+    }
+
+    #[test]
+    fn what_a_crash_leaves_can_be_read() {
+        let k = Kept::new(24);
+        let r = Ring::new(Box::new(k.clone()), 10 * SECOND, tracks()).unwrap();
+        let secret = r.secret();
+        assert!(left(&k, &secret, 10).is_err(), "nothing yet");
+        // Before the ring is full, and long after it went round.
+        for end in [400, 3000, 7213] {
+            let from = if end == 400 { 0 } else if end == 3000 { 400 } else { 3000 };
+            for n in (from..end).step_by(100) { feed(&r, n..(n + 100).min(end), 1500); settle(&r); }
+            let (first, last) = left(&k, &secret, 10).unwrap();
+            assert!(last <= end && last > end - 60, "all but the open megabyte: {last} of {end}");
+            assert!(first % 60 == 0 && last - first <= 660 && (first == 0 || last - first >= 599), "{first}..{last}");
+        }
+        assert!(left(&k, &[7; 32], 10).is_err(), "another key");
+        // A shorter part of it, like any save.
+        let (first, last) = left(&k, &secret, 3).unwrap();
+        assert!((179..=240).contains(&(last - first)));
+
+        // A power cut: the newest block never reached the drive, and an older one did not either.
+        let newest = |k: &Kept, back: u64| { let g = lock(&k.0); let n: Vec<(u64, usize)> = g.1.chunks(ENTRY).enumerate().skip(1).filter_map(|(i, e)| Some((Line::read(e, secret[16..].try_into().unwrap())?.number, i - 1))).collect(); let top = n.iter().max().unwrap().0; n.iter().find(|x| x.0 == top - back).unwrap().1 };
+        let spoil = |k: &Kept, place: usize| lock(&k.0).0[place * BLOCK + 5000] ^= 1;
+        spoil(&k, newest(&k, 0));
+        let (_, shorter) = left(&k, &secret, 10).unwrap();
+        assert!(shorter < last && shorter > last - 60);
+        spoil(&k, newest(&k, 6));
+        let (first, end) = left(&k, &secret, 10).unwrap();
+        assert!(end == shorter && end - first > 100 && end - first < 260, "{first}..{end}");
+        // A torn index says nothing wrong.
+        let place = newest(&k, 2);
+        lock(&k.0).1[(place + 1) * ENTRY + 20] ^= 1;
+        let _ = left(&k, &secret, 10);
+
+        // Emptied after a save: what came before does not come back.
+        feed(&r, 7213..7500, 1500);
+        r.clear();
+        settle(&r);
+        assert!(left(&k, &secret, 10).is_err());
+        feed(&r, 7500..7900, 1500);
+        settle(&r);
+        assert_eq!(left(&k, &secret, 10).unwrap().0, 7500);
     }
 
     #[test]

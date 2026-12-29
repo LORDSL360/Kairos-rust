@@ -9,7 +9,7 @@ pub const SECOND: Ticks = 10_000_000;
 pub enum Codec { H264, Hevc, Av1, Aac }
 
 /// What a file's track needs to be played.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TrackInfo {
     pub codec: Codec,
     /// Shown by players and by Kairos's own ("Microphone", "Discord"...).
@@ -20,7 +20,7 @@ pub struct TrackInfo {
     pub config: Vec<u8>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum TrackKind {
     /// `fps` as numerator and denominator; `hdr`: BT.2020 PQ, 10 bit.
     Video { width: u32, height: u32, fps: (u32, u32), hdr: bool },

@@ -145,7 +145,7 @@ impl Router {
 }
 
 /// Writes a file beside its place and moves it there whole; its size.
-fn whole(path: &Path, tracks: Vec<TrackInfo>, meta: FileMeta, show: Option<(Ticks, Ticks)>, fill: impl FnOnce(&mut Muxer<std::fs::File>) -> io::Result<()>) -> io::Result<u64> {
+pub fn whole(path: &Path, tracks: Vec<TrackInfo>, meta: FileMeta, show: Option<(Ticks, Ticks)>, fill: impl FnOnce(&mut Muxer<std::fs::File>) -> io::Result<()>) -> io::Result<u64> {
     if let Some(d) = path.parent() { std::fs::create_dir_all(d)?; }
     let part = kairos_core::names::part(path);
     let run = || {

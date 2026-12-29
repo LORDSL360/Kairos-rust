@@ -45,6 +45,7 @@ With no game in front and *Only record while gaming* on, nothing is captured or 
 ## What it does
 
 - **Instant replay** of the last 15 seconds to 20 minutes, a quick clip, and up to three save lengths, each on its own key
+- **A crash does not cost you the moment.** If Kairos or the PC goes down while you play, the last minutes are saved as a clip at the next start
 - **Recording** with pause, and **screenshots**. A recording survives a crash or a power cut
 - H.264, HEVC and AV1, up to 4K and 240 fps, HDR
 - **Sound**: microphone, game, Discord, other sounds and any app or device, each on its own track, with noise suppression
@@ -75,7 +76,7 @@ On the first run your settings, starred clips and Smart Save phrases are carried
 ## Privacy
 
 No account, no telemetry. Kairos goes online only to look for an update, to post what you share, to make a Discord link you ask for, to download the captions engine after you agree,
-and to fetch a game's and an achievement's picture from Steam. The replay on the disk is encrypted with a key that exists only while Kairos runs.
+and to fetch a game's and an achievement's picture from Steam. The replay on the disk is encrypted, its key is kept so that only your Windows account can open it, and both are deleted when Kairos closes.
 
 ## Build
 

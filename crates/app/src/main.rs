@@ -64,5 +64,11 @@ fn clean_up() {
         let d = paths::local().join(d);
         if d.is_dir() && let Err(e) = std::fs::remove_dir_all(&d) { warn!("clean up: {}: {e}", d.display()); }
     }
+    // A replay a crash left on another drive; one of another account's that runs stays.
+    for d in 'A'..='Z' {
+        let d = std::path::PathBuf::from(format!("{d}:\\.kairos-rust"));
+        for f in std::fs::read_dir(&d).into_iter().flatten().flatten() { if kairos_core::library::unused(&f.path()) { let _ = std::fs::remove_file(f.path()); } }
+        let _ = std::fs::remove_dir(&d);
+    }
     let _ = std::fs::remove_file(paths::local().join("signed-in.txt"));
 }

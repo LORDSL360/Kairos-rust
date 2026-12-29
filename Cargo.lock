@@ -220,7 +220,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "kairos-app"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "embed-resource",
  "kairos-captions",
@@ -238,7 +238,7 @@ dependencies = [
 
 [[package]]
 name = "kairos-captions"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "kairos-core",
  "kairos-media",
@@ -252,7 +252,7 @@ dependencies = [
 
 [[package]]
 name = "kairos-core"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "aes",
  "ctr",
@@ -263,7 +263,7 @@ dependencies = [
 
 [[package]]
 name = "kairos-editor"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "kairos-captions",
  "kairos-core",
@@ -280,7 +280,7 @@ dependencies = [
 
 [[package]]
 name = "kairos-engine"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "embed-resource",
  "kairos-core",
@@ -297,7 +297,7 @@ dependencies = [
 
 [[package]]
 name = "kairos-gaming"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "kairos-core",
  "kairos-win",
@@ -308,7 +308,7 @@ dependencies = [
 
 [[package]]
 name = "kairos-media"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "kairos-core",
  "kairos-win",
@@ -318,7 +318,7 @@ dependencies = [
 
 [[package]]
 name = "kairos-share"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "kairos-core",
  "kairos-media",
@@ -331,7 +331,7 @@ dependencies = [
 
 [[package]]
 name = "kairos-uikit"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "kairos-core",
  "kairos-win",
@@ -342,14 +342,14 @@ dependencies = [
 
 [[package]]
 name = "kairos-voice"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "kairos-core",
 ]
 
 [[package]]
 name = "kairos-win"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "kairos-core",
  "serde_json",

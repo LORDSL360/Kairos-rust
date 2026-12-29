@@ -33,7 +33,7 @@ They share the settings file (`core::settings`) and talk over a pipe, one JSON l
   the D3D11 video processor (scaling too) → the card's encoder: NVENC directly on NVIDIA (`media::nvenc`), else, and whenever that
   fails, its MFT through Media Foundation (async, D3D-aware). No picture ever goes through system memory (screenshots apart).
 - Sound: WASAPI event-driven capture. Process loopback for the game, Discord and app rows. 48 kHz stereo f32 inside, AAC per track.
-- Replay: encoded packets in a ring file on disk (AES-128-CTR, key only in memory, unbuffered 1 MB writes) or in RAM. A save remuxes, never re-encodes.
+- Replay: encoded packets in a ring file on disk (AES-128-CTR, unbuffered 1 MB writes) or in RAM. Beside the file lie an index (one line a block, with a checksum) and a note with the key, sealed by DPAPI; a normal end deletes all three, and after a crash `engine/recover.rs` makes a clip of them at the next start. A save remuxes, never re-encodes.
 - Files: our own MP4 muxer. Recordings are written as hybrid MP4 (fragments, then a normal index at the end), so a crash loses nothing.
 
 ## House rules for the code

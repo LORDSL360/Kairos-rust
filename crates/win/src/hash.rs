@@ -1,4 +1,4 @@
-//! SHA-256 and random bytes from Windows (bcrypt).
+//! SHA-256 and random bytes from Windows (bcrypt), and what only this Windows account can open (DPAPI).
 use windows::Win32::Security::Cryptography::*;
 use windows::core::{Error, Result};
 
@@ -38,8 +38,29 @@ pub fn random<const N: usize>() -> Result<[u8; N]> {
     if s.is_ok() { Ok(b) } else { Err(Error::from(s.to_hresult())) }
 }
 
+fn dpapi(bytes: &[u8], f: impl FnOnce(*const CRYPT_INTEGER_BLOB, *mut CRYPT_INTEGER_BLOB) -> Result<()>) -> Result<Vec<u8>> {
+    let given = CRYPT_INTEGER_BLOB { cbData: bytes.len() as u32, pbData: bytes.as_ptr() as _ };
+    let mut got = CRYPT_INTEGER_BLOB::default();
+    f(&given, &mut got)?;
+    unsafe {
+        let v = std::slice::from_raw_parts(got.pbData, got.cbData as usize).to_vec();
+        windows::Win32::Foundation::LocalFree(Some(windows::Win32::Foundation::HLOCAL(got.pbData as _)));
+        Ok(v)
+    }
+}
+/// Sealed for this Windows account on this PC.
+pub fn seal(bytes: &[u8]) -> Result<Vec<u8>> { dpapi(bytes, |i, o| unsafe { CryptProtectData(i, None, None, None, None, CRYPTPROTECT_UI_FORBIDDEN, o) }) }
+pub fn unseal(bytes: &[u8]) -> Result<Vec<u8>> { dpapi(bytes, |i, o| unsafe { CryptUnprotectData(i, None, None, None, None, CRYPTPROTECT_UI_FORBIDDEN, o) }) }
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sealed_and_opened() {
+        let s = super::seal(b"a key").unwrap();
+        assert!(!s.windows(5).any(|w| w == b"a key"));
+        assert_eq!(super::unseal(&s).unwrap(), b"a key");
+        assert!(super::unseal(&s[..s.len() - 1]).is_err());
+    }
     use super::*;
     #[test]
     fn known_digest() {

@@ -5,6 +5,7 @@ use crate::displays::Screen;
 use crate::record::{Done, Recorder};
 use crate::replay::{Job, Router, Saved};
 use crate::sound::{self, Sound};
+use crate::recover::{Note, Notes};
 use crate::store;
 use crate::video::{self, Cmd, Video, Which};
 use crate::{camera, perf, shot};
@@ -48,7 +49,7 @@ impl Media { fn new() -> Result<Media> { kairos_media::startup()?; Ok(Media) } }
 impl Drop for Media { fn drop(&mut self) { kairos_media::shutdown(); } }
 
 // Fields drop in this order: the threads that make packets before the place they go to, the device last.
-pub struct Pipeline { video: Video, sound: Option<Sound>, router: Arc<Router>, pub facts: Facts, want: Want, seconds_kbps: u32, camera_file: bool, disk_failed: bool, sound_config: sound::Config, hdr: bool, codec: Codec, _gpu: Arc<Gpu>, _media: Media }
+pub struct Pipeline { video: Video, sound: Option<Sound>, router: Arc<Router>, pub facts: Facts, want: Want, seconds_kbps: u32, camera_file: bool, disk_failed: bool, notes: Option<Arc<Notes>>, sound_config: sound::Config, hdr: bool, codec: Codec, _gpu: Arc<Gpu>, _media: Media }
 
 pub struct Hooks {
     /// The pipeline ended by itself.
@@ -127,7 +128,7 @@ impl Pipeline {
         let facts = Facts { encoder: format!("{} {}", started.encoder, e.codec.label()), detail: started.detail.clone(), gpu: gpu.name.clone(), size: (e.width, e.height), fps: e.fps.0, on_disk: false, notice: None };
         info!("pipeline: {} ({}) on {}, {}x{} at {}{}, in {} ms", facts.encoder, facts.detail, facts.gpu, e.width, e.height, e.fps.0, if e.hdr { " HDR" } else { "" }, (now() - begun) / 10_000);
         let audio = router.sound_track_list().len() as u32 * s.audio.bitrate_kbps;
-        let mut p = Pipeline { video, sound, router, facts, seconds_kbps: e.rate.max_kbps() + audio, camera_file, disk_failed: false, sound_config, hdr: e.hdr, codec: e.codec, want: want.clone(), _gpu: gpu, _media: media };
+        let mut p = Pipeline { video, sound, router, facts, seconds_kbps: e.rate.max_kbps() + audio, camera_file, disk_failed: false, notes: None, sound_config, hdr: e.hdr, codec: e.codec, want: want.clone(), _gpu: gpu, _media: media };
         p.replay(want.replay);
         Ok(p)
     }
@@ -135,7 +136,10 @@ impl Pipeline {
     /// The replay on or off; what it held goes.
     pub fn replay(&mut self, on: bool) {
         self.want.replay = on;
-        if !on { self.router.replay(None, None); return; }
+        self.notes = None;
+        // The old one gives its room back first.
+        self.router.replay(None, None);
+        if !on { return; }
         let r = self.want.settings.replay.clone();
         let seconds = r.seconds.max(if r.quick_enabled { r.quick_seconds } else { 0 }) + KEY_SECONDS + 2;
         let ring = self.ring("replay", seconds, self.seconds_kbps, self.tracks());
@@ -156,9 +160,10 @@ impl Pipeline {
         let bytes = quality::ring_bytes(kbps, seconds);
         let enough = kbps as u64 * 125 * seconds as u64;
         let r = self.want.settings.replay.clone();
-        if r.on_disk && !self.disk_failed && let Some(store) = store::open(name, r.disk_drive.as_deref(), &self.want.clips, bytes) {
+        if r.on_disk && !self.disk_failed && let Some(store) = store::open(name, r.disk_drive.as_deref(), &self.want.clips, bytes, name == "replay") {
             if store.capacity() < enough { self.short(); }
-            match Ring::new(Box::new(store), span, tracks.clone()) { Ok(r) => return Some((r, true)), Err(e) => warn!("replay: {e}") }
+            let notes = store.notes();
+            match Ring::new(Box::new(store), span, tracks.clone()) { Ok(r) => { if notes.is_some() { self.notes = notes; } return Some((r, true)) } Err(e) => warn!("replay: {e}") }
         }
         // A quarter of the PC's memory at most, and half of what is free: the game needs the rest.
         let (all, free) = perf::memory();
@@ -169,6 +174,13 @@ impl Pipeline {
     }
 
     fn short(&mut self) { self.facts.notice.get_or_insert(text::tf("status.replayShort", &[&text::duration(self.want.settings.replay.seconds as u64)])); }
+    /// What a crash must leave to have the replay again, when that is something new. `name`: the folder of what is recorded now.
+    pub fn note(&self, name: &str) -> Option<(Arc<Notes>, Note)> {
+        let n = self.notes.as_ref()?;
+        Some((n.clone(), n.now(&*self.router.ring()?, self.want.settings.replay.seconds, name)?))
+    }
+    /// The last run's replay took the room this one's needed, and is gone now.
+    pub fn more_room(&mut self) { if self.want.replay && self.facts.notice.take().is_some() { self.replay(true); } }
     pub fn replay_seconds(&self) -> f64 { self.router.ring().map_or(0.0, |r| r.seconds()) }
     pub fn replay_on(&self) -> bool { self.router.ring().is_some() }
     /// The drive let the replay down: it starts again in memory.
