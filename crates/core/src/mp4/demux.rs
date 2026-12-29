@@ -58,6 +58,9 @@ pub struct Demuxer<R: Read + Seek> {
     meta: FileMeta,
     /// Sound tracks in the file, of any format.
     sounds: usize,
+    /// Where the index's content begins in the file, and where in the file the names of the edit lists' boxes are.
+    base: u64,
+    edits: Vec<u64>,
 }
 
 struct Head { kind: [u8; 4], body: u64, end: u64 }
@@ -123,20 +126,21 @@ impl<R: Read + Seek> Demuxer<R> {
     /// Reads the index only; a fragmented file's pieces too, up to where it was cut off.
     pub fn open(mut r: R) -> io::Result<Self> {
         let len = r.seek(SeekFrom::End(0))?;
-        let (mut at, mut index) = (0, None);
+        let (mut at, mut index, mut base) = (0, None, 0);
         let mut pieces = vec![];
         for n in 0..MAX_BOXES {
             let Some(h) = head_at(&mut r, at, len)? else { break };
             if n == 0 && !h.kind.iter().all(|c| c.is_ascii_graphic() || *c == b' ') { return Err(bad("not an MP4 file")); }
             match &h.kind {
-                b"moov" if index.is_none() => index = Some(load(&mut r, &h)?),
+                b"moov" if index.is_none() => { index = Some(load(&mut r, &h)?); base = h.body; }
                 b"moof" => pieces.push((at, h.body, h.end)),
                 _ => {}
             }
             at = h.end;
         }
         let index = index.ok_or_else(|| bad("no index: not an MP4 file, or one never finished"))?;
-        let mut d = Demuxer { r, len, index, scale: 0, tracks: vec![], infos: vec![], duration: 0, meta: FileMeta::default(), sounds: 0 };
+        let mut d = Demuxer { r, len, index, scale: 0, tracks: vec![], infos: vec![], duration: 0, meta: FileMeta::default(), sounds: 0, base: 0, edits: vec![] };
+        d.base = base;
         d.read_index();
         if d.scale == 0 { return Err(bad("an index without a clock")); }
         let mut room = MAX_SAMPLES;
@@ -161,6 +165,8 @@ impl<R: Read + Seek> Demuxer<R> {
     pub fn meta(&self) -> &FileMeta { &self.meta }
     /// The picture's track.
     pub fn video(&self) -> Option<usize> { self.infos.iter().position(|t| matches!(t.kind, TrackKind::Video { .. })) }
+    /// Where in the file the edit lists' names stand: with `free` there, a reader sees the tracks' own times.
+    pub fn edits(&self) -> &[u64] { &self.edits }
     /// The sound tracks in the file's order, as indices of `tracks`; None when one of them is in a format not read here.
     pub fn sounds(&self) -> Option<Vec<usize>> {
         let all: Vec<usize> = (0..self.infos.len()).filter(|&i| matches!(self.infos[i].kind, TrackKind::Audio { .. })).collect();
@@ -227,6 +233,8 @@ impl<R: Read + Seek> Demuxer<R> {
             self.meta.created_unix = if date > EPOCH as u64 { (date as i64).saturating_sub(EPOCH).max(0) } else { 0 };
         }
         for (_, r) in boxes(&d, all.clone()).filter(|b| b.0 == *b"trak").take(256) {
+            // The name is the four bytes before the content (a longer header does not occur for so small a box).
+            if let Some(e) = find(&d, r.clone(), &[b"edts"]) && e.start >= 4 && d[e.start - 4..e.start] == *b"edts" { self.edits.push(self.base + e.start as u64 - 4); }
             self.sounds += find(&d, r.clone(), &[b"mdia", b"hdlr"]).is_some_and(|h| d.get(h.start + 8..h.start + 12) == Some(b"soun")) as usize;
             if let Some(t) = Track::read(&d, r) { self.tracks.push(t); }
         }
@@ -564,7 +572,7 @@ pub(super) fn probe_in<R: Read + Seek>(r: &mut R) -> io::Result<Option<Probe>> {
     if let Some(h) = last {
         // The last fragment says when it starts and how long it is.
         let d = load(r, &h)?;
-        let mut one = Demuxer { r, len: u64::MAX, index: vec![], scale, tracks: clocks, infos: vec![], duration: 0, meta: FileMeta::default(), sounds: 0 };
+        let mut one = Demuxer { r, len: u64::MAX, index: vec![], scale, tracks: clocks, infos: vec![], duration: 0, meta: FileMeta::default(), sounds: 0, base: 0, edits: vec![] };
         let _ = one.read_piece(0, &d, &mut { MAX_FREE_SAMPLES });
         for t in &one.tracks { if !t.parts.is_empty() { seconds = seconds.max((t.next - t.skip) as f64 / t.scale as f64); } }
     }

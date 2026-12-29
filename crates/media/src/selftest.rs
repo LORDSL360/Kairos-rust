@@ -188,6 +188,7 @@ fn speed(e: VideoEncoder, c: &EncoderConfig, pictures: &[PoolTexture]) -> Result
 fn lasting(gpu: &Arc<Gpu>, c: &EncoderConfig, how: How) -> Result<String> {
     const SECONDS: i64 = 20;
     let (fps, step) = (c.fps.0 as i64 / c.fps.1 as i64, SECOND * c.fps.1 as i64 / c.fps.0 as i64);
+    let place = |n: i64| n * SECOND * c.fps.1 as i64 / c.fps.0 as i64;
     let mut pattern = Pattern::new(gpu, c, false)?;
     let got: Arc<Mutex<Vec<(Ticks, Ticks, bool)>>> = Arc::default();
     let to = got.clone();
@@ -202,7 +203,7 @@ fn lasting(gpu: &Arc<Gpu>, c: &EncoderConfig, how: How) -> Result<String> {
         if n == 10 * fps { e.set_rate(match c.rate { RateMode::Quality { cq, max_kbps } => RateMode::Quality { cq: cq + 4, max_kbps }, r => r }); }
         if n % 3 != 2 || last.is_none() { last = Some(pattern.draw(n)?); }
         let Some(t) = &last else { continue };
-        if !e.submit(t, n * step + [0, 1, -1][n as usize % 3] * step / 4, 0)? { skipped += 1; }
+        if !e.submit(t, place(n) + [0, 1, -1][n as usize % 3] * step / 4, 0)? { skipped += 1; }
     }
     drop(last);
     e.finish()?;
@@ -211,7 +212,7 @@ fn lasting(gpu: &Arc<Gpu>, c: &EncoderConfig, how: How) -> Result<String> {
     if skipped > 0 { return Err(because(&format!("{skipped} pictures skipped"))); }
     if !got.windows(2).all(|w| w[0].1 < w[1].1) || got.iter().any(|p| p.1 > p.0) { return Err(because("decode times out of order")); }
     got.sort_unstable_by_key(|p| p.0);
-    if got.len() as i64 != SECONDS * fps || got.iter().enumerate().any(|(i, p)| (p.0 - i as i64 * step).abs() > 200) { return Err(because(&format!("{} pictures instead of {}, or not each in its place", got.len(), SECONDS * fps))); }
+    if got.len() as i64 != SECONDS * fps || got.iter().enumerate().any(|(i, p)| (p.0 - place(i as i64)).abs() > 200) { return Err(because(&format!("{} pictures instead of {}, or not each in its place", got.len(), SECONDS * fps))); }
     if let Some(n) = asked.iter().find(|&&n| !got[n as usize].2) { return Err(because(&format!("no key picture at {n}, where one was asked for"))); }
     if grown > 16e6 { return Err(because(&format!("it took {:.1} MB more on the way", grown / 1e6))); }
     Ok(format!("{SECONDS} s with holes, repeats, {} key pictures asked for and another quality on the way: {} pictures, {:+.1} MB of memory since its fifth second", asked.len(), got.len(), grown / 1e6))
@@ -379,6 +380,35 @@ fn back(gpu: &Arc<Gpu>, c: &EncoderConfig, path: &Path, count: i64, t: &mut Stri
         let got = match reader.next()? { Some(f) => Pattern::number(&read_luma(gpu, &f.texture, f.subresource, c.width, c.height)?, c.width), None => -1 };
         if got != at { faults.push(format!("a seek to picture {at} gives {got}")); }
     }
+    // A clip that starts and ends between key pictures, as a saved replay does: what is hidden stays hidden, and jumps are exact.
+    drop(reader);
+    let place = |n: i64| n * SECOND * c.fps.1 as i64 / c.fps.0 as i64;
+    let (from, to) = (count / 4 + 7, count - 11);
+    let part = path.with_extension("part.mp4");
+    let made = || -> std::io::Result<()> {
+        kairos_core::mp4::cut(std::io::BufReader::new(std::fs::File::open(path)?), std::io::BufWriter::new(std::fs::File::create(&part)?), place(from), place(to))?;
+        Ok(())
+    };
+    match made() {
+        Ok(()) => {
+            let mut look = || -> Result<()> {
+                let mut reader = VideoReader::open(gpu, &part)?;
+                let number = |f: Option<crate::Frame>| -> Result<i64> { Ok(match f { Some(f) => Pattern::number(&read_luma(gpu, &f.texture, f.subresource, c.width, c.height)?, c.width), None => -1 }) };
+                let (first, mut n, mut last) = (number(reader.next()?)?, 1, -1);
+                while let Some(f) = reader.next()? { n += 1; last = number(Some(f))?; }
+                if (first, n, last) != (from, to - from, to - 1) { faults.push(format!("a cut of {from} to {to} shows {n} pictures, {first} to {last}")); }
+                for at in [(to - from) / 2 + 3, 0, to - from - 1] {
+                    reader.seek(place(at))?;
+                    let got = number(reader.next()?)?;
+                    if got != from + at { faults.push(format!("in a cut, a seek to picture {} gives {got}", from + at)); }
+                }
+                Ok(())
+            };
+            if let Err(e) = look() { faults.push(format!("a cut: {e}")); }
+        }
+        Err(e) => faults.push(format!("no cut: {e}")),
+    }
+    let _ = std::fs::remove_file(&part);
     if thumbnail(path, SECOND, 320)?.width != 320 { faults.push("thumbnail".into()); }
     Ok(())
 }

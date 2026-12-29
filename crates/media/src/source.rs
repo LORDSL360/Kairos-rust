@@ -1,9 +1,17 @@
 //! What every reader of files shares: Media Foundation's source reader, opened by path, and exact seeking over it.
+use std::ffi::c_void;
+use std::fs::File;
+use std::io::BufReader;
+use std::os::windows::fs::FileExt;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use crate::mft::{self, Free, unpair};
+use kairos_core::mp4::Demuxer;
 use kairos_core::packet::{SECOND, Ticks};
+use windows::Win32::Foundation::*;
 use windows::Win32::Media::MediaFoundation::*;
-use windows::core::{GUID, PCWSTR, Result};
+use windows::Win32::System::Com::*;
+use windows::core::{GUID, HRESULT, Interface, PCWSTR, Ref, Result, implement, w};
 
 pub const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
 const ALL: u32 = MF_SOURCE_READER_ALL_STREAMS.0 as u32;
@@ -18,6 +26,100 @@ pub fn open(path: &Path, attributes: &IMFAttributes) -> Result<IMFSourceReader> 
         r.SetStreamSelection(ALL, false)?;
         Ok(r)
     }
+}
+/// A file as it is, but for its edit lists: Windows follows them from a file's start and forgets them after a jump, so an MP4
+/// is read without them, and their work is done here (`Times`).
+#[implement(IStream)]
+struct Plain { file: File, len: u64, at: AtomicU64, edits: Vec<u64> }
+impl ISequentialStream_Impl for Plain_Impl {
+    fn Read(&self, to: *mut c_void, size: u32, done: *mut u32) -> HRESULT {
+        if to.is_null() { return STG_E_INVALIDPOINTER; }
+        let at = self.at.load(Relaxed);
+        // SAFETY: the caller gives room for `size` bytes.
+        let to = unsafe { std::slice::from_raw_parts_mut(to as *mut u8, size as usize) };
+        let mut n = 0;
+        while n < to.len() {
+            match self.file.seek_read(&mut to[n..], at + n as u64) {
+                Ok(0) => break,
+                Ok(k) => n += k,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => return STG_E_READFAULT,
+            }
+        }
+        for &e in &self.edits {
+            for (i, b) in b"free".iter().enumerate() {
+                if let Some(i) = (e + i as u64).checked_sub(at).filter(|&i| i < n as u64) { to[i as usize] = *b; }
+            }
+        }
+        self.at.store(at + n as u64, Relaxed);
+        if !done.is_null() { unsafe { *done = n as u32; } }
+        if n < to.len() { S_FALSE } else { S_OK }
+    }
+    fn Write(&self, _: *const c_void, _: u32, _: *mut u32) -> HRESULT { STG_E_ACCESSDENIED }
+}
+impl IStream_Impl for Plain_Impl {
+    fn Seek(&self, by: i64, from: STREAM_SEEK, at: *mut u64) -> Result<()> {
+        let from = match from { STREAM_SEEK_SET => 0, STREAM_SEEK_CUR => self.at.load(Relaxed), STREAM_SEEK_END => self.len, _ => return Err(STG_E_INVALIDFUNCTION.into()) };
+        let to = from.checked_add_signed(by).ok_or(STG_E_INVALIDFUNCTION)?;
+        self.at.store(to, Relaxed);
+        if !at.is_null() { unsafe { *at = to; } }
+        Ok(())
+    }
+    fn Stat(&self, to: *mut STATSTG, _: &STATFLAG) -> Result<()> {
+        if to.is_null() { return Err(STG_E_INVALIDPOINTER.into()); }
+        unsafe { to.write(STATSTG { r#type: STGTY_STREAM.0 as u32, cbSize: self.len, ..Default::default() }); }
+        Ok(())
+    }
+    fn SetSize(&self, _: u64) -> Result<()> { Err(STG_E_ACCESSDENIED.into()) }
+    fn CopyTo(&self, _: Ref<IStream>, _: u64, _: *mut u64, _: *mut u64) -> Result<()> { Err(E_NOTIMPL.into()) }
+    fn Commit(&self, _: &STGC) -> Result<()> { Ok(()) }
+    fn Revert(&self) -> Result<()> { Err(STG_E_REVERTED.into()) }
+    fn LockRegion(&self, _: u64, _: u64, _: &LOCKTYPE) -> Result<()> { Err(STG_E_INVALIDFUNCTION.into()) }
+    fn UnlockRegion(&self, _: u64, _: u64, _: u32) -> Result<()> { Err(STG_E_INVALIDFUNCTION.into()) }
+    fn Clone(&self) -> Result<IStream> {
+        Ok(Plain { file: self.file.try_clone().map_err(|_| E_FAIL)?, len: self.len, at: AtomicU64::new(self.at.load(Relaxed)), edits: self.edits.clone() }.into())
+    }
+}
+/// When a file's pictures are shown, by its own index.
+struct Times {
+    /// The first picture's time (below 0: an edit list hides it) and the end of the last.
+    first: Ticks,
+    end: Ticks,
+    keys: Vec<Ticks>,
+    /// From the reader's times to these: learnt from the first picture, before any jump.
+    shift: Option<Ticks>,
+    said: bool,
+}
+impl Times {
+    fn true_time(&mut self, time: Ticks, jumped: bool) -> Ticks {
+        let shift = *self.shift.get_or_insert(self.first - time);
+        let pts = time + shift;
+        if !jumped { return pts; }
+        // The first picture after a jump is a key picture.
+        let near = |t: Ticks| { let i = self.keys.partition_point(|&k| k < t); self.keys[i.saturating_sub(1)..(i + 1).min(self.keys.len())].iter().map(|k| (k - t).abs()).min() };
+        if near(pts).is_some_and(|d| d > SECOND / 500) && !std::mem::replace(&mut self.said, true) {
+            kairos_core::warn!("a jump landed on {pts}, where no key picture is (the reader says {time}, shift {shift})");
+        }
+        pts
+    }
+}
+fn plain(path: &Path, attributes: &IMFAttributes) -> Option<(IMFSourceReader, Times, Ticks)> {
+    let file = File::open(path).ok()?;
+    let d = Demuxer::open(BufReader::new(file.try_clone().ok()?)).ok()?;
+    let v = d.video()?;
+    let first = (0..d.samples(v).len()).take(64).map(|i| d.pts(v, i)).min()?;
+    let times = Times { first, end: d.range(v).1, keys: d.keyframes(), shift: None, said: false };
+    let len = file.metadata().ok()?.len();
+    let stream: IStream = Plain { file, len, at: AtomicU64::new(0), edits: d.edits().to_vec() }.into();
+    let reader = unsafe {
+        MFCreateMFByteStreamOnStream(&stream).and_then(|b| {
+            b.cast::<IMFAttributes>()?.SetString(&MF_BYTESTREAM_CONTENT_TYPE, w!("video/mp4"))?;
+            let r = MFCreateSourceReaderFromByteStream(&b, attributes)?;
+            r.SetStreamSelection(ALL, false)?;
+            Ok(r)
+        })
+    }.inspect_err(|e| kairos_core::info!("an MP4 is read by Windows's own means: {e}")).ok()?;
+    Some((reader, times, d.duration()))
 }
 pub fn duration(r: &IMFSourceReader) -> Ticks {
     unsafe { r.GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION) }.ok().and_then(|v| u64::try_from(&v).ok()).map_or(0, |v| v.min(i64::MAX as u64) as i64)
@@ -66,6 +168,8 @@ pub struct Pictures {
     want: Option<Ticks>,
     /// Time of the last picture decoded; None after a jump.
     last: Option<Ticks>,
+    times: Option<Times>,
+    jumped: bool,
 }
 /// Times in files are rounded; a request this little early still means the picture.
 const ROUNDING: Ticks = 2000;
@@ -84,7 +188,14 @@ impl Pictures {
         }
     }
     fn with(path: &Path, attributes: &IMFAttributes, layouts: &[Layout]) -> Result<Pictures> {
+        if let Some((r, times, length)) = plain(path, attributes) {
+            match Self::of(r, Some(times), length, layouts) { Err(e) if e.code() == MF_E_UNSUPPORTED_BYTESTREAM_TYPE => {} r => return r }
+        }
         let r = open(path, attributes)?;
+        let length = duration(&r);
+        Self::of(r, None, length, layouts)
+    }
+    fn of(r: IMFSourceReader, times: Option<Times>, duration: Ticks, layouts: &[Layout]) -> Result<Pictures> {
         unsafe {
             r.SetStreamSelection(VIDEO, true)?;
             let native = r.GetNativeMediaType(VIDEO, 0)?;
@@ -109,7 +220,7 @@ impl Pictures {
             hdr |= transfer(&current) == MFVideoTransFunc_2084.0;
             let fps = [&current, &native].iter().find_map(|t| t.GetUINT64(&MF_MT_FRAME_RATE).ok().map(unpair).filter(|f| f.0 > 0 && f.1 > 0)).unwrap_or((30, 1));
             let rotation = native.GetUINT32(&MF_MT_VIDEO_ROTATION).unwrap_or(0) % 360 / 90 * 90;
-            Ok(Pictures { duration: duration(&r), reader: Free(r), shape, fps, rotation, hdr: hdr && shape.layout == Layout::P010, ready: None,
+            Ok(Pictures { duration, reader: Free(r), times, jumped: false, shape, fps, rotation, hdr: hdr && shape.layout == Layout::P010, ready: None,
                 // What an edit list hides before the start is decoded, not shown.
                 want: Some(0), last: None })
         }
@@ -127,8 +238,10 @@ impl Pictures {
     /// Reads the first picture now; `next` gives it.
     pub fn first(&mut self) -> Result<()> { if self.ready.is_none() { self.ready = self.decode()?; } Ok(()) }
     fn jump(&mut self, t: Ticks) -> Result<()> {
-        (self.ready, self.last) = (None, None);
-        go_to(&self.reader, t)
+        // The first picture says how the reader counts.
+        if self.times.as_ref().is_some_and(|t| t.shift.is_none()) { self.decode()?; }
+        (self.ready, self.last, self.jumped) = (None, None, true);
+        go_to(&self.reader, t - self.times.as_ref().and_then(|t| t.shift).unwrap_or(0))
     }
     /// The key picture at or before `t`.
     pub fn near(&mut self, t: Ticks) -> Result<Option<Picture>> {
@@ -163,6 +276,10 @@ impl Pictures {
                 Read::Sample(sample, pts) => {
                     let usual = SECOND * self.fps.1 as i64 / self.fps.0 as i64;
                     let duration = unsafe { sample.GetSampleDuration() }.ok().filter(|&d| d > 0).unwrap_or(usual);
+                    let jumped = std::mem::take(&mut self.jumped);
+                    let pts = match &mut self.times { Some(t) => t.true_time(pts, jumped), None => pts };
+                    // What an edit list hides behind the end.
+                    if self.times.as_ref().is_some_and(|t| pts + ROUNDING >= t.end) { self.last = None; return Ok(None); }
                     self.last = Some(pts);
                     return Ok(Some(Picture { sample: Free(sample), pts, duration }));
                 }
@@ -227,5 +344,40 @@ pub fn with_picture<R>(sample: &IMFSample, shape: &Shape, f: impl FnOnce(&[u8], 
         }
         let stride = shape.stride.unsigned_abs() as usize;
         mft::with_bytes(&buffer, |b| (stride > 0 && b.len() >= stride * (rows - 1)).then(|| f(&b[..b.len().min(stride * rows)], stride, shape.stride < 0)))?.ok_or_else(bad)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_plain_file_hides_only_its_edit_lists() {
+        kairos_win::com(true);
+        crate::startup().unwrap();
+        let path = std::env::temp_dir().join(format!("kairos-plain-{}.bin", std::process::id()));
+        let bytes: Vec<u8> = (0..200_000u32).map(|i| (i * 7 % 251) as u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        // One of them lies across two reads.
+        let edits = vec![10, 4094, 150_000];
+        let mut want = bytes.clone();
+        for &e in &edits { want[e as usize..e as usize + 4].copy_from_slice(b"free"); }
+        let stream: IStream = Plain { file: File::open(&path).unwrap(), len: bytes.len() as u64, at: AtomicU64::new(0), edits }.into();
+        unsafe {
+            let b = MFCreateMFByteStreamOnStream(&stream).unwrap();
+            assert_eq!(b.GetLength().unwrap(), bytes.len() as u64);
+            for at in [0u64, 100_001] {
+                b.SetCurrentPosition(at).unwrap();
+                let mut all = vec![];
+                loop {
+                    let mut part = [0u8; 4096];
+                    let mut n = 0;
+                    b.Read(&mut part, &mut n).unwrap();
+                    if n == 0 { break; }
+                    all.extend_from_slice(&part[..n as usize]);
+                }
+                assert!(all == want[at as usize..]);
+            }
+        }
+        let _ = std::fs::remove_file(path);
     }
 }
