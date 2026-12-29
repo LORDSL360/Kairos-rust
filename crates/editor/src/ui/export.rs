@@ -126,7 +126,7 @@ fn ask(ui: &mut Ui, st: &mut EditorState) {
         field(ui, "export.frames", |ui| { Dropdown::new(&mut c.fps, &rates).show(ui); });
         let asked = c.clone();
         let at = |q: Quality| p.export_plan(&ExportChoice { quality: q, max_mb: 0, last_seconds: 0., ..asked.clone() }, kbps).avg_kbps;
-        let level = |q: Quality, name: &str| (q, format!("{} · {}", t(name), ltr(&mbps(at(q)))));
+        let level = |q: Quality, name: &str| (q, format!("{} · {}", t(name), ltr(&mbps(p.export_kbps(&ExportChoice { quality: q, max_mb: 0, last_seconds: 0., ..asked.clone() }, kbps)))));
         let levels = [level(Quality::AsRecorded, "export.quality.recorded"), level(Quality::High, "quality.high"), level(Quality::Balanced, "quality.balanced"), level(Quality::Small, "export.quality.small"), (Quality::Custom, t("export.quality.custom"))];
         field(ui, "nav.quality", |ui| { Dropdown::new(&mut c.quality, &levels).show(ui); });
         if c.quality == Quality::Custom {
@@ -171,7 +171,7 @@ fn ask(ui: &mut Ui, st: &mut EditorState) {
             let copied = st.about.codec.is_some_and(|k| p.copies(&c, k).is_some());
             let size = p.export_bytes(&c, kbps);
             ui.text(Text::new(format!("{} {}", t("export.about"), ltr(&bytes(size)))).size(14.).semi());
-            ui.text(Text::new(ltr(&format!("{} × {} · {} {} · {}", plan.width, plan.height, rate(plan.fps), t("unit.fps"), if c.format == Format::Gif { clock(plan.seconds, false) } else { mbps(plan.avg_kbps) }))).size(12.).muted());
+            ui.text(Text::new(ltr(&format!("{} × {} · {} {} · {}", plan.width, plan.height, rate(plan.fps), t("unit.fps"), if c.format == Format::Gif { clock(plan.seconds, false) } else { mbps(p.export_kbps(&c, kbps)) }))).size(12.).muted());
             if copied { ui.text(Text::new(t("export.copied")).size(12.).muted()); }
         });
         if ui.button(&t("editor.cancel")).clicked { st.export.now = Now::Closed; }

@@ -110,12 +110,20 @@ impl Project {
         }
         ExportPlan { width, height, fps: fraction(fps), avg_kbps: avg as u32, max_kbps: max as u32, cq, audio_kbps: audio as u32, seconds }
     }
+    /// The mean rate to expect: at constant quality a calm clip needs far less than the encoder may take, as its own file shows.
+    pub fn export_kbps(&self, c: &ExportChoice, source_kbps: u32) -> u32 {
+        let p = self.export_plan(c, source_kbps);
+        if p.cq.is_none() || source_kbps == 0 { return p.avg_kbps; }
+        let (w, h) = self.size();
+        let less = match c.quality { Quality::High => 0.75, Quality::Balanced => 0.5, Quality::Small => 0.3, _ => 1. };
+        let pixels = (p.width as f64 * p.height as f64 / (w as f64 * h as f64).max(1.)).sqrt() * (p.fps.0 as f64 / p.fps.1.max(1) as f64 / self.fps()).min(1.);
+        p.avg_kbps.min((source_kbps as f64 * 1.15 * less * pixels * c.format.share()).max(100.) as u32)
+    }
     /// A rough size in bytes, for the page.
     pub fn export_bytes(&self, c: &ExportChoice, source_kbps: u32) -> u64 {
         let p = self.export_plan(c, source_kbps);
         if c.format == Format::Gif { return (p.seconds * 1_500_000. * (p.width * p.height) as f64 / (854. * 480.)) as u64; }
-        // Constant quality seldom needs its whole mean rate: never more than the clip itself had, for as many pixels.
-        let bytes = ((p.avg_kbps + p.audio_kbps) as f64 * 125. * p.seconds) as u64;
+        let bytes = ((self.export_kbps(c, source_kbps) + p.audio_kbps) as f64 * 125. * p.seconds) as u64;
         if c.max_mb > 0 { bytes.min(c.max_mb as u64 * 1_000_000) } else { bytes }
     }
     /// Shorter sides to offer (0: the edit's own), then the usual ones under it.
