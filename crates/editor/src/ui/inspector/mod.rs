@@ -51,18 +51,22 @@ pub fn show(ui: &mut Ui, st: &mut EditorState) {
 /// The page's tabs side by side.
 fn strip(ui: &mut Ui, now: usize, tabs: &[(&str, String)]) -> Option<usize> {
     let mut picked = None;
+    let id = ui.id();
+    let each = ui.rect_of(id).map_or(66.0, |r| r.w / tabs.len() as f32) - 10.0;
+    ui.canvas_id(id, lay().h(0.0).wide(), Sense::NONE, |_, _| {});
     ui.row(lay().h(32.0).gap(4.0), |ui| for (i, (icon, words)) in tabs.iter().enumerate() {
         let on = i == now;
         let r = ui.key(i, |ui| {
             let (lit, over, accent, quiet, ink) = (ui.theme.accent_chosen, ui.theme.ghost_hover, ui.theme.accent_text, ui.theme.text2, ui.theme.text);
-            // A long word takes the icon's room.
-            let room = ui.measure(Text::new(words.as_str()).size(12.0)).x < if tabs.len() > 3 { 38.0 } else { 52.0 };
+            // A long word takes the icon's room, then its letters give way.
+            let long = ui.measure(Text::new(words.as_str()).size(12.0).medium()).x;
+            let (room, size) = (long + 20.0 < each, (12.0 * each / long.max(1.0)).clamp(9.5, 12.0));
             ui.sensed_row(lay().grow().tall().radius(9.0).center().gap(5.0).pad_xy(3.0, 0.0), Sense::CLICK | Sense::FOCUS, |ui, r| {
                 let h = ui.fade(r.id.with("h"), r.hovered);
                 ui.under(|p| { let b = p.rect(); p.fill(b, 9.0, if on { lit } else { over.fade(over.a() as f32 / 255.0 * h * 0.7) }); });
                 let c = if on { accent } else { quiet.mix(ink, h) };
                 if room { ui.icon(icon, 15.0, c); }
-                ui.text(Text::new(words.as_str()).size(12.0).medium().color(c));
+                ui.text(Text::new(words.as_str()).size(size).medium().color(c));
             })
         });
         ui.name(r.id, words, Role::Choice);
@@ -131,7 +135,7 @@ fn header(ui: &mut Ui, st: &mut EditorState, page: Page) {
         ui.canvas(lay().size(30.0, 30.0), Sense::NONE, |p, _| { let b = p.rect(); p.fill(b, 9.0, ink.fade(0.22)); p.icon(icon, b.shrink(7.0), ink); });
         ui.col(lay().grow().min_w(0.0), |ui| {
             ui.text(Text::new(title).size(14.0).semi());
-            if !note.is_empty() { ui.text(Text::new(note).size(11.5).muted()); }
+            if !note.is_empty() { ui.text(Text::new(note).size(11.5).muted().lines(2)); }
         });
         if let ([_], _) | (_, Page::Part) = (&items[..], page) {
             if small_icon(ui, "copy", &t("editor.settings.copy")).clicked { copy(st); }

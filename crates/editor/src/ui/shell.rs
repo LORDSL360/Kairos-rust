@@ -131,8 +131,10 @@ fn leave(st: &mut EditorState) {
 fn head(ui: &mut Ui, st: &mut EditorState) {
     let wide = ui.size().x;
     ui.row(lay().h(54.).pads(10., 0., 0., 0.).gap(6.).drag_window(), |ui| {
-        if Button::new(&t("editor.back")).icon("arrow-left").kind(Kind::Ghost).show(ui).clicked { leave(st); }
-        ui.col(lay().gap(1.).max_w((wide - 760.).max(150.)).pads(4., 0., 0., 0.), |ui| {
+        let back = t("editor.back");
+        let room = wide >= 1180.;
+        if if room { Button::new(&back).icon("arrow-left").kind(Kind::Ghost).show(ui) } else { ui.icon_toggle("arrow-left", &back, 36., false).tip(ui, back.clone()) }.clicked { leave(st); }
+        ui.col(lay().gap(1.).max_w((wide - if room { 760. } else { 850. }).max(130.)).pads(4., 0., 0., 0.), |ui| {
             ui.text(Text::new(st.clip.file_stem().unwrap_or_default().to_string_lossy()).size(14.).semi());
             ui.text(Text::new(kairos_core::text::ltr(&facts(st))).size(12.).muted());
         });
@@ -154,7 +156,7 @@ fn head(ui: &mut Ui, st: &mut EditorState) {
         // They stand in the order of time, whatever the language.
         if small(ui, "arrow-counter-clockwise", "editor.undo", "Ctrl+Z", st.history.can_undo()) { st.undo(); }
         if small(ui, "arrow-clockwise", "editor.redo", "Ctrl+Y", st.history.can_redo()) { st.redo(); }
-        if small(ui, "keyboard", "editor.shortcuts", "?", true) { st.show_keys = true; }
+        if room && small(ui, "keyboard", "editor.shortcuts", "?", true) { st.show_keys = true; }
         if small(ui, "arrows-counter-clockwise", "editor.resetTip", "", !st.p().is_unchanged()) { st.ask_reset = true; }
         ui.space(4.);
         if Button::new(&t(if st.is_picture() { "editor.save" } else { "export.button" })).primary().large().icon("export").show(ui).clicked { export::open(st); }
@@ -226,7 +228,7 @@ fn advanced_body(ui: &mut Ui, st: &mut EditorState) {
     let room = size.x - 16. - 2. * 9.;
     let mut right = own(st.memory.inspector, if full { 348. } else if small { 268. } else { 304. }, 260., (room - 660.).min(520.));
     let mut left = own(st.memory.library, if full { 404. } else if small { 280. } else { 340. }, 276., (room - right - 340.).min(560.));
-    let mut low = own(st.memory.timeline, if full { 372. } else if size.y >= 720. { 316. } else { 250. }, 170., size.y - 54. - 260.);
+    let mut low = own(st.memory.timeline, if full { 372. } else if size.y >= 800. { 330. } else { 262. }, 170., size.y - 54. - 260.);
     let was = (left, right, low);
     let mut dragging = false;
     let mut pane = |r: kairos_uikit::Response, ui: &mut Ui, name: &str, v: &mut f32, usual: f32| { dragging |= r.dragged; if r.double_clicked { *v = usual; } ui.tip(&r, t(name)); };

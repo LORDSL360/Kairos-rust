@@ -165,7 +165,7 @@ fn entry(ui: &mut Ui, st: &mut EditorState, e: &Entry) {
     let icon = match kind { What::Video => "film-strip", What::Sound => "music-notes", What::Picture => "image" };
     let key = Name::new(("media", &path, e.time));
     let tall = (ui_width(ui) * 9.0 / 16.0).max(40.0);
-    let r = ui.key(&path, |ui| tile(ui, &e.name, tall, false, |ui, r| {
+    let r = ui.key(&path, |ui| tile_of(ui, &e.name, 1, tall, false, |ui, r| {
         let quiet = ui.theme.text2;
         // Never a file that would be downloaded for it.
         if e.local && kind != What::Sound && !st.demo {

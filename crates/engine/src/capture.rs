@@ -268,7 +268,8 @@ impl Window {
             let size = item.Size()?;
             let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&device, Self::format(hdr), 2, size)?;
             let session = pool.CreateCaptureSession(&item)?;
-            // What this Windows does not know is left as it is.
+            // Windows 11 takes its border off only for a program that asked; what this Windows does not know is left as it is.
+            let _ = GraphicsCaptureAccess::RequestAccessAsync(GraphicsCaptureAccessKind::Borderless).and_then(|asked| asked.join());
             let _ = session.SetIsCursorCaptureEnabled(cursor);
             if let Err(e) = session.SetIsBorderRequired(false) { info!("picture: Windows draws its border round the window: {e}"); }
             let _ = session.SetMinUpdateInterval(windows::Foundation::TimeSpan { duration: interval * 9 / 10 });

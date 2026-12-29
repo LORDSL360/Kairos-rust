@@ -185,16 +185,12 @@ fn head(q: &mut Painter, st: &EditorState, tl: &State, p: &Project, n: usize, b:
         _ => (t_("editor.row.video"), "film-strip", names::VIDEO, 0.),
     };
     if indent == 0. { let m = at(q, 12., 4., 16.); q.fill(m, 2., color); }
-    if row.kind == RowKind::Video && own_tracks(p) > 0 {
-        let c = at(q, 21., 18., 18.);
-        q.circle(c.center(), 9., t.field);
-        q.icon(if tl.open { "caret-down" } else { "caret-right" }, c.shrink(3.), t.text);
-    }
-    let i = at(q, 44. + indent, 14., 14.);
+    let i = at(q, 25. + indent, 14., 14.);
     q.icon(icon, i, t.text2);
     let (track, mute) = match row.kind { RowKind::Track(id, _) => (p.track(id), None), RowKind::Own(k) => (None, Some(p.sound.levels.muted[k])), _ => (None, None) };
     let dim = track.is_some_and(|t| t.hidden || t.locked || t.muted) || mute == Some(true);
-    let room = at(q, 65. + indent, b.w - 65. - indent - if track.is_some() { 2. * SWITCH + 12. } else if mute.is_some() { SWITCH + 12. } else { 10. }, b.h);
+    let opens = row.kind == RowKind::Video && own_tracks(p) > 0;
+    let room = at(q, 46. + indent, b.w - 46. - indent - if track.is_some() { 2. * SWITCH + 12. } else if mute.is_some() || opens { SWITCH + 12. } else { 10. }, b.h);
     let naming = matches!((&tl.naming, row.kind), (Some((id, ..)), RowKind::Track(x, _)) if *id == x);
     if !naming { q.text(room, Text::new(name).size(13.).color(if dim { t.text2 } else { t.text })); }
     let mut switch = |k: usize, icon: &str, set: bool| {
@@ -207,9 +203,11 @@ fn head(q: &mut Painter, st: &EditorState, tl: &State, p: &Project, n: usize, b:
         switch(0, if x.locked { "lock" } else { "lock-open" }, x.locked);
         if x.family == Family::Sound { switch(1, if x.muted { "speaker-slash" } else { "speaker-high" }, x.muted) } else { switch(1, if x.hidden { "eye-slash" } else { "eye" }, x.hidden) }
     }
+    // The clip's own sound tracks open under it.
+    if opens { switch(0, if tl.open { "caret-down" } else { "caret-right" }, tl.open); }
     if let Some(m) = mute { switch(0, if m { "speaker-slash" } else { "speaker-high" }, m); }
     if let Some(Grab::Track { from, to, .. }) = tl.grab && to == n && from != to { q.fill(rect(b.x, if to > from { b.bottom() - 2. } else { b.y }, b.w, 2.5), 1., t.accent_text); }
-    naming.then(|| rect(63. + indent, b.y + 1., b.w - 65. - 2. * SWITCH - 12., b.h - 2.))
+    naming.then(|| rect(42. + indent, b.y + 1., b.w - 44. - 2. * SWITCH - 12., b.h - 2.))
 }
 fn t_(k: &str) -> String { t(k) }
 
@@ -228,6 +226,7 @@ fn head_pressed(ui: &mut Ui, st: &mut EditorState, tl: &mut State, r: &Response)
             RowKind::Track(..) if on(0) => ui.tip(r, t("editor.track.lock")),
             RowKind::Track(..) if on(1) => ui.tip(r, t(if sound { "editor.track.mute" } else { "editor.track.eye" })),
             RowKind::Own(_) if on(0) => ui.tip(r, t("editor.track.mute")),
+            RowKind::Video if on(0) && own_tracks(&p) > 0 => ui.tip(r, t("editor.clipSound")),
             _ => {}
         }
     }
@@ -243,7 +242,7 @@ fn head_pressed(ui: &mut Ui, st: &mut EditorState, tl: &mut State, r: &Response)
                 st.choose_items(items);
                 if family != Family::Sound { tl.grab = Some(Grab::Track { id, from: n, to: n }); }
             }
-            RowKind::Video if x < 42. && own_tracks(&p) > 0 => {
+            RowKind::Video if on(0) && own_tracks(&p) > 0 => {
                 tl.open = !tl.open;
                 // Its tracks open under it: they come into sight.
                 if tl.open { tl.down = tl.rows.all[tl.rows.video].y; }

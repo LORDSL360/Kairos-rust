@@ -216,7 +216,8 @@ fn none(ui: &mut Ui, words: &str) { ui.col(lay().pads(0.0, 26.0, 0.0, 0.0), |ui|
 /// The room under a tile's picture for its name.
 const WORDS: f32 = 22.0;
 /// A tile: a picture `tall` high (`draw` fills it) over its name.
-fn tile(ui: &mut Ui, words: &str, tall: f32, on: bool, draw: impl FnOnce(&mut Ui, &Response)) -> Response {
+fn tile(ui: &mut Ui, words: &str, tall: f32, on: bool, draw: impl FnOnce(&mut Ui, &Response)) -> Response { tile_of(ui, words, 2, tall, on, draw) }
+fn tile_of(ui: &mut Ui, words: &str, lines: u32, tall: f32, on: bool, draw: impl FnOnce(&mut Ui, &Response)) -> Response {
     let (accent, ink, quiet) = (ui.theme.accent, ui.theme.text, ui.theme.text2);
     let (fill, over) = (ui.theme.choice_fill, ui.theme.ghost_hover);
     let r = ui.sensed_col(lay().wide().gap(3.0).radius(12.0), Sense::DRAG | Sense::CLICK | Sense::FOCUS, |ui, r| {
@@ -225,7 +226,11 @@ fn tile(ui: &mut Ui, words: &str, tall: f32, on: bool, draw: impl FnOnce(&mut Ui
             draw(ui, r);
             if on || h > 0.0 { ui.canvas(lay().over(), Sense::NONE, |p, _| { let b = p.rect(); if on { p.stroke(b, 12.0, 2.0, accent); } else { p.stroke(b, 12.0, 1.0, ink.fade(0.25 * h)); } }); }
         });
-        if !words.is_empty() { ui.text(Text::new(words).size(11.0).color(if on { ink } else { quiet.mix(ink, h) }).center()); }
+        if !words.is_empty() { 
+            let (long, room) = (ui.measure(Text::new(words).size(11.0)).x, r.rect.w);
+            let size = if lines > 1 && !words.contains(' ') && room > 20.0 && long > room { (11.0 * room / long).max(8.5) } else { 11.0 };
+            ui.text(Text::new(words).size(size).line_height(if lines > 1 { 13.0 } else { 16.0 }).lines(lines).color(if on { ink } else { quiet.mix(ink, h) }).center());
+        }
     });
     if !words.is_empty() { ui.name(r.id, words, Role::Button); }
     r

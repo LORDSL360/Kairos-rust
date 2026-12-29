@@ -4,7 +4,7 @@ use kairos_core::text::t;
 use kairos_uikit::*;
 
 /// The width of a name before its control.
-const NAME: f32 = 76.0;
+const NAME: f32 = 80.0;
 /// The colours offered first everywhere.
 pub const PALETTE: [&str; 7] = ["#FFFFFF", "#F48BA4", "#FFD54A", "#FF5A5A", "#3DDC84", "#4FC3F7", "#111111"];
 
@@ -38,9 +38,11 @@ pub fn named<R>(ui: &mut Ui, name: &str, f: impl FnOnce(&mut Ui) -> R) -> R {
     ui.key(name, |ui| ui.row(lay().min_h(30.0).gap(8.0), |ui| { label(ui, name); f(ui) }))
 }
 fn label(ui: &mut Ui, name: &str) {
-    let wide = ui.measure(Text::new(name).size(12.0)).x > NAME;
-    let r = ui.text_in(Text::new(name).size(12.0).muted(), lay().w(NAME));
-    if wide { ui.tip(&r, name); }
+    let long = ui.measure(Text::new(name).size(12.0)).x;
+    // Two words go on two lines; one that is too long is written smaller.
+    let size = if long > NAME && !name.contains(' ') { (12.0 * NAME / long).max(9.5) } else { 12.0 };
+    let r = ui.text_in(Text::new(name).size(size).line_height(size + 3.0).lines(2).muted(), lay().w(NAME));
+    if long > NAME { ui.tip(&r, name); }
 }
 /// A switch at the end of its name.
 #[track_caller]
@@ -183,7 +185,10 @@ pub fn choice(ui: &mut Ui, on: bool, icon: &str, words: &str) -> Response {
         let k = ui.fade(r.id.with("over"), r.hovered).max(h);
         ui.under(|p| { let b = p.rect(); p.fill(b, 10.0, if on { lit } else { fill.mix(over, k) }); });
         if icon == "eraser" { eraser(ui, if on { accent } else { quiet }); } else if !icon.is_empty() { ui.icon(icon, 18.0, if on { accent } else { quiet }); }
-        ui.text(Text::new(words).size(if icon.is_empty() { 12.0 } else { 11.0 }).weight(if on { Weight::Semi } else { Weight::Regular }).color(if on { ink } else { quiet.mix(ink, k) }).center());
+        let size = if icon.is_empty() { 12.0 } else { 11.0 };
+        let (long, room) = (ui.measure(Text::new(words).size(size).semi()).x, r.rect.w - 6.0);
+        let size = if room > 20.0 && long > room { (size * room / long).max(9.0) } else { size };
+        ui.text(Text::new(words).size(size).weight(if on { Weight::Semi } else { Weight::Regular }).color(if on { ink } else { quiet.mix(ink, k) }).center());
     });
     ui.name(r.id, words, Role::Choice);
     r

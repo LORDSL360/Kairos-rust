@@ -211,10 +211,12 @@ impl Ui {
             if self.acts.released { self.drag = None; }
             again |= self.keys_left();
             self.acts = Acts::default();
-            self.toast_hit = None;
+            // The toasts are drawn after the page: a pressed button is handed to the page in the pass after.
+            again |= self.toast_hit.is_some();
             self.files = None;
             if !again || pass == 4 { break; }
         }
+        self.toast_hit = None;
         if self.press.is_none() { self.drag = None; }
         let f = self.frame;
         self.anims.retain(|_, a| a.seen + 1 >= f);
