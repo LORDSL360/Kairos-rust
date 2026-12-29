@@ -30,6 +30,11 @@ impl Image {
         let Pixels { w, h, bgra } = decode(path.as_ref(), max_w).inspect_err(|e| kairos_core::warn!("picture {}: {e}", path.as_ref().display())).ok()?;
         Image::from_bgra(w, h, bgra)
     }
+    /// The same picture with every pixel (B, G, R, A, premultiplied) put through `f`.
+    pub fn map(&self, f: impl Fn([u8; 4]) -> [u8; 4]) -> Option<Image> {
+        let px = self.with_pixels(|px| px.as_chunks::<4>().0.iter().flat_map(|p| f(*p)).collect())?;
+        Image::from_bgra(self.0.w, self.0.h, px)
+    }
     pub(crate) fn with_pixels<R>(&self, f: impl FnOnce(&[u8]) -> R) -> Option<R> { self.0.px.lock().unwrap().as_deref().map(f) }
     pub(crate) fn uploaded(&self) { if self.0.once { *self.0.px.lock().unwrap() = None; } }
 }

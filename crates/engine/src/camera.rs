@@ -169,7 +169,7 @@ fn start(s: &Arc<Shared>, gpu: &Arc<Gpu>, device: &str, fps: u32, step: usize) -
     unsafe {
         let all = devices()?;
         let names: Vec<Named> = all.iter().map(named).collect();
-        let a = all.get(chosen(device, &names)).ok_or_else(|| Error::new(E_FAIL, "no camera"))?;
+        let a = all.get(chosen(device, &names)).ok_or_else(|| Error::from(MF_E_NO_CAPTURE_DEVICES_AVAILABLE))?;
         let source: IMFMediaSource = a.ActivateObject()?;
         let run = || -> Result<usize> {
             let mut o = None;

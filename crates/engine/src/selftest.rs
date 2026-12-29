@@ -59,7 +59,7 @@ fn record(r: &mut Report, mut s: Settings, seconds: u32, folder: &Path) -> Resul
     perf::busy(true);
     let begun = now();
     let (lost, ended) = mpsc::channel();
-    let want = Want { settings: s.clone(), screen: screen.clone(), window: None, game: 0, replay: true, clips: folder.into() };
+    let want = Want { settings: s.clone(), screen: screen.clone(), window: None, game: 0, colours: 0.0, replay: true, clips: folder.into() };
     let p = Pipeline::build(want, None, Hooks { lost: Box::new(move |e| { let _ = lost.send(e); }), ear: None }).map_err(|e| format!("the recording starts: {e}"))?;
     r.line(format!("started in {} ms: {} on {}{}", (now() - begun) / 10_000, p.facts.encoder, p.facts.gpu, p.facts.notice.as_ref().map(|n| format!(" ({n})")).unwrap_or_default()));
 

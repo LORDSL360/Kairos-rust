@@ -8,10 +8,8 @@ cargo build --release --target $target -p kairos-engine -p kairos-app
 rm -rf dist && mkdir -p dist/app/assets
 out=target/$target/release
 cp $out/Kairos.exe $out/KairosStudio.exe dist/app/
-loader=$(find target/$target/release -name WebView2Loader.dll -path '*x64*' | head -1)
-[ -z "$loader" ] || cp "$loader" dist/app/
-# Languages, icons and brand marks are inside the programs.
-for d in sounds fonts uifonts stickers emoji trophy-theme filters models; do cp -r assets/$d dist/app/assets/; done
+# Languages and icons are inside the programs.
+for d in brand sounds fonts uifonts stickers emoji trophy-theme filters models webview; do cp -r assets/$d dist/app/assets/; done
 cp LICENSE dist/app/LICENSE.txt
 cp THIRD-PARTY-NOTICES.md dist/app/
 cp -r licenses dist/app/

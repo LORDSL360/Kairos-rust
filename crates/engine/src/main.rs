@@ -6,6 +6,8 @@ mod camera;
 mod capture;
 mod chime;
 mod displays;
+#[cfg(debug_assertions)]
+mod fake;
 mod games;
 mod hotkeys;
 mod lag;
@@ -62,13 +64,15 @@ fn main() {
         std::thread::sleep(Duration::from_millis(100));
     }
     let Some(lock) = lock else {
+        // For scripts: what the running one does now, as JSON.
+        if has("--status") { if let Some(kairos_core::ipc::Reply::Status(s)) = kairos_win::pipe::ask(&Request::Status) { println!("{}", serde_json::to_string_pretty(&s).unwrap_or_default()); } return; }
         let one = |r| { kairos_win::pipe::ask(&r); };
-        if has("--exit") { one(Request::Exit); } else if has("--restart") { one(Request::Restart); }
+        if has("--exit") { one(Request::Exit); } else if has("--restart") { one(Request::Restart); } else if has("--apply") { one(Request::Apply); }
         else if !asks.is_empty() { for id in asks { one(Request::Action { id }); } }
         else if !has("--background") { let _ = kairos_win::spawn_beside(kairos_core::info::UI_EXE, &[]); }
         return;
     };
-    if has("--exit") || has("--restart") { return; }
+    if has("--exit") || has("--restart") || has("--status") { return; }
     info!("Kairos {} started{}", kairos_core::info::VERSION, if has("--crashed") { " after a crash" } else { "" });
     if first_run { let _ = settings.save(); }
     guard(has("--crashed"));
@@ -80,7 +84,7 @@ fn main() {
     let again = app::run(settings, first, has("--paused"), record);
     drop(lock);
     info!("Kairos ended");
-    if again { start_again(&[]); }
+    if let Some(paused) = again { start_again(if paused { &["--paused"] } else { &[] }); }
     // What a driver's own threads do at an exit is not waited for.
     std::process::exit(0);
 }

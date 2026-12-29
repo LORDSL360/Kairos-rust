@@ -15,7 +15,7 @@ Smart Save uses these models, unmodified:
 | openWakeWord feature models | `models/melspectrogram.onnx`, `models/embedding_model.onnx` | Apache-2.0; the embedding model is a re-implementation of Google's `speech_embedding` TF Hub module (Apache-2.0) | <https://github.com/dscripka/openWakeWord>, release v0.5.1 |
 | Silero VAD | `models/silero_vad.onnx` | MIT | <https://github.com/snakers4/silero-vad> (as packaged in openWakeWord v0.5.1) |
 
-Posting to sites opens each site's own page on the Edge WebView2 runtime that comes with Windows, through `WebView2Loader.dll` (Microsoft WebView2 SDK, BSD-3-Clause, `licenses/WebView2-SDK-LICENSE.txt`). Kairos uses no service API, and sign-ins stay on the PC.
+Posting to sites opens each site's own page on the Edge WebView2 runtime that comes with Windows, through `WebView2Loader.dll` (Microsoft WebView2 SDK, BSD-3-Clause, `licenses/WebView2-SDK-LICENSE.txt`). Sign-ins stay on the PC. A Discord link you ask for is uploaded to Streamable directly.
 
 Auto captions in the editor use:
 

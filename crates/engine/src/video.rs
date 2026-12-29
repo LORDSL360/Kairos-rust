@@ -8,10 +8,10 @@ use crate::displays::{self, Screen};
 use crate::paint::{CameraLook, Painter};
 use crate::perf;
 use crate::shot;
-use kairos_core::packet::{Packet, SECOND, Ticks};
+use kairos_core::packet::{Packet, SECOND, Ticks, TrackInfo};
 use kairos_core::settings::{self, CameraLayout, CameraShape};
 use kairos_core::{info, warn};
-use kairos_media::{Colour, Converter, EncoderConfig, Gpu, PoolTexture, TexturePool, TrackHandle, VideoEncoder};
+use kairos_media::{Colour, Converter, EncoderConfig, Gpu, PoolTexture, TexturePool, VideoEncoder};
 use kairos_win::now;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, mpsc};
@@ -19,7 +19,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_NV12, DXGI_FORMAT_P010};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_P010};
 use windows::Win32::System::Threading::*;
 use windows::core::{Error, Result};
 
@@ -28,6 +28,7 @@ pub struct Config {
     /// A window instead of the screen.
     pub window: Option<isize>,
     pub cursor: bool,
+    pub colours: f32,
     pub camera: settings::Camera,
     /// The same encoding asked for in different words, the best first; the first that starts is used.
     pub encoders: Vec<EncoderConfig>,
@@ -36,7 +37,9 @@ pub struct Config {
 }
 pub type Out = Box<dyn FnMut(Packet) + Send>;
 /// Makes the way for an encoder's packets; asked again for each encoder that is tried.
-pub type MakeOut = Box<dyn Fn(TrackHandle, Which) -> Out + Send>;
+pub type MakeOut = Box<dyn Fn(Track, Which) -> Out + Send>;
+/// Reads an encoder's track, known in full with its first packet.
+pub type Track = Box<dyn Fn() -> TrackInfo + Send>;
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Which { Main, Camera }
 
@@ -45,6 +48,8 @@ pub enum Cmd {
     Screen(Box<Screen>),
     Camera(settings::Camera),
     Cursor(bool),
+    /// Stronger colours in the recording, 0 to 1.
+    Colours(f32),
     Key,
     Shot(mpsc::Sender<Result<shot::Raw>>),
     Stop,
@@ -116,14 +121,14 @@ struct Shape { size: (u32, u32), part: Option<(i32, i32, i32, i32)>, format: DXG
 const BEHIND: Ticks = 2 * SECOND;
 
 struct Stage {
-    gpu: Arc<Gpu>, shared: Arc<Shared>, screen: Screen, window: Option<isize>, cursor: bool, look: settings::Camera,
+    gpu: Arc<Gpu>, shared: Arc<Shared>, screen: Screen, window: Option<isize>, cursor: bool, colours: f32, look: settings::Camera,
     size: (u32, u32), hdr: bool, format: DXGI_FORMAT, interval: f64, gop: u64,
     source: Option<Source>, retry: Ticks, wait: Ticks, window_check: Ticks, white: f32,
     converter: Option<(Shape, Converter)>, painter: Option<Painter>, pool: TexturePool, last: Option<PoolTexture>,
     /// With a camera: the picture without it, for a camera that moves over a still screen.
     base: Option<ID3D11Texture2D>, base_pool: Option<TexturePool>,
-    camera: Option<Camera>, encoder: VideoEncoder, out: MakeOut, camera_file: Option<EncoderConfig>, camera_encoder: Option<(VideoEncoder, TexturePool)>, camera_failed: bool, key_due: bool,
-    timer: HANDLE, via_copy: Option<ID3D11Texture2D>, told: bool,
+    camera: Option<Camera>, encoder: Encoder, out: MakeOut, camera_file: Option<EncoderConfig>, camera_encoder: Option<(Encoder, TexturePool)>, camera_failed: bool, key_due: bool,
+    timer: HANDLE, told: bool, any: bool,
 }
 impl Drop for Stage { fn drop(&mut self) { unsafe { let _ = CloseHandle(self.timer); } } }
 
@@ -132,23 +137,24 @@ impl Stage {
         let mut last = Error::from(E_FAIL);
         let mut found = None;
         for e in &c.encoders {
-            match start_encoder(&gpu, e, &out, Which::Main) {
+            match Encoder::start(&gpu, e, &out, Which::Main) {
                 Ok(v) => { found = Some((Started { encoder: v.name(), config: e.clone() }, v)); break; }
                 Err(err) => { warn!("encoder: {:?}{} {}x{} did not start at speed {}: {err}", e.codec, if e.hdr { " HDR" } else { "" }, e.width, e.height, e.speed); last = err; }
             }
         }
         let Some((started, encoder)) = found else { return Err(last) };
         let e = &started.config;
-        let format = if e.hdr { DXGI_FORMAT_P010 } else { DXGI_FORMAT_NV12 };
+        // Wine makes no video textures.
+        let format = if crate::fake() { DXGI_FORMAT_B8G8R8A8_UNORM } else if e.hdr { DXGI_FORMAT_P010 } else { DXGI_FORMAT_NV12 };
         let size = (e.width, e.height);
         let interval = SECOND as f64 * e.fps.1 as f64 / e.fps.0.max(1) as f64;
         let camera = c.camera.enabled.then(|| Camera::open(&gpu, &c.camera.device, e.fps.0 / e.fps.1.max(1)));
         let base_pool = c.camera.enabled.then(|| TexturePool::new(&gpu, size.0, size.1, format, 1));
         let timer = unsafe { CreateWaitableTimerExW(None, None, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0).or_else(|_| CreateWaitableTimerExW(None, None, 0, TIMER_ALL_ACCESS.0))? };
         let stage = Stage {
-            pool: TexturePool::new(&gpu, size.0, size.1, format, 12), gpu, shared, white: c.screen.white, screen: c.screen, window: c.window, cursor: c.cursor, look: c.camera, size, hdr: e.hdr, format, interval, gop: e.gop_frames.max(1) as u64,
+            pool: TexturePool::new(&gpu, size.0, size.1, format, 12), gpu, shared, white: c.screen.white, screen: c.screen, window: c.window, cursor: c.cursor, colours: c.colours, look: c.camera, size, hdr: e.hdr, format, interval, gop: e.gop_frames.max(1) as u64,
             source: None, retry: 0, wait: 0, window_check: 0, converter: None, painter: None, last: None, base: None, base_pool, camera, encoder, out,
-            camera_file: c.camera_file, camera_encoder: None, camera_failed: false, key_due: false, timer, via_copy: None, told: false,
+            camera_file: c.camera_file, camera_encoder: None, camera_failed: false, key_due: false, timer, told: false, any: false,
         };
         Ok((stage, started))
     }
@@ -220,7 +226,8 @@ impl Stage {
                 Cmd::Stop => return Ok(true),
                 Cmd::Key => self.key_due = true,
                 Cmd::Cursor(on) => { self.cursor = on; if self.window.is_some() { self.reopen(); } }
-                Cmd::Camera(c) => { self.look = c; }
+                Cmd::Camera(c) => self.look = c,
+                Cmd::Colours(k) => self.colours = k,
                 Cmd::Window(w) => if w != self.window { self.window = w; self.shared.stats.window_gone.store(false, Relaxed); self.reopen(); },
                 Cmd::Screen(s) => if *s != self.screen { self.white = s.white; self.screen = *s; if self.window.is_none() || matches!(self.source, Some(Source::Screen(_))) { self.reopen(); } },
                 Cmd::Shot(to) => { let _ = to.send(self.shot()); }
@@ -228,7 +235,9 @@ impl Stage {
         }
         Ok(false)
     }
-    fn reopen(&mut self) { self.source = None; self.retry = 0; self.wait = 0; }
+    /// The converter goes with its source: it keeps hold of its textures.
+    fn close(&mut self) { self.converter = None; self.source = None; }
+    fn reopen(&mut self) { self.close(); self.retry = 0; self.wait = 0; }
 
     fn open(&mut self, t: Ticks) {
         if self.source.is_some() || t < self.retry { return; }
@@ -236,7 +245,8 @@ impl Stage {
         if self.wait > 0 && let Some(s) = displays::all().into_iter().find(|s| s.device == self.screen.device) { self.white = s.white; self.screen = s; }
         let window = self.window.filter(|&h| !self.shared.stats.window_gone.load(Relaxed) && capture::shows(h));
         match capture::open(&self.gpu, &self.screen, window, self.cursor, self.interval as i64) {
-            Ok(s) => {
+            Ok(mut s) => {
+                if let Source::Screen(d) = &mut s { d.any = std::mem::take(&mut self.any); }
                 self.shared.stats.window_gone.store(self.window.is_some() && !matches!(s, Source::Window(_)), Relaxed);
                 self.source = Some(s);
                 (self.wait, self.told, self.window_check) = (0, false, t);
@@ -267,13 +277,15 @@ impl Stage {
             Some(Err(e)) => {
                 self.gpu.check()?;
                 if !capture::passes(&e) { warn!("picture: {e}"); }
-                self.source = None;
+                self.close();
                 self.wait = SECOND / 20;
                 self.retry = t + self.wait;
                 Look::Same
             }
             None => Look::Same,
         };
+        // A still screen may begin with a picture Windows does not call one: taken as it is after a moment.
+        if let Some(Source::Screen(d)) = &self.source && d.blank() { self.reopen(); self.any = true; }
         let camera = self.camera.as_mut().is_some_and(Camera::look);
         if camera { self.camera_file_picture(t); }
         let shown = if looked == Look::New { self.source.as_ref().and_then(Source::picture) } else { None };
@@ -297,6 +309,7 @@ impl Stage {
 
     /// Scales and converts one picture. The straight way: from Windows's own texture to the encoder's.
     fn convert(&mut self, s: &Shown, to: &ID3D11Texture2D) -> Result<()> {
+        if crate::fake() { return Ok(()); }
         let shape = Shape { size: s.size, part: s.part.map(|r| (r.left, r.top, r.right, r.bottom)), format: s.format, colour: s.colour, turn: s.turn };
         if self.converter.as_ref().is_none_or(|c| c.0 != shape) {
             let mut c = Converter::new(&self.gpu, s.size.0, s.size.1, s.format, s.colour, self.size.0, self.size.1, self.format, if self.hdr { Colour::VideoHdr } else { Colour::Video })?;
@@ -308,18 +321,10 @@ impl Stage {
         }
         let part = fit(s, self.size, self.vertical()).0;
         let Some((_, c)) = &mut self.converter else { return Ok(()) };
-        if self.via_copy.is_none() {
-            match c.convert(&s.texture, part, to) {
-                Ok(()) => return Ok(()),
-                Err(e) => { self.gpu.check()?; info!("picture: converted from a copy ({e})"); }
-            }
-        }
-        // A driver that does not convert straight from the desktop's texture gets a copy of it.
-        let same = |t: &ID3D11Texture2D| shot::desc(t).Width == s.size.0 && shot::desc(t).Height == s.size.1 && shot::desc(t).Format == s.format;
-        if !self.via_copy.as_ref().is_some_and(same) { self.via_copy = Some(shot::texture_like(&self.gpu, &s.texture)?); }
-        let Some(copy) = &self.via_copy else { return Ok(()) };
-        unsafe { self.gpu.context.CopyResource(copy, &s.texture); }
-        c.convert(copy, part, to)
+        c.convert(&s.texture, part, to)?;
+        let k = self.colours;
+        if k > 0.0 && let Some(p) = self.painter() && let Err(e) = p.saturate(to, k) { warn!("picture: colours stay as they are: {e}"); self.colours = 0.0; }
+        Ok(())
     }
     fn vertical(&self) -> bool { self.look.enabled && self.look.layout == CameraLayout::Vertical }
     fn painter(&mut self) -> Option<&mut Painter> {
@@ -328,7 +333,7 @@ impl Stage {
                 Ok(p) => self.painter = Some(p),
                 Err(e) => {
                     warn!("picture: nothing can be drawn over it: {e}");
-                    self.cursor = false;
+                    (self.cursor, self.colours) = (false, 0.0);
                     return None;
                 }
             }
@@ -357,7 +362,7 @@ impl Stage {
         if self.camera_failed { return; }
         if self.camera_encoder.is_none() {
             let e = EncoderConfig { width: c.size.0, height: c.size.1, ..want.clone() };
-            match start_encoder(&self.gpu, &e, &self.out, Which::Camera) {
+            match Encoder::start(&self.gpu, &e, &self.out, Which::Camera) {
                 Ok(v) => self.camera_encoder = Some((v, TexturePool::new(&self.gpu, c.size.0, c.size.1, DXGI_FORMAT_NV12, 12))),
                 Err(e) => { warn!("camera file: no encoder: {e}"); self.camera_failed = true; return; }
             }
@@ -375,24 +380,65 @@ impl Stage {
         if self.source.as_ref().and_then(Source::picture).is_none() {
             // A still screen's picture is not kept: a new copy starts with one.
             self.reopen();
-            for _ in 0..30 {
+            for i in 0..40 {
+                if i == 15 { self.reopen(); self.any = true; }
                 self.open(now());
                 if let Some(Ok(Look::New)) = self.source.as_mut().map(|s| s.look(20)) && self.source.as_ref().and_then(Source::picture).is_some() { break; }
                 if now() - t > SECOND / 2 { break; }
                 unsafe { Sleep(5); }
             }
         }
-        let s = self.source.as_ref().and_then(Source::picture).ok_or_else(|| Error::new(E_FAIL, "no picture"))?;
+        let s = self.source.as_ref().and_then(Source::picture).ok_or_else(|| Error::from(E_FAIL))?;
         shot::Raw::copy(&self.gpu, &s, self.white)
     }
 }
-/// An encoder with its way out. Nothing comes before the first picture is given, so the way is there in time.
-fn start_encoder(gpu: &Arc<Gpu>, e: &EncoderConfig, out: &MakeOut, which: Which) -> Result<VideoEncoder> {
-    let way: Arc<Mutex<Option<Out>>> = Arc::default();
-    let w = way.clone();
-    let v = VideoEncoder::start(gpu, e, Box::new(move |p| if let Some(w) = w.lock().unwrap_or_else(|e| e.into_inner()).as_mut() { w(p) }))?;
-    *way.lock().unwrap_or_else(|e| e.into_inner()) = Some(out(v.track_handle(), which));
-    Ok(v)
+/// The card's encoder, or a development run's stand-in.
+enum Encoder {
+    Card(VideoEncoder),
+    #[cfg(debug_assertions)]
+    Fake(crate::fake::Video),
+}
+impl Encoder {
+    /// Nothing comes out before the first picture is given, so the way out is there in time.
+    fn start(gpu: &Arc<Gpu>, e: &EncoderConfig, out: &MakeOut, which: Which) -> Result<Encoder> {
+        #[cfg(debug_assertions)]
+        if crate::fake() { let c = e.clone(); return Ok(Encoder::Fake(crate::fake::Video::new(e, out(Box::new(move || crate::fake::Video::track(&c)), which)))); }
+        let way: Arc<Mutex<Option<Out>>> = Arc::default();
+        let w = way.clone();
+        let v = VideoEncoder::start(gpu, e, Box::new(move |p| if let Some(w) = w.lock().unwrap_or_else(|e| e.into_inner()).as_mut() { w(p) }))?;
+        let track = v.track_handle();
+        *way.lock().unwrap_or_else(|e| e.into_inner()) = Some(out(Box::new(move || track.get()), which));
+        for n in v.notes() { info!("encoder: {n}"); }
+        Ok(Encoder::Card(v))
+    }
+    fn submit(&self, picture: &PoolTexture, pts: Ticks, duration: Ticks) -> Result<bool> {
+        match self {
+            Encoder::Card(v) => v.submit(picture, pts, duration),
+            #[cfg(debug_assertions)]
+            Encoder::Fake(v) => Ok(v.submit(pts, duration)),
+        }
+    }
+    fn wait_room(&self, time: Duration) -> Result<bool> {
+        match self {
+            Encoder::Card(v) => v.wait_room(time),
+            #[cfg(debug_assertions)]
+            Encoder::Fake(_) => Ok(true),
+        }
+    }
+    fn request_key(&self) {
+        match self {
+            Encoder::Card(v) => v.request_key(),
+            #[cfg(debug_assertions)]
+            Encoder::Fake(v) => v.request_key(),
+        }
+    }
+    fn name(&self) -> String {
+        match self {
+            Encoder::Card(v) => v.name(),
+            #[cfg(debug_assertions)]
+            Encoder::Fake(_) => "Stand-in".into(),
+        }
+    }
 }
 
 /// The part of the source to take and where it goes on the output (None: all of it). Bars round a picture of another

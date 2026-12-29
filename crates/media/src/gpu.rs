@@ -34,6 +34,13 @@ impl Gpu {
                 None => create(None, D3D_DRIVER_TYPE_HARDWARE).or_else(|_| create(None, D3D_DRIVER_TYPE_WARP))?,
             };
             let (device, context) = made;
+            Gpu::with(device, context)
+        }
+    }
+    /// The same over a device that is there already (a window's: what is decoded can be drawn without a copy).
+    pub fn of(device: &ID3D11Device) -> Result<Arc<Gpu>> { unsafe { Gpu::with(device.clone(), device.GetImmediateContext()?) } }
+    fn with(device: ID3D11Device, context: ID3D11DeviceContext) -> Result<Arc<Gpu>> {
+        unsafe {
             let _ = context.cast::<ID3D11Multithread>()?.SetMultithreadProtected(true);
             let desc = device.cast::<IDXGIDevice>()?.GetAdapter()?.GetDesc()?;
             let (mut token, mut manager) = (0, None);

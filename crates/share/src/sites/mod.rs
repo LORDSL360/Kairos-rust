@@ -392,23 +392,4 @@ mod tests {
         assert_eq!(win.wait(&Default::default(), Duration::from_secs(5), || false), Err(Stopped));
         assert!(child.closed(), "a popup closes with its window");
     }
-
-    #[test]
-    fn tmp_dump() {
-        use SharePlatform::*;
-        let all: Vec<_> = [X, TikTok, Instagram, YouTube, Streamable].iter().map(|&p| { let r = recipe::recipe(p, "#EldenRing <b> \"q\"", false).unwrap();
-            serde_json::json!({ "site": p.id(), "start": r.start, "interrupts": r.interrupts, "address": r.address, "premium": r.premium,
-              "steps": r.steps.iter().map(|s| { let (k, u) = match s.kind { Kind::Repeat(u) => ("Repeat".to_string(), u), k => (format!("{k:?}"), "") }; serde_json::json!({ "name": s.name, "kind": k, "until": u, "js": s.js, "optional": s.optional, "reveal": s.reveal, "time": s.time.as_secs() }) }).collect::<Vec<_>>() }) }).collect();
-        std::fs::write("Z:\\tmp\\share-agent\\recipes.json", serde_json::json!({ "sites": all, "wrap": recipe::wrap("@@"), "login": recipe::LOGIN, "check": recipe::CHECK, "page": recipe::site_page() }).to_string()).unwrap();
-    }
-    #[test]
-    fn tmp_show() {
-        let _ole = Ole::new();
-        kairos_core::text::set_language("ar");
-        let win = Win::new("Kairos – TikTok", (1000, 700), None).unwrap();
-        win.offer_file(Some("C:\\a.mp4".into()));
-        win.say("share.pub.login");
-        win.reveal();
-        win.wait(&Default::default(), Duration::from_secs(12), || false).unwrap();
-    }
 }

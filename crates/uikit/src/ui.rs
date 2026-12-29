@@ -410,6 +410,8 @@ impl Ui {
         for &(root, ..) in &self.prev.layers[from..] { self.stops_in(root, &mut v); }
         v
     }
+    #[cfg(test)]
+    pub(crate) fn stops_now(&self) -> usize { self.stops().len() }
     fn stops_in(&self, i: u32, v: &mut Vec<Id>) {
         let n = &self.prev.nodes[i as usize];
         if n.off { return; }
@@ -706,6 +708,8 @@ impl Ui {
         self.off = off;
         r
     }
+    /// Writing the page itself, not a menu, popup or dialog over it.
+    pub(crate) fn on_page(&self) -> bool { let mut i = self.cur; while i != NONE && self.tree.nodes[i as usize].parent != NONE { i = self.tree.nodes[i as usize].parent; } i == 0 }
     /// Pressed this frame in a layer below this one (an open menu closes), or nowhere.
     pub(crate) fn pressed_below(&self, id: Id) -> bool {
         let Some(at) = self.acts.press_layer else { return false };

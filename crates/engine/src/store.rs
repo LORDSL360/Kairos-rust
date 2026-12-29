@@ -80,8 +80,9 @@ pub fn open(name: &str, chosen: Option<&str>, clips: &Path, bytes: u64) -> Optio
     const LEAST: u64 = 256 << 20;
     for (folder, own) in places(chosen, clips) {
         let room = crate::perf::free_bytes(&folder).unwrap_or(0).saturating_sub(1 << 30);
+        let least = bytes.min(LEAST);
         let bytes = bytes.min(room) >> 20 << 20;
-        if bytes < LEAST { kairos_core::warn!("replay: no room in {}", folder.display()); continue; }
+        if bytes < least { kairos_core::warn!("replay: no room in {}", folder.display()); continue; }
         match WinStore::new(&folder.join(format!("{name}-{}.ring", std::process::id())), bytes, own) {
             Ok(s) => { kairos_core::info!("replay: {} MB in {}", bytes >> 20, folder.display()); return Some(s); }
             Err(e) => kairos_core::warn!("replay: {} cannot be used: {e}", folder.display()),

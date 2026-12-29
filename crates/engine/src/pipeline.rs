@@ -27,6 +27,8 @@ pub struct Want {
     pub screen: Screen,
     pub window: Option<isize>,
     pub game: u32,
+    /// Stronger colours for this game's recording, 0 to 1.
+    pub colours: f64,
     pub replay: bool,
     pub clips: PathBuf,
 }
@@ -44,7 +46,7 @@ impl Media { fn new() -> Result<Media> { kairos_media::startup()?; Ok(Media) } }
 impl Drop for Media { fn drop(&mut self) { kairos_media::shutdown(); } }
 
 // Fields drop in this order: the threads that make packets before the place they go to, the device last.
-pub struct Pipeline { video: Video, sound: Option<Sound>, router: Arc<Router>, pub facts: Facts, want: Want, seconds_kbps: u32, camera_file: bool, sound_config: sound::Config, hdr: bool, codec: Codec, _gpu: Arc<Gpu>, _media: Media }
+pub struct Pipeline { video: Video, sound: Option<Sound>, router: Arc<Router>, pub facts: Facts, want: Want, seconds_kbps: u32, camera_file: bool, disk_failed: bool, sound_config: sound::Config, hdr: bool, codec: Codec, _gpu: Arc<Gpu>, _media: Media }
 
 pub struct Hooks {
     /// The pipeline ended by itself.
@@ -72,8 +74,7 @@ fn encoders(v: &VideoSettings, size: (u32, u32), hdr: bool) -> Vec<EncoderConfig
     (0..=speed).rev().map(|speed| EncoderConfig {
         codec: v.codec.into(), width: size.0, height: size.1, fps: (v.fps, 1), rate: rate(v, size),
         gop_frames: KEY_SECONDS * v.fps, b_frames: 0, hdr,
-        // The made-up run's only: a PC without a card's encoder is told so.
-        software: crate::fake(), speed,
+ software: false, speed,
     }).collect()
 }
 /// "2560×1440, 60 FPS".
@@ -83,12 +84,13 @@ impl Pipeline {
     /// Takes a few tenths of a second; an error is in words for the user. `old` is let go first (a screen is copied and an encoder held by one session only).
     pub fn build(want: Want, old: Option<Pipeline>, hooks: Hooks) -> std::result::Result<Pipeline, String> {
         drop(old);
-        Self::make(want, hooks).map_err(|e| e.message())
+        Self::make(want, hooks)
     }
-    fn make(want: Want, hooks: Hooks) -> Result<Pipeline> {
+    fn make(want: Want, hooks: Hooks) -> std::result::Result<Pipeline, String> {
+        let failed = |e: Error| { warn!("no recording: {e}"); format!("{} ({e})", text::t("error.generic")) };
         let begun = now();
-        let media = Media::new()?;
-        let gpu = Gpu::new(capture::adapter_of(&want.screen.device).as_ref())?;
+        let media = Media::new().map_err(failed)?;
+        let gpu = Gpu::new(capture::adapter_of(&want.screen.device).as_ref()).map_err(failed)?;
         perf::raise_gpu(&gpu);
         let s = &want.settings;
         let v = &s.video;
@@ -107,22 +109,22 @@ impl Pipeline {
         let lost = Arc::new(Mutex::new(Some(hooks.lost)));
         let r = router.clone();
         let (video, started) = Video::start(gpu.clone(), video::Config {
-            screen: want.screen.clone(), window: want.window, cursor: s.capture.capture_cursor, camera: s.camera.clone(), encoders: encoders(v, size, hdr),
+            screen: want.screen.clone(), window: want.window, cursor: s.capture.capture_cursor, colours: want.colours as f32, camera: s.camera.clone(), encoders: encoders(v, size, hdr),
             // The camera's file has the camera's own size and rate.
-            camera_file: camera_file.then(|| EncoderConfig { codec: Codec::H264, fps: (v.fps.min(30), 1), rate: RateMode::Quality { cq: 21, max_kbps: 16_000 }, gop_frames: v.fps.min(30), speed: 0, software: crate::fake(), ..Default::default() }),
+            camera_file: camera_file.then(|| EncoderConfig { codec: Codec::H264, fps: (v.fps.min(30), 1), rate: RateMode::Quality { cq: 21, max_kbps: 16_000 }, gop_frames: v.fps.min(30), speed: 0, ..Default::default() }),
         }, Box::new(move |track, which| r.video(track, which == Which::Camera)), Box::new(move |e: Error| {
             if let Some(f) = lost.lock().unwrap_or_else(|e| e.into_inner()).take() { f(e.message()); }
         })).map_err(|e| {
             // Nothing else is recorded in its place: the user decides.
             warn!("the encoder did not start: {e}");
             let name = format!("{}{}", Codec::from(v.codec).label(), if hdr { " HDR" } else { "" });
-            Error::new(e.code(), text::tf("status.encoderCant", &[&name, &shape(size, v.fps)]))
+            text::tf("status.encoderCant", &[&name, &shape(size, v.fps)])
         })?;
         let e = &started.config;
         let facts = Facts { encoder: format!("{} {}", started.encoder, e.codec.label()), gpu: gpu.name.clone(), size: (e.width, e.height), fps: e.fps.0, on_disk: false, notice: None };
         info!("pipeline: {} on {}, {}x{} at {}{}, in {} ms", facts.encoder, facts.gpu, e.width, e.height, e.fps.0, if e.hdr { " HDR" } else { "" }, (now() - begun) / 10_000);
         let audio = router.sound_track_list().len() as u32 * s.audio.bitrate_kbps;
-        let mut p = Pipeline { video, sound, router, facts, seconds_kbps: e.rate.max_kbps() + audio, camera_file, sound_config, hdr: e.hdr, codec: e.codec, want: want.clone(), _gpu: gpu, _media: media };
+        let mut p = Pipeline { video, sound, router, facts, seconds_kbps: e.rate.max_kbps() + audio, camera_file, disk_failed: false, sound_config, hdr: e.hdr, codec: e.codec, want: want.clone(), _gpu: gpu, _media: media };
         p.replay(want.replay);
         Ok(p)
     }
@@ -151,7 +153,7 @@ impl Pipeline {
         let bytes = quality::ring_bytes(kbps, seconds);
         let enough = kbps as u64 * 125 * seconds as u64;
         let r = self.want.settings.replay.clone();
-        if r.on_disk && let Some(store) = store::open(name, r.disk_drive.as_deref(), &self.want.clips, bytes) {
+        if r.on_disk && !self.disk_failed && let Some(store) = store::open(name, r.disk_drive.as_deref(), &self.want.clips, bytes) {
             if store.capacity() < enough { self.short(); }
             match Ring::new(Box::new(store), span, tracks.clone()) { Ok(r) => return Some((r, true)), Err(e) => warn!("replay: {e}") }
         }
@@ -166,6 +168,8 @@ impl Pipeline {
     fn short(&mut self) { self.facts.notice.get_or_insert(text::tf("status.replayShort", &[&text::duration(self.want.settings.replay.seconds as u64)])); }
     pub fn replay_seconds(&self) -> f64 { self.router.ring().map_or(0.0, |r| r.seconds()) }
     pub fn replay_on(&self) -> bool { self.router.ring().is_some() }
+    /// The drive let the replay down: it starts again in memory.
+    pub fn replay_without_disk(&mut self) { self.disk_failed = true; self.replay(true); }
     /// Why the replay takes nothing more.
     pub fn replay_failed(&self) -> Option<String> { self.router.ring()?.failed() }
     pub fn save(&self, job: Job, done: impl FnOnce(std::io::Result<Saved>) + Send + 'static) -> std::io::Result<()> { self.router.save(job, done) }
@@ -192,6 +196,7 @@ impl Pipeline {
     pub fn window(&mut self, w: Option<isize>) { if self.want.window != w { self.want.window = w; self.video.send(Cmd::Window(w)); } }
     pub fn screen(&mut self, s: Screen) { if self.want.screen != s { self.want.screen = s.clone(); self.video.send(Cmd::Screen(Box::new(s))); } }
     pub fn game(&mut self, pid: u32) { self.want.game = pid; if let Some(s) = &self.sound { s.game(pid); } }
+    pub fn colours(&mut self, k: f64) { if self.want.colours != k { self.want.colours = k; self.video.send(Cmd::Colours(k as f32)); } }
     pub fn shot(&self) -> mpsc::Receiver<Result<shot::Raw>> { let (tx, rx) = mpsc::channel(); self.video.send(Cmd::Shot(tx)); rx }
     pub fn sound(&self) -> Option<&Sound> { self.sound.as_ref() }
     pub fn stats(&self) -> &video::Stats { self.video.stats() }

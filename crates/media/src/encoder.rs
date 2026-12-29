@@ -162,7 +162,7 @@ impl VideoEncoder {
                 changed: Condvar::new(), feeding: Mutex::new(()), key: AtomicBool::new(false), readback: Mutex::default(), config,
             });
             let mut sink = Sink::new(core.clone(), t, on_packet, b_frames);
-            if let Err(e) = sink.header() { let _ = ready.send(Err(e)); return; }
+            if let Err(e) = sink.header() { if let Some(a) = activate { unsafe { let _ = a.ShutdownObject(); } } let _ = ready.send(Err(e)); return; }
             if ready.send(Ok((core.clone(), name, b_frames, notes))).is_err() { return; }
             let ended = if hardware {
                 // It only passes pictures on, and must do so while a game fills every core.
@@ -216,6 +216,8 @@ impl VideoEncoder {
             s = self.core.changed.wait_timeout(s, left).unwrap_or_else(|e| e.into_inner()).0;
         }
     }
+    /// A file made at leisure has a picture in every place, however long the hole.
+    pub(crate) fn fill_every_hole(&self) { lock(&self.core.state).grid.fill = u32::MAX as i64 / 2; }
     /// The next picture given is one a file can start with.
     pub fn request_key(&self) { self.core.key.store(true, Relaxed); }
     /// Other numbers for the same mode, from the next picture on.
@@ -251,7 +253,8 @@ impl Drop for VideoEncoder {
             s.wakes
         };
         self.core.changed.notify_all();
-        if let Some(events) = &self.core.events && lock(&self.core.state).ended.is_none() {
+        let ended = lock(&self.core.state).ended.is_some();
+        if !ended && let Some(events) = &self.core.events {
             // Out of GetEvent: by our own event, or by the end of all events.
             let woken = wakes && unsafe { events.QueueEvent(MEExtendedType.0 as u32, &WAKE, S_OK, std::ptr::null()).is_ok() };
             if !woken && let Ok(s) = self.core.mft.cast::<IMFShutdown>() { unsafe { let _ = s.Shutdown(); } }
@@ -564,16 +567,18 @@ struct Clock { last: Option<Ticks>, late: Ticks }
 impl Clock {
     fn dts(&mut self, pts: Ticks, own: Option<Ticks>, went_in: Option<Ticks>) -> Ticks {
         let dts = match (own, went_in) { (Some(d), _) => d, (None, Some(t)) if self.late > 0 => t - self.late, _ => pts };
-        let dts = match self.last { Some(l) if dts <= l => l + 1, _ => dts };
+        let dts = match self.last { Some(l) if dts.min(pts) <= l => l + 1, _ => dts.min(pts) };
         self.last = Some(dts);
         dts
     }
 }
 
 /// The frame rate's exact grid: picture n is at `base + n / fps`, wherever its own time wobbles.
-struct Grid { fps: (u32, u32), base: Option<Ticks>, last: i64 }
+struct Grid { fps: (u32, u32), base: Option<Ticks>, last: i64,
+    /// The longest hole that is filled, in places.
+    fill: i64 }
 impl Grid {
-    fn new(fps: (u32, u32)) -> Grid { Grid { fps: (fps.0.max(1), fps.1.max(1)), base: None, last: -1 } }
+    fn new(fps: (u32, u32)) -> Grid { let fps = (fps.0.max(1), fps.1.max(1)); Grid { fps, base: None, last: -1, fill: fps.0 as i64 / fps.1 as i64 / 4 } }
     fn time(&self, slot: i64) -> Ticks { self.base.unwrap_or(0) + (slot as i128 * self.fps.1 as i128 * SECOND as i128 / self.fps.0 as i128) as i64 }
     /// The place for a picture of this time, and how many places before it are empty. None: its place is taken.
     fn place(&self, pts: Ticks) -> Option<(i64, i64)> {
@@ -591,7 +596,7 @@ impl Grid {
         self.base.get_or_insert(pts);
         self.last = slot;
         // Longer than a quarter of a second: a pause, or an encoder too slow, whom more pictures would not help.
-        if empty <= self.fps.0 as i64 / self.fps.1 as i64 / 4 { Some((slot - empty, empty as u32 + 1)) } else {
+        if empty <= self.fill { Some((slot - empty, empty as u32 + 1)) } else {
             info!("no pictures for {empty} places before {}", self.time(slot));
             Some((slot, 1))
         }
@@ -633,7 +638,7 @@ impl Meter {
                 if self.spans < 2 || want <= 0.0 || (mean / want - 1.0).abs() < 0.015 { return None; }
                 // What is off so far, spread over the next ten seconds; within bounds, as a still picture cannot take its bits.
                 let owed = (want - mean) * self.spans as f64 / 5.0;
-                let trim = ((want + owed) / want).clamp(0.8, 1.25);
+                let trim = ((want + owed) / want).clamp(0.85, 1.1);
                 if (trim - self.trim).abs() < 0.01 { return None; }
                 self.trim = trim;
                 Some(Turn::Mean((kbps as f64 * trim).round() as u32))
@@ -805,34 +810,69 @@ mod tests {
     use super::*;
     use crate::TexturePool;
     use windows::Win32::Foundation::{E_FAIL, E_NOTIMPL};
+    use windows::Win32::System::Com::IStream;
     use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+    use windows::Win32::System::Variant::VARIANT;
     use windows::core::{HRESULT, IUnknown, Ref, implement};
 
     #[derive(Clone, Copy, Default)]
-    struct Manners { credits: u32, own_events: bool, fail_at: Option<usize>, hang: bool, reorder: bool }
-    struct Inside { taken: Vec<(Ticks, Free<IMFSample>)>, out: VecDeque<(Ticks, Option<Ticks>, bool)>, count: usize }
-    #[implement(IMFTransform, IMFMediaEventGenerator, IMFShutdown)]
+    struct Manners { credits: u32, own_events: bool, fail_at: Option<usize>, hang: bool, reorder: bool,
+        /// Settings: takes no B pictures, no quality mode; makes everything 8 lines higher; holds every bitrate to 5 Mbit/s.
+        no_b: bool, no_quality: bool, grows: bool, slow: bool }
+    #[derive(Default)]
+    struct Inside { set: Vec<(GUID, Free<VARIANT>)>, types: [Option<Free<IMFMediaType>>; 2], taken: Vec<(Ticks, Free<IMFSample>)>, out: VecDeque<(Ticks, Option<Ticks>, bool)>, count: usize }
+    #[implement(IMFTransform, IMFMediaEventGenerator, IMFShutdown, ICodecAPI)]
     struct Fake { events: Free<IMFMediaEventQueue>, how: Manners, inside: Mutex<Inside> }
     impl Fake {
         fn say(&self, what: MF_EVENT_TYPE) { unsafe { self.events.QueueEventParamVar(what.0 as u32, &GUID::zeroed(), S_OK, std::ptr::null()).unwrap(); } }
+    }
+    impl ICodecAPI_Impl for Fake_Impl {
+        fn IsSupported(&self, _: *const GUID) -> Result<()> { Ok(()) }
+        fn IsModifiable(&self, _: *const GUID) -> HRESULT { S_OK }
+        fn GetParameterRange(&self, _: *const GUID, low: *mut VARIANT, high: *mut VARIANT, step: *mut VARIANT) -> Result<()> { unsafe { low.write(0u64.into()); high.write(51u64.into()); step.write(1u64.into()); } Ok(()) }
+        fn GetParameterValues(&self, _: *const GUID, _: *mut *mut VARIANT, _: *mut u32) -> Result<()> { Err(E_NOTIMPL.into()) }
+        fn GetDefaultValue(&self, _: *const GUID) -> Result<VARIANT> { Err(E_NOTIMPL.into()) }
+        fn GetValue(&self, k: *const GUID) -> Result<VARIANT> { let k = unsafe { *k }; lock(&self.inside).set.iter().rev().find(|s| s.0 == k).map(|s| s.1.0.clone()).ok_or_else(|| E_FAIL.into()) }
+        fn SetValue(&self, k: *const GUID, v: *const VARIANT) -> Result<()> {
+            let (k, mut v) = unsafe { (*k, (*v).clone()) };
+            let n = u32::try_from(&v).unwrap_or(0);
+            if self.how.no_b && k == CODECAPI_AVEncMPVDefaultBPictureCount && n > 0 { return Err(E_FAIL.into()); }
+            if self.how.no_quality && k == CODECAPI_AVEncCommonRateControlMode && n == 3 { return Err(E_FAIL.into()); }
+            if self.how.slow && k == CODECAPI_AVEncCommonMeanBitRate { v = n.min(5_000_000).into(); }
+            lock(&self.inside).set.push((k, Free(v)));
+            Ok(())
+        }
+        fn RegisterForEvent(&self, _: *const GUID, _: isize) -> Result<()> { Err(E_NOTIMPL.into()) }
+        fn UnregisterForEvent(&self, _: *const GUID) -> Result<()> { Err(E_NOTIMPL.into()) }
+        fn SetAllDefaults(&self) -> Result<()> { Err(E_NOTIMPL.into()) }
+        fn SetValueWithNotify(&self, _: *const GUID, _: *const VARIANT, _: *mut *mut GUID, _: *mut u32) -> Result<()> { Err(E_NOTIMPL.into()) }
+        fn SetAllDefaultsWithNotify(&self, _: *mut *mut GUID, _: *mut u32) -> Result<()> { Err(E_NOTIMPL.into()) }
+        fn GetAllSettings(&self, _: Ref<IStream>) -> Result<()> { Err(E_NOTIMPL.into()) }
+        fn SetAllSettings(&self, _: Ref<IStream>) -> Result<()> { Err(E_NOTIMPL.into()) }
+        fn SetAllSettingsWithNotify(&self, _: Ref<IStream>, _: *mut *mut GUID, _: *mut u32) -> Result<()> { Err(E_NOTIMPL.into()) }
     }
     impl IMFTransform_Impl for Fake_Impl {
         fn GetStreamLimits(&self, _: *mut u32, _: *mut u32, _: *mut u32, _: *mut u32) -> Result<()> { Err(E_NOTIMPL.into()) }
         fn GetStreamCount(&self, _: *mut u32, _: *mut u32) -> Result<()> { Err(E_NOTIMPL.into()) }
         fn GetStreamIDs(&self, _: u32, _: *mut u32, _: u32, _: *mut u32) -> Result<()> { Err(E_NOTIMPL.into()) }
         fn GetInputStreamInfo(&self, _: u32, _: *mut MFT_INPUT_STREAM_INFO) -> Result<()> { Err(E_NOTIMPL.into()) }
-        fn GetOutputStreamInfo(&self, _: u32) -> Result<MFT_OUTPUT_STREAM_INFO> { Err(E_NOTIMPL.into()) }
-        fn GetAttributes(&self) -> Result<IMFAttributes> { Err(E_NOTIMPL.into()) }
+        fn GetOutputStreamInfo(&self, _: u32) -> Result<MFT_OUTPUT_STREAM_INFO> { Ok(MFT_OUTPUT_STREAM_INFO { dwFlags: MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32, ..Default::default() }) }
+        fn GetAttributes(&self) -> Result<IMFAttributes> { mft::attributes(1) }
         fn GetInputStreamAttributes(&self, _: u32) -> Result<IMFAttributes> { Err(E_NOTIMPL.into()) }
         fn GetOutputStreamAttributes(&self, _: u32) -> Result<IMFAttributes> { Err(E_NOTIMPL.into()) }
         fn DeleteInputStream(&self, _: u32) -> Result<()> { Err(E_NOTIMPL.into()) }
         fn AddInputStreams(&self, _: u32, _: *const u32) -> Result<()> { Err(E_NOTIMPL.into()) }
         fn GetInputAvailableType(&self, _: u32, _: u32) -> Result<IMFMediaType> { Err(E_NOTIMPL.into()) }
         fn GetOutputAvailableType(&self, _: u32, _: u32) -> Result<IMFMediaType> { Err(E_NOTIMPL.into()) }
-        fn SetInputType(&self, _: u32, _: Ref<IMFMediaType>, _: u32) -> Result<()> { Err(E_NOTIMPL.into()) }
-        fn SetOutputType(&self, _: u32, _: Ref<IMFMediaType>, _: u32) -> Result<()> { Err(E_NOTIMPL.into()) }
-        fn GetInputCurrentType(&self, _: u32) -> Result<IMFMediaType> { Err(E_NOTIMPL.into()) }
-        fn GetOutputCurrentType(&self, _: u32) -> Result<IMFMediaType> { Err(E_NOTIMPL.into()) }
+        fn SetInputType(&self, _: u32, t: Ref<IMFMediaType>, _: u32) -> Result<()> { lock(&self.inside).types[0] = Some(Free(t.ok()?.clone())); Ok(()) }
+        fn SetOutputType(&self, _: u32, t: Ref<IMFMediaType>, _: u32) -> Result<()> {
+            let t = t.ok()?.clone();
+            if self.how.grows { unsafe { t.SetUINT64(&MF_MT_FRAME_SIZE, t.GetUINT64(&MF_MT_FRAME_SIZE)? + 8)?; } }
+            lock(&self.inside).types[1] = Some(Free(t));
+            Ok(())
+        }
+        fn GetInputCurrentType(&self, _: u32) -> Result<IMFMediaType> { lock(&self.inside).types[0].clone().map(|t| t.0).ok_or_else(|| E_FAIL.into()) }
+        fn GetOutputCurrentType(&self, _: u32) -> Result<IMFMediaType> { lock(&self.inside).types[1].clone().map(|t| t.0).ok_or_else(|| E_FAIL.into()) }
         fn GetInputStatus(&self, _: u32) -> Result<u32> { Err(E_NOTIMPL.into()) }
         fn GetOutputStatus(&self) -> Result<u32> { Err(E_NOTIMPL.into()) }
         fn SetOutputBounds(&self, _: i64, _: i64) -> Result<()> { Err(E_NOTIMPL.into()) }
@@ -895,7 +935,7 @@ mod tests {
         let to = got.clone();
         let config = EncoderConfig { width: 1280, height: 720, b_frames: how.reorder as u32, ..Default::default() };
         let e = VideoEncoder::start_on(&gpu, &config, Box::new(move |p| lock(&to).push(p)), move || {
-            let fake = Fake { events: Free(unsafe { MFCreateEventQueue()? }), how, inside: Mutex::new(Inside { taken: vec![], out: VecDeque::new(), count: 0 }) };
+            let fake = Fake { events: Free(unsafe { MFCreateEventQueue()? }), how, inside: Mutex::default() };
             for _ in 0..how.credits { fake.say(METransformNeedInput); }
             let mft: IMFTransform = fake.into();
             Ok(Opened { events: Some(mft.cast()?), props: Props::of(&mft), mft, activate: None, name: "Fake".into(), provides: true, out_size: 0, b_frames: how.reorder as u32, notes: vec![], qp: None })
@@ -927,6 +967,60 @@ mod tests {
             assert_eq!(track.config[0], 1);
         }
     }
+    fn set_up(gpu: &Gpu, how: Manners, c: &EncoderConfig, control: eAVEncCommonRateControlMode) -> Result<(Opened, IMFTransform)> {
+        let mft: IMFTransform = Fake { events: Free(unsafe { MFCreateEventQueue()? }), how, inside: Mutex::default() }.into();
+        prepare(gpu, c, mft.clone(), control, c.b_frames).map(|o| (o, mft))
+    }
+    #[test]
+    fn records_exactly_what_was_chosen_or_not_at_all() {
+        kairos_win::com(true);
+        crate::startup().unwrap();
+        let gpu = Gpu::new(None).unwrap();
+        let quality = EncoderConfig { b_frames: 2, fps: (60_000, 1001), rate: RateMode::Quality { cq: 24, max_kbps: 40_000 }, ..Default::default() };
+        let (o, mft) = set_up(&gpu, Manners::default(), &quality, eAVEncCommonRateControlMode_Quality).unwrap();
+        let p = Props::of(&mft);
+        assert_eq!((o.b_frames, o.qp, o.notes.len()), (2, Some((24, 51)), 0));
+        assert_eq!((p.get(&CODECAPI_AVEncCommonRateControlMode), p.get(&CODECAPI_AVEncVideoEncodeQP), p.get(&CODECAPI_AVEncMPVGOPSize)), (Some(3), Some(24), Some(60)));
+        // B pictures may go, and it says so.
+        let (o, _) = set_up(&gpu, Manners { no_b: true, ..Default::default() }, &quality, eAVEncCommonRateControlMode_Quality).unwrap();
+        assert!(o.b_frames == 0 && o.notes.iter().any(|n| n.contains("BPictureCount")), "{:?}", o.notes);
+        // Size and quality may not.
+        assert!(set_up(&gpu, Manners { grows: true, ..Default::default() }, &quality, eAVEncCommonRateControlMode_Quality).is_err());
+        assert!(set_up(&gpu, Manners { no_quality: true, ..Default::default() }, &quality, eAVEncCommonRateControlMode_Quality).is_err());
+        assert_eq!(controls(quality.rate).len(), 1);
+        // Nor the bitrate.
+        for (kbps, fine) in [(5000, true), (12_000, false)] {
+            let c = EncoderConfig { rate: RateMode::Bitrate { kbps }, ..Default::default() };
+            assert_eq!(set_up(&gpu, Manners { slow: true, ..Default::default() }, &c, eAVEncCommonRateControlMode_CBR).is_ok(), fine);
+        }
+    }
+    #[test]
+    fn synchronous_encoders_are_fed_from_system_memory() {
+        kairos_win::com(true);
+        crate::startup().unwrap();
+        let gpu = Gpu::new(None).unwrap();
+        let config = EncoderConfig { width: 1280, height: 720, software: true, fps: (30, 1), ..Default::default() };
+        let got = Got::default();
+        let (to, g, c) = (got.clone(), gpu.clone(), config.clone());
+        let e = VideoEncoder::start_on(&gpu, &config, Box::new(move |p| lock(&to).push(p)), move || set_up(&g, Manners::default(), &c, eAVEncCommonRateControlMode_Quality).map(|o| o.0)).unwrap();
+        let t = TexturePool::new(&gpu, 1280, 720, DXGI_FORMAT_B8G8R8A8_UNORM, 1).get().unwrap().unwrap();
+        // The fourth picture is missing: the fifth fills its place.
+        for i in (0..12).filter(|i| *i != 3) {
+            assert!(e.wait_room(Duration::from_secs(5)).unwrap() && e.submit(&t, 7000 + i * SECOND / 30, 0).unwrap());
+        }
+        e.finish().unwrap();
+        assert_eq!(lock(&got).iter().map(|p| p.pts).collect::<Vec<_>>(), (0..12).map(|i| 7000 + i * SECOND / 30).collect::<Vec<_>>());
+        assert!(e_size_refused(&gpu));
+    }
+    /// A stream whose own header names another size than asked for ends with an error.
+    fn e_size_refused(gpu: &Arc<Gpu>) -> bool {
+        let config = EncoderConfig { width: 640, height: 360, software: true, ..Default::default() };
+        let (g, c) = (gpu.clone(), config.clone());
+        let e = VideoEncoder::start_on(gpu, &config, Box::new(|_| panic!("a packet of the wrong size")), move || set_up(&g, Manners::default(), &c, eAVEncCommonRateControlMode_Quality).map(|o| o.0)).unwrap();
+        let t = TexturePool::new(gpu, 640, 360, DXGI_FORMAT_B8G8R8A8_UNORM, 1).get().unwrap().unwrap();
+        e.submit(&t, 0, 0).unwrap();
+        e.finish().is_err()
+    }
     #[test]
     fn reordered_pictures_get_rising_decode_times() {
         let (gpu, e, got) = start(Manners { credits: 3, own_events: true, reorder: true, ..Default::default() });
@@ -954,7 +1048,7 @@ mod tests {
             let mut taken = 0;
             while e.submit(pool.get().unwrap().unwrap(), taken * SECOND / 60, 1).unwrap() { taken += 1; std::thread::sleep(Duration::from_millis(5)); }
             assert_eq!(taken as usize, 2 + WAITING);
-            let free = std::iter::from_fn(|| pool.get().unwrap()).count();
+            let free = std::iter::from_fn(|| pool.get().unwrap()).collect::<Vec<_>>().len();
             assert_eq!(free, 12 - taken as usize);
             // A hanging encoder ends all the same, and gives everything back.
             let from = Instant::now();

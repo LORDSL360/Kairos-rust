@@ -7,13 +7,13 @@ use std::path::PathBuf;
 enum Page { Status, Library, Controls, Fields, Layers, Icons }
 struct Gallery {
     ar: bool, page: Page, theme: u32, filter: u32, folder: u32,
-    on: [bool; 6], radio: u8, seg: u32, tab: u8, vol: f32, gain: f32, fps: u32, num: f64, size: u32,
+    on: [bool; 6], radio: u8, seg: u32, tab: u8, vol: f32, gain: f32, num: f64, size: u32,
     name: String, find: String, notes: String, path: String, pass: String, key: String, codec: u32, mic: u32,
     color: Color, menu: bool, modal: bool, ask: bool, chosen: Vec<bool>, split: f32, order: Vec<usize>, dropped: Vec<PathBuf>, cap: u8,
 }
 impl Gallery {
     fn new(ar: bool) -> Gallery {
-        Gallery { ar, page: Page::Status, theme: 0, filter: 0, folder: 0, on: [true, false, true, false, true, false], radio: 1, seg: 60, tab: 0, vol: 0.72, gain: -20.0, fps: 60, num: 12.5, size: 24,
+        Gallery { ar, page: Page::Status, theme: 0, filter: 0, folder: 0, on: [true, false, true, false, true, false], radio: 1, seg: 60, tab: 0, vol: 0.72, gain: -20.0, num: 12.5, size: 24,
             name: String::new(), find: String::new(), notes: String::new(), path: r"C:\Users\Abdullah\Videos\Kairos".into(), pass: "secret".into(), key: "Alt+F8".into(), codec: 1, mic: 3,
             color: Color::rgb(0xF48BA4), menu: false, modal: false, ask: false, chosen: vec![false; 240], split: 220.0, order: (0..5).collect(), dropped: vec![], cap: 0 }
     }
@@ -44,10 +44,7 @@ impl App for Gallery {
                 ui.row(lay().h(36.0).pad_xy(12.0, 0.0).gap(9.0).drag_window(), |ui| {
                     let c = ui.theme.accent_text;
                     ui.icon("record", 22.0, c);
-                    if let Some(i) = ui.asset(if self.ar { "brand/wordmark-ar.png" } else { "brand/wordmark-en.png" }, 240) {
-                        let w = 24.0 * i.aspect();
-                        ui.canvas(lay().size(w, 24.0), Sense::NONE, |p, _| { let r = p.rect(); p.image(&i, r, 0.0, 1.0); });
-                    }
+                    ui.wordmark(24.0);
                 });
                 let items = [(Page::Status, "gauge", self.w("الحالة", "Status")), (Page::Library, "film-strip", self.w("المكتبة", "Library")), (Page::Controls, "gear-six", self.w("عناصر التحكم", "Controls")),
                     (Page::Fields, "keyboard", self.w("الحقول", "Fields")), (Page::Layers, "stack", self.w("القوائم والنوافذ", "Layers")), (Page::Icons, "hd", self.w("الأيقونات", "Icons"))];
@@ -350,7 +347,12 @@ fn shots(dir: &std::path::Path) -> windows::core::Result<()> {
         scene("modal", Page::Layers, &mut |s, g| { let r = s.find(w("نافذة", "Dialog")).unwrap(); s.click(g, r.center()); s.key(g, vk::TAB, Mods::NONE); s.type_text(g, w("لقطة رائعة في VALORANT الجولة 12!", "What a round in VALORANT — لقطة رائعة")); })?;
         scene("ask", Page::Layers, &mut |s, g| { let r = s.find(w("حذف 3 مقاطع", "Delete 3 clips")).unwrap(); s.click(g, r.center()); })?;
         scene("dropdown", Page::Fields, &mut |s, g| { let r = s.find("Microphone 4 (USB Audio)").unwrap(); s.click(g, r.center()); s.type_text(g, "1"); })?;
-        scene("type", Page::Fields, &mut |s, g| { let r = s.find(w("اسم المقطع", "Clip name")).unwrap(); s.click(g, r.center()); s.type_text(g, "مقطع VALORANT رقم 12 جديد"); s.key(g, vk::LEFT, Mods { shift: true, ctrl: true, alt: false }); s.key(g, vk::RIGHT, Mods { shift: true, ctrl: true, alt: false }); s.key(g, vk::RIGHT, Mods { shift: true, ctrl: true, alt: false }); s.key(g, vk::LEFT, Mods { shift: true, ctrl: true, alt: false }); s.key(g, vk::LEFT, Mods { shift: true, ctrl: true, alt: false }); })?;
+        scene("type", Page::Fields, &mut |s, g| {
+            let r = s.find(w("اسم المقطع", "Clip name")).unwrap(); s.click(g, r.center()); s.type_text(g, "مقطع VALORANT رقم 12 جديد");
+            let (word, ctrl) = (Mods { shift: true, ctrl: true, alt: false }, Mods { shift: false, ctrl: true, alt: false });
+            s.key(g, vk::HOME, Mods::NONE); let on = vk::LEFT; s.key(g, on, ctrl); for _ in 0..2 { s.key(g, on, word); }
+        })?;
+        scene("ring", Page::Controls, &mut |s, g| { for _ in 0..3 { s.key(g, vk::TAB, Mods::NONE); } })?;
         scene("scroll", Page::Library, &mut |s, g| { s.point(g, vec2(500.0, 400.0)); s.wheel(g, -20.0); s.right_click(g, vec2(500.0, 400.0)); })?;
         scene("focus", Page::Controls, &mut |s, g| { for _ in 0..4 { s.key(g, vk::TAB, Mods::NONE); } let r = s.find(w("مستوى الصوت", "Volume")).unwrap(); let y = r.y + 10.0; let x = if ar { 100.0 } else { 1000.0 }; s.point(g, vec2(x, y)); s.press(g); for _ in 0..12 { s.frame(g, 16.0); } })?;
         scene("tip", Page::Controls, &mut |s, g| { let r = s.find(w("مفضلة", "Favourite")).unwrap(); s.point(g, r.center()); s.wait(g, 600.0); s.ui.toast(Toast::good(w("حُفظ المقطع", "Clip saved")).action(w("مشاركة", "Share"), 1)); s.settle(g); })?;

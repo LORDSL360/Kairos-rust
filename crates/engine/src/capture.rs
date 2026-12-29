@@ -86,7 +86,9 @@ pub struct PointerImage { pub width: u32, pub height: u32, pub pixels: Vec<u8> }
 
 pub struct Duplication {
     output: IDXGIOutputDuplication, held: Option<ID3D11Texture2D>, owned: bool, size: (u32, u32), format: DXGI_FORMAT, turn: u32, hdr: bool,
-    pub pointer: Pointer, shape: Vec<u8>, seen: bool,
+    pub pointer: Pointer, shape: Vec<u8>, seen: bool, born: i64,
+    /// The first picture counts whatever Windows says of it.
+    pub any: bool,
 }
 impl Duplication {
     /// `hdr`: take an HDR desktop as it is. Else Windows gives the 8-bit picture of an SDR desktop, and an HDR one still
@@ -102,7 +104,7 @@ impl Duplication {
             };
             let d = output.GetDesc();
             let turn = match d.Rotation { DXGI_MODE_ROTATION_ROTATE90 => 90, DXGI_MODE_ROTATION_ROTATE180 => 180, DXGI_MODE_ROTATION_ROTATE270 => 270, _ => 0 };
-            Ok(Duplication { output, held: None, owned: false, size: (d.ModeDesc.Width, d.ModeDesc.Height), format: d.ModeDesc.Format, turn, hdr: screen.hdr, pointer: Pointer::default(), shape: vec![], seen: false })
+            Ok(Duplication { output, held: None, owned: false, size: (d.ModeDesc.Width, d.ModeDesc.Height), format: d.ModeDesc.Format, turn, hdr: screen.hdr, pointer: Pointer::default(), shape: vec![], seen: false, born: kairos_win::now(), any: false })
         }
     }
     /// Lets the last picture go and takes the newest. Kairos holds it in between, so Windows copies nothing for pictures
@@ -130,7 +132,7 @@ impl Duplication {
             }
             if i.PointerShapeBufferSize > 0 { self.read_shape(i.PointerShapeBufferSize); moved = true; }
             // Before the desktop's first change after a start the texture can be empty.
-            let changed = i.LastPresentTime != 0 || !self.seen && i.AccumulatedFrames > 0;
+            let changed = i.LastPresentTime != 0 || !self.seen && (i.AccumulatedFrames > 0 || self.any);
             self.seen |= changed;
             self.held = Some(texture);
             Ok(if changed || self.seen && moved && (was || self.pointer.visible) { Look::New } else { Look::Same })
@@ -154,6 +156,8 @@ impl Duplication {
         let colour = match d.Format { DXGI_FORMAT_R16G16B16A16_FLOAT => Colour::ScRgb, DXGI_FORMAT_R10G10B10A2_UNORM if self.hdr => Colour::Hdr10, _ => Colour::Srgb };
         Some(Shown { texture, part: None, size: (d.Width, d.Height), format: d.Format, colour, turn: self.turn })
     }
+    /// It gave nothing for a quarter of a second since it was opened.
+    pub fn blank(&self) -> bool { !self.seen && !self.any && kairos_win::now() - self.born > kairos_core::packet::SECOND / 4 }
     pub fn describe(&self) -> String { format!("{}x{} format {} turned {}", self.size.0, self.size.1, self.format.0, self.turn) }
 }
 impl Drop for Duplication {
@@ -299,7 +303,7 @@ pub fn passes(e: &Error) -> bool {
 /// Opens the source, saying what it is.
 pub fn open(gpu: &Arc<Gpu>, screen: &Screen, window: Option<isize>, cursor: bool, interval: i64) -> Result<Source> {
     #[cfg(debug_assertions)]
-    if crate::fake() { return Ok(Source::Fake(Fake::new(gpu)?)); }
+    if crate::fake() { return Ok(Source::Fake(Fake::new(gpu, screen.size())?)); }
     if let Some(h) = window {
         match Window::new(gpu, h, cursor, screen.hdr, interval) {
             Ok(w) => { info!("picture: window {h:#x} {}x{}", w.size.Width, w.size.Height); return Ok(Source::Window(w)); }
@@ -315,25 +319,23 @@ pub fn open(gpu: &Arc<Gpu>, screen: &Screen, window: Option<isize>, cursor: bool
 pub struct Fake { gpu: Arc<Gpu>, shown: Shown, n: u32 }
 #[cfg(debug_assertions)]
 impl Fake {
-    const W: u32 = 1280;
-    const H: u32 = 720;
-    fn new(gpu: &Arc<Gpu>) -> Result<Fake> {
-        let d = D3D11_TEXTURE2D_DESC { Width: Self::W, Height: Self::H, MipLevels: 1, ArraySize: 1, Format: DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+    const BAND: u32 = 32;
+    fn new(gpu: &Arc<Gpu>, size: (u32, u32)) -> Result<Fake> {
+        let d = D3D11_TEXTURE2D_DESC { Width: size.0, Height: size.1, MipLevels: 1, ArraySize: 1, Format: DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             Usage: D3D11_USAGE_DEFAULT, BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32, ..Default::default() };
         let mut t = None;
         unsafe { gpu.device.CreateTexture2D(&d, None, Some(&mut t))?; }
-        let shown = Shown { texture: t.ok_or_else(|| Error::from(E_FAIL))?, part: None, size: (Self::W, Self::H), format: d.Format, colour: Colour::Srgb, turn: 0 };
+        let shown = Shown { texture: t.ok_or_else(|| Error::from(E_FAIL))?, part: None, size, format: d.Format, colour: Colour::Srgb, turn: 0 };
         Ok(Fake { gpu: gpu.clone(), shown, n: 0 })
     }
     fn look(&mut self) -> Result<Look> {
         self.n += 1;
-        let n = self.n;
-        let mut px = vec![0u8; (Self::W * Self::H * 4) as usize];
-        for (i, p) in px.chunks_exact_mut(4).enumerate() {
-            let (x, y) = (i as u32 % Self::W, i as u32 / Self::W);
-            p.copy_from_slice(&[(x + n * 4) as u8, (y + n) as u8, if x / 40 == n % 32 { 255 } else { 40 }, 255]);
-        }
-        unsafe { self.gpu.context.UpdateSubresource(&self.shown.texture, 0, None, px.as_ptr() as _, Self::W * 4, 0); }
+        // A coloured band that moves down.
+        let (w, h) = self.shown.size;
+        let y = self.n * Self::BAND % h.max(1);
+        let to = D3D11_BOX { left: 0, top: y, front: 0, right: w, bottom: (y + Self::BAND).min(h), back: 1 };
+        let px = [self.n as u8, (self.n / 3) as u8, 200, 255].repeat((w * Self::BAND) as usize);
+        unsafe { self.gpu.context.UpdateSubresource(&self.shown.texture, 0, Some(&to), px.as_ptr() as _, w * 4, 0); }
         Ok(Look::New)
     }
 }

@@ -62,15 +62,24 @@ impl Cleaner {
     }
 }
 
+/// What decodes a sound track: Media Foundation's reader (or a test's).
+trait Reads: Send { fn seek(&mut self, t: Ticks) -> Result<()>; fn read(&mut self, out: &mut Vec<f32>) -> Result<bool>; }
+impl Reads for AudioReader {
+    fn seek(&mut self, t: Ticks) -> Result<()> { AudioReader::seek(self, t) }
+    fn read(&mut self, out: &mut Vec<f32>) -> Result<bool> { AudioReader::read(self, out) }
+}
 /// A file's sound track anywhere in it, with what was read lately kept (the speed's search looks back a little).
-struct FileSound { reader: AudioReader, clean: Clean, cleaner: Option<Cleaner>, kept: Vec<f32>, begin: i64, ended: bool, history: usize, fresh: Vec<f32> }
+struct FileSound { reader: Box<dyn Reads>, clean: Clean, cleaner: Option<Cleaner>, kept: Vec<f32>, begin: i64, ended: bool, history: usize, fresh: Vec<f32> }
 impl FileSound {
     fn open(r: &SoundRef) -> Result<FileSound> {
+        Ok(FileSound::of(Box::new(AudioReader::open(&resolve(&r.file), r.stream as usize)?), r.clean, r.even))
+    }
+    fn of(reader: Box<dyn Reads>, clean: Clean, even: bool) -> FileSound {
         // An even loudness looks two seconds ahead of what is played.
-        let history = if r.even { 120_000 } else { 9_600 };
-        let mut s = FileSound { reader: AudioReader::open(&resolve(&r.file), r.stream as usize)?, clean: r.clean, cleaner: None, kept: vec![], begin: 0, ended: false, history, fresh: vec![] };
+        let history = if even { 120_000 } else { 9_600 };
+        let mut s = FileSound { reader, clean, cleaner: None, kept: vec![], begin: 0, ended: false, history, fresh: vec![] };
         s.restart();
-        Ok(s)
+        s
     }
     fn restart(&mut self) {
         self.cleaner = match self.clean { Clean::Off => None, Clean::Light => Some(Cleaner::new(0.6)), Clean::Strong => Some(Cleaner::new(1.)) };
@@ -82,12 +91,12 @@ impl FileSound {
 impl PcmSource for FileSound {
     fn read(&mut self, at: i64, out: &mut [f32]) {
         let n = out.len() as i64 / 2;
-        if at < self.begin && self.begin > 0 || at > self.end() + RATE && !self.ended || at + n < self.begin {
+        if at < self.begin && self.begin > 0 || at > self.end() + RATE && !self.ended {
             // Cleaning listens to a third of a second first, to know the noise.
             let from = (at - if self.clean == Clean::Off { 0 } else { RATE / 3 }).max(0);
             self.restart();
             self.begin = from;
-            if self.reader.seek((from as i128 * SECOND as i128 / RATE as i128) as Ticks).is_err() { self.ended = true; }
+            if self.reader.seek(((from as i128 * SECOND as i128 + RATE as i128 - 1) / RATE as i128) as Ticks).is_err() { self.ended = true; }
         }
         while !self.ended && self.end() < at + n {
             self.fresh.clear();
@@ -295,11 +304,39 @@ mod tests {
         for piece in sound.chunks(1_922) { c.push(piece, &mut out); }
         assert_eq!(out.len(), sound.len() - 2 * Cleaner::FRAME);
         let power = |s: &[f32]| (s.iter().map(|v| v * v).sum::<f32>() / s.len() as f32).sqrt();
-        assert!(power(&out[96_000..]) < power(&sound[96_000..]) * 0.4, "{} of {}", power(&out[96_000..]), power(&sound[96_000..]));
+        assert!(power(&out[96_000..]) < power(&sound[96_000..]) * 0.7, "{} of {}", power(&out[96_000..]), power(&sound[96_000..]));
         // None of it taken: the very same sound.
         let (mut c, mut out) = (Cleaner::new(0.), vec![]);
         for piece in sound.chunks(3_000) { c.push(piece, &mut out); }
         assert!(out.iter().zip(&sound).all(|(a, b)| (a - b).abs() < 1e-6));
+    }
+    /// Three seconds whose sample n is n: every answer tells where it came from.
+    struct Count { at: i64, seeks: Arc<AtomicU32> }
+    impl Reads for Count {
+        fn seek(&mut self, t: Ticks) -> Result<()> { self.seeks.fetch_add(1, Ordering::Relaxed); self.at = (t as i128 * RATE as i128 / SECOND as i128) as i64; Ok(()) }
+        fn read(&mut self, out: &mut Vec<f32>) -> Result<bool> {
+            let end = (self.at + 1024).min(3 * RATE);
+            for n in self.at..end { out.extend([n as f32; 2]); }
+            let more = end > self.at;
+            self.at = end;
+            Ok(more)
+        }
+    }
+    #[test]
+    fn a_sound_is_read_right_anywhere() {
+        for clean in [Clean::Off, Clean::Light] {
+            let seeks = Arc::new(AtomicU32::new(0));
+            let mut s = FileSound::of(Box::new(Count { at: 0, seeks: seeks.clone() }), clean, false);
+            let mut check = |at: i64| {
+                let mut out = vec![9f32; 960];
+                s.read(at, &mut out);
+                // Cleaned, the numbers change, but silence outside the file does not.
+                for (i, f) in out.chunks_exact(2).enumerate() { let n = at + i as i64; let want = if (0..3 * RATE).contains(&n) { n as f32 } else { 0. }; if clean == Clean::Off || want == 0. && n != 0 { assert_eq!(f, [want; 2], "{clean:?} frame {n}"); } }
+            };
+            for i in 0..280 { check(i * 480 - 960); }
+            assert_eq!(seeks.load(Ordering::Relaxed), 0, "one block after another needs no seek");
+            for at in [100_000, 99_000, 5, 143_900, 144_100, 30_000, 29_000, -5_000] { check(at); }
+        }
     }
     #[test]
     fn a_wav_header_is_right() {

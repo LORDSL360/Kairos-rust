@@ -445,3 +445,38 @@ fn a_gif_is_whole() {
     assert_eq!((p.data.len(), p.data[0]), (50, 128));
     assert!((p.between(0.5, 0.6) - 0.5).abs() < 0.01 && p.between(9., 10.) == 0.);
 }
+
+#[test]
+fn the_pointer_is_kept_in_the_clip() {
+    let file = std::env::temp_dir().join(format!("kairos-pointer-{}.mp4", new_id()));
+    let whole = [&16u32.to_be_bytes()[..], b"ftypisom\0\0\0\0", &12u32.to_be_bytes()[..], b"mdat1234"].concat();
+    std::fs::write(&file, &whole).unwrap();
+    assert!(Pointer::read(&file, 10.).is_none());
+    assert!(Pointer::write(&file, &[(5., 0.1, 0.1)]).unwrap());
+    // Written again: one takes the other's place.
+    assert!(Pointer::write(&file, &(0..100).map(|i| (10. - i as f64 / 10., 0.25, i as f32 / 100.)).collect::<Vec<_>>()).unwrap());
+    let data = std::fs::read(&file).unwrap();
+    assert!(data.starts_with(&whole) && data.len() == whole.len() + 32 + 800);
+    let p = Pointer::read(&file, 10.).unwrap();
+    assert_eq!(p.points.len(), 100);
+    let at = p.at(5.).unwrap();
+    assert!((at.x - 0.25).abs() < 1e-3 && (at.y - 0.5).abs() < 0.01);
+    assert!(p.at(30.).is_none());
+    // A zoom that follows it stays inside the picture.
+    let mut q = clip(10.).with_parts(&[0], |k| { k.zoom = Some(Rect::new(0., 0., 0.5, 0.5)); k.follow = true; });
+    q.pointer = Some(Arc::new(p));
+    let z = q.zoom_at(Shot { part: 0, source: 5. });
+    assert!((z.x - 0.).abs() < 1e-3 && (z.y - 0.25).abs() < 0.01, "{z:?}");
+    for n in 0..data.len() { std::fs::write(&file, &data[..n]).unwrap(); let _ = Pointer::read(&file, 10.); }
+    let _ = std::fs::remove_file(&file);
+}
+#[test]
+fn new_things_come_at_the_playhead() {
+    let (p, ids) = clip(30.).with_sounds(&[("kairos:sound/ding".into(), 2.), ("b.mp3".into(), 100.)], 5.);
+    assert_eq!(ids.iter().map(|i| { let i = p.item(*i).unwrap(); (i.start, i.end) }).collect::<Vec<_>>(), [(5., 7.), (7., 30.)]);
+    let i = p.new_image("x.png", 100, 400, 0.3, 29.99);
+    assert!((i.start - 25.).abs() < 1e-9 && i.bounds().unwrap().h <= 0.9 + 1e-9);
+    let mut q = p.clone();
+    for _ in 0..Video::MAX { q = q.with(q.new_video(&Source { file: "v.mp4".into(), seconds: 3., width: 640, height: 360, ..Source::default() }, 1.).unwrap()); }
+    assert!(q.new_video(&Source { seconds: 3., ..Source::default() }, 2.).is_none() && q.new_video(&Source { seconds: 3., ..Source::default() }, 10.).is_some());
+}

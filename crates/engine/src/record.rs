@@ -12,7 +12,7 @@ use std::time::Duration;
 
 /// A finished recording, or what went wrong with it (the file up to there plays).
 #[derive(Debug)]
-pub struct Done { pub path: PathBuf, pub seconds: f64, pub bytes: u64, pub error: Option<io::Error> }
+pub struct Done { pub path: PathBuf, pub seconds: f64, pub bytes: u64, pub marks: Vec<Ticks>, pub error: Option<io::Error> }
 
 #[derive(Default)]
 struct Queue { packets: Vec<Packet>, bytes: usize, pause: Option<Ticks>, resume: Option<Ticks>, stop: Option<Ticks>, marks: Vec<Ticks>, waiting: bool }
@@ -87,13 +87,14 @@ fn run(s: &Shared, muxer: Muxer<File>, path: PathBuf) -> Done {
         }
     };
     let (seconds, bytes) = (w.muxer.seconds(), w.muxer.bytes());
-    if error.is_some() { return Done { path, seconds, bytes, error }; }
     let zero = w.first.unwrap_or(0);
-    w.muxer.set_marks(marks.into_iter().map(|m| (m - zero).max(0)).collect());
+    let marks: Vec<Ticks> = marks.into_iter().map(|m| (m - zero).max(0)).collect();
+    if error.is_some() { return Done { path, seconds, bytes, marks, error }; }
+    w.muxer.set_marks(marks.clone());
     crate::perf::background_thread();
     match w.muxer.finish() {
-        Ok(f) => { let bytes = f.metadata().map_or(bytes, |m| m.len()); Done { path, seconds, bytes, error: None } }
-        Err(e) => Done { path, seconds, bytes, error: Some(e) },
+        Ok(f) => { let bytes = f.metadata().map_or(bytes, |m| m.len()); Done { path, seconds, bytes, marks, error: None } }
+        Err(e) => Done { path, seconds, bytes, marks, error: Some(e) },
     }
 }
 

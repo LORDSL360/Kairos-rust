@@ -258,7 +258,7 @@ mod tests {
         let good = zip(&files);
         let path = dir.join("e.zip");
         // Damaged anywhere: refused, and what was there stays.
-        for at in [40, 700, good.len() - 30] {
+        for at in [40, 700, good.len() - 8] {
             let mut b = good.clone();
             for x in &mut b[at..at + 8] { *x ^= 0x5a; }
             std::fs::write(&path, b).unwrap();

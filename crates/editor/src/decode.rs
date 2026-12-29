@@ -44,6 +44,8 @@ struct Queue {
     want: f64,
     /// Seconds of the file from one drawn picture to the next; under 0: backwards.
     step: f64,
+    /// While playing, pictures between two that will be drawn are not kept.
+    thin: bool,
     /// Goes up when `want` jumped somewhere the queue does not lead.
     jumps: u64,
     /// The file has no picture after the queue's last.
@@ -137,14 +139,16 @@ impl Decoders {
         let s = &mut self.streams[i];
         s.used = self.round;
         let mut q = lock(&s.shared.0);
+        let turned = (q.step < 0.) != (self.step < 0.); // the reader stands elsewhere
         q.step = self.step;
-        if q.want != at {
+        q.thin = !self.exact && self.turn.is_none();
+        if q.want != at || turned {
             // Somewhere the queue does not lead: the thread seeks.
             let first = q.frames.front().map(|f| f.0.at);
             let last = q.frames.back().map(|f| f.0.at + f.1);
             let reach = 0.35f64.max(self.step.abs() * AHEAD as f64 * 2.);
             let leads = match (first, last) { (Some(a), Some(b)) => at >= a - 1e-4 && (at < b + reach || q.ended) || (q.step < 0. && at < b && at > a - 0.5), _ => (at - q.want).abs() < 0.05 };
-            if !leads { q.jumps += 1; q.frames.clear(); q.ended = false; }
+            if !leads || turned { q.jumps += 1; q.frames.clear(); q.ended = false; }
             q.want = at;
             s.shared.1.notify_all();
         }
@@ -157,6 +161,7 @@ fn leads(q: &Mutex<Queue>, at: f64) -> bool {
 }
 
 impl Frames for Decoders {
+    fn soon(&mut self, lane: Lane, file: &str, at: f64) { let i = self.stream(lane, file, at, true); self.want(i, at); }
     fn frame(&mut self, lane: Lane, file: &str, at: f64) -> Option<Arc<Frame>> {
         let i = self.stream(lane, file, at, true);
         self.want(i, at);
@@ -218,7 +223,6 @@ fn run(gpu: &Arc<Gpu>, open: &Open, path: &Path, shared: &(Mutex<Queue>, Condvar
     let back = (BACK_BYTES / (info.width as u64 * info.height as u64 * 3 / 2).max(1)).clamp(6, 30) as usize;
     let ticks = |s: f64| (s.max(0.) * SECOND as f64).round() as i64;
     let mut jumps = u64::MAX; // which jump the reader followed
-    let mut kept = f64::NEG_INFINITY; // the last picture kept: at a high speed the ones between are not
     loop {
         // What is there to do?
         let (seek, limit, step) = {
@@ -261,7 +265,7 @@ fn run(gpu: &Arc<Gpu>, open: &Open, path: &Path, shared: &(Mutex<Queue>, Condvar
             shared.2.notify_all();
             continue;
         }
-        if let Some(to) = seek { reader.seek(ticks(to))?; kept = f64::NEG_INFINITY; }
+        if let Some(to) = seek { reader.seek(ticks(to))?; }
         let Some(f) = reader.next()? else {
             let mut q = lock(&shared.0);
             if q.jumps == jumps { q.ended = true; }
@@ -270,10 +274,9 @@ fn run(gpu: &Arc<Gpu>, open: &Open, path: &Path, shared: &(Mutex<Queue>, Condvar
         };
         let (at, lasts) = (f.pts as f64 / SECOND as f64, if f.duration > 0 { f.duration as f64 / SECOND as f64 } else { length });
         // Late already, or between two that will be drawn: passed over without a copy.
-        let now = lock(&shared.0).want;
+        let (now, thin) = { let q = lock(&shared.0); (q.want, q.thin) };
         if at + lasts <= now - 1e-4 && seek.is_none() && now - at < 2. { continue; }
-        if step > 1.5 * length && at + lasts < kept + step - length / 2. && at > now { continue; }
-        kept = at;
+        if thin && step > 1.5 * length && at > now && now + ((at - now) / step).ceil() * step >= at + lasts { continue; }
         let made = pool.copy(&f, (info.width, info.height), info.hdr, info.rotation)?;
         drop(f);
         let mut q = lock(&shared.0);
@@ -325,19 +328,19 @@ pub(crate) mod tests {
     }
 
     /// Steps, jumps, backwards, four times as fast, over cuts: always the picture of the moment, by `grey(n)`.
-    fn right_everywhere(gpu: &Arc<Gpu>, p: &Project, mut d: Decoders, grey: impl Fn(i64) -> i32) {
+    fn right_everywhere(gpu: &Arc<Gpu>, p: &Project, mut d: Decoders, off: i32, grey: impl Fn(i64) -> i32) {
         let mut c = Compositor::new(gpu).unwrap();
         let mut look = |p: &Project, d: &mut Decoders, t: f64, step: f64, n: i64| {
             d.begin(None);
             d.step = step;
             let v = at(&c.draw(p, t + 0.004, (64, 36), d).unwrap().pixels(gpu).unwrap(), 64, 0.5, 0.5)[1];
-            assert!((v - grey(n)).abs() <= 2, "picture {n} at {t}: {v}, not {}", grey(n));
+            assert!((v - grey(n)).abs() <= off, "picture {n} at {t}: {v}, not {}", grey(n));
         };
         let s = 1. / 60.;
         for n in 0..100 { look(p, &mut d, n as f64 * s, s, n); }
         for n in [200, 10, 11, 250, 249, 59, 60, 61, 0, 350, 300] { look(p, &mut d, n as f64 * s, s, n); }
         let back = p.with_parts(&[0], |k| k.reversed = true);
-        for i in 0..359 { look(&back, &mut d, i as f64 * s, -s, 359 - i - 1 + if i == 0 { 1 } else { 0 }); }
+        for i in 0..359 { look(&back, &mut d, i as f64 * s, -s, 359 - i); }
         let fast = p.with_parts(&[0], |k| k.speed = 4.);
         for i in 0..80 { look(&fast, &mut d, i as f64 * s, 4. * s, 4 * i); }
         let cut = p.split_at(2.).unwrap().split_at(4.).unwrap().without_parts(&[1], false).unwrap();
@@ -346,7 +349,7 @@ pub(crate) mod tests {
     #[test]
     fn the_queue_never_shows_a_wrong_picture() {
         let Some(gpu) = gpu() else { return };
-        for slow in [0, 700] { right_everywhere(&gpu, &clip("clip.mp4"), Decoders::with(&gpu, true, fake(slow)), |n| (40 + n % 160) as i32); }
+        for slow in [0, 700] { right_everywhere(&gpu, &clip("clip.mp4"), Decoders::with(&gpu, true, fake(slow)), 0, |n| (40 + n % 160) as i32); }
     }
     #[test]
     fn a_missing_file_is_black_and_the_rest_goes_on() {
@@ -371,6 +374,6 @@ pub(crate) mod tests {
     fn a_real_file_is_right_everywhere() {
         let Ok(file) = std::env::var("KAIROS_TEST_CLIP") else { return };
         let Some(gpu) = gpu() else { return };
-        right_everywhere(&gpu, &clip(&file), Decoders::new(&gpu, true), |n| ((40 + n % 160 - 16) as f64 * 255. / 219.) as i32);
+        right_everywhere(&gpu, &clip(&file), Decoders::new(&gpu, true), 1, |n| ((40 + n % 160 - 16) as f64 * 255. / 219.) as i32);
     }
 }

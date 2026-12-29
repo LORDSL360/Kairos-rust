@@ -159,7 +159,7 @@ fn node(ui: &Ui, g: &mut crate::gpu::Gfx, i: u32) {
     if let Some(t) = &n.text { words(ui, g, n, &t.0, t.1); }
     for k in ui.prev.kids(i) { node(ui, g, k); }
     if cut { g.origin(Vec2::ZERO); g.pop(); }
-    if ui.focus_shown && ui.focus == Some(n.id) && n.sense.has(crate::layout::Sense::FOCUS) {
+    if ui.focus_shown && ui.focus == Some(n.id) && n.sense.has(crate::layout::Sense::FOCUS) && !n.sense.has(crate::layout::Sense::TEXT) {
         g.origin(Vec2::ZERO);
         g.border(n.rect.grow(3.0), if l.radius > 0.0 { l.radius + 3.0 } else { 6.0 }, 1.5, ui.theme.focus_ring);
     }

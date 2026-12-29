@@ -2,6 +2,9 @@
 //! What an edit is lives in `kairos_core::edit`.
 mod decode;
 pub mod export;
+pub mod files;
 pub mod playback;
 pub mod render;
 pub mod sound;
+pub mod still;
+pub mod ui;

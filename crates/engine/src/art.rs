@@ -172,6 +172,7 @@ impl Font {
     }
     /// Width and height of the words, broken at `width` when it is given.
     pub fn measure(&self, words: &str, width: Option<i32>) -> (i32, i32) {
+        if words.is_empty() { return (0, 0); }
         unsafe {
             let dc = CreateCompatibleDC(None);
             let old = SelectObject(dc, self.0.into());

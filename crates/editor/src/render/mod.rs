@@ -7,6 +7,7 @@ mod paint;
 mod pictures;
 
 pub use gpu::Target;
+pub use paint::Letters;
 use gpu::{BGRA, Card, Draw, Over, Pass, WORK};
 use kairos_core::edit::*;
 use kairos_media::Gpu;
@@ -71,6 +72,27 @@ pub enum Lane {
 pub trait Frames {
     /// The picture of `file` shown at `at` seconds of it; none: there is none (yet), nothing is drawn.
     fn frame(&mut self, lane: Lane, file: &str, at: f64) -> Option<Arc<Frame>>;
+    /// It will be asked for in a moment: all of a picture's are, before the first is waited for.
+    fn soon(&mut self, lane: Lane, file: &str, at: f64) { let _ = (lane, file, at); }
+}
+/// The decoded pictures one drawing needs, fetched before the card is locked for it (the decoders need the card, too).
+struct Got(Vec<(Lane, Option<Arc<Frame>>)>);
+impl Got {
+    fn fetch(p: &Project, m: &Moment, hidden: &[Id], frames: &mut dyn Frames) -> Got {
+        let mut need: Vec<(Lane, &str, f64)> = vec![];
+        for shot in m.cross.map_or(vec![m.now], |(a, b, ..)| vec![a, b]) {
+            let Some((n, begin)) = p.file_of(shot.part) else { continue };
+            let file = &p.sources[n];
+            if !file.still && !p.is_picture() { need.push((Lane::Clip { file: n, part: shot.part }, &file.file, shot.source - begin)); }
+            if let Some(f) = p.frame.as_ref().filter(|f| f.kind == FrameKind::Camera) && let Some(camera) = &f.camera { need.push((Lane::Camera, camera, shot.source - begin + f.camera_offset)); }
+        }
+        for item in &p.items {
+            if let What::Video(v) = &item.what && p.is_shown(item) && p.shows(item, m.now.source) && !hidden.contains(&item.id) { need.push((Lane::Over(item.id), &v.file, v.from + m.now.source - item.start)); }
+        }
+        for (lane, file, at) in &need { frames.soon(*lane, file, *at); }
+        Got(need.into_iter().map(|(lane, file, at)| (lane, frames.frame(lane, file, at))).collect())
+    }
+    fn of(&self, lane: Lane) -> Option<Source> { self.0.iter().find(|g| g.0 == lane).and_then(|g| g.1.as_deref()).map(Source::of) }
 }
 
 struct Source { picture: ID3D11ShaderResourceView, colour: Option<ID3D11ShaderResourceView>, size: (f64, f64), texture: (f64, f64), hdr: bool, rotation: u32 }
@@ -141,8 +163,6 @@ impl Compositor {
         self.trails.clear();
         self.out = None;
     }
-    /// How big a text's box is for its letters, as shares of a frame of this size; at most `most` wide.
-    pub fn text_box(&self, t: &Text, frame: (f64, f64), most: f64) -> Result<(f64, f64)> { self.paint.text_box(t, frame, most) }
 
     /// The edit at `t` edit seconds, `size` pixels big. The answer is drawn over by the next call.
     pub fn draw(&mut self, p: &Project, t: f64, size: (u32, u32), frames: &mut dyn Frames) -> Result<&Target> {
@@ -154,23 +174,25 @@ impl Compositor {
 
     /// The same onto a target of the caller's (BGRA).
     pub fn draw_on(&mut self, out: &Target, p: &Project, t: f64, frames: &mut dyn Frames) -> Result<()> {
+        let m = p.moment(t);
+        let got = m.as_ref().map(|m| Got::fetch(p, m, &self.hidden, frames));
         let _whole = self.card.enter();
         self.paint.next_frame();
         self.pictures.next_frame();
-        let Some(m) = p.moment(t) else { self.card.clear(out, BLACK); return Ok(()) };
+        let (Some(m), Some(got)) = (m, &got) else { self.card.clear(out, BLACK); return Ok(()) };
         match m.cross {
-            None => self.scene(p, m.now, out, frames, false)?,
+            None => self.scene(p, m.now, out, got, false)?,
             Some((a, b, kind, u)) => {
                 let (first, next) = (self.card.work(out.width, out.height, WORK)?, self.card.work(out.width, out.height, WORK)?);
-                self.scene(p, a, &first, frames, true)?;
-                self.scene(p, b, &next, frames, true)?;
+                self.scene(p, a, &first, got, true)?;
+                self.scene(p, b, &next, got, true)?;
                 let kind = match kind { Transition::None | Transition::Fade => 1., Transition::FadeBlack => 2., Transition::Wipe => 3., Transition::Slide => 4. };
                 let d = Draw { a: [u as f32, 0., 0., 0.], kind: [0., 1., kind, 0.], ..Draw::default() };
                 self.card.draw(Pass::Mix, Over::Replace, out, &d, [Some(&first.srv), None, Some(&next.srv)])?;
             }
         }
         for item in p.draw_order() {
-            if p.shows(item, m.now.source) && !self.hidden.contains(&item.id) && !matches!(item.what, What::Blur(_)) { self.layer(item, m.now.source, out, frames)?; }
+            if p.shows(item, m.now.source) && !self.hidden.contains(&item.id) && !matches!(item.what, What::Blur(_)) { self.layer(item, m.now.source, out, got)?; }
         }
         // Motion blurs not seen for a while give their picture back.
         self.trails.retain(|id, (_, at)| p.item(*id).is_some_and(|i| m.now.source >= i.start && m.now.source <= i.end && (*at - m.now.source).abs() < 1.));
@@ -223,7 +245,7 @@ impl Compositor {
     }
 
     /// One shot with its zoom, look, blurred boxes and effects over the whole of `out`. `crossing`: one of two.
-    fn scene(&mut self, p: &Project, shot: Shot, out: &Target, frames: &mut dyn Frames, crossing: bool) -> Result<()> {
+    fn scene(&mut self, p: &Project, shot: Shot, out: &Target, got: &Got, crossing: bool) -> Result<()> {
         let blurs: Vec<_> = p.draw_order().into_iter().filter(|i| matches!(i.what, What::Blur(_)) && p.shows(i, shot.source) && !self.hidden.contains(&i.id)).cloned().collect();
         let plan = self.plan(p, shot, !blurs.is_empty());
         let zoom = p.zoom_at(shot);
@@ -240,7 +262,7 @@ impl Compositor {
             for (k, o) in step.ops.iter().enumerate() { d.ops[k * 3..k * 3 + 3].copy_from_slice(o); }
             let before = now.take();
             match (&step.does, &before) {
-                (Does::Picture, _) => self.picture(p, shot, to, zoom, d, frames)?,
+                (Does::Picture, _) => self.picture(p, shot, to, zoom, d, got)?,
                 (_, None) => {}
                 (Does::Again, Some(b)) => self.card.draw(Pass::Filter, Over::Replace, to, &d, [Some(&b.srv), None, None])?,
                 (Does::Sharpen(k), Some(b)) => { d.kind = [0., 1., 1., *k as f32]; self.card.draw(Pass::Filter, Over::Replace, to, &d, [Some(&b.srv), None, None])? }
@@ -279,12 +301,12 @@ impl Compositor {
         Ok(())
     }
 
-    fn picture(&mut self, p: &Project, shot: Shot, to: &Target, zoom: Rect, d: Draw, frames: &mut dyn Frames) -> Result<()> {
+    fn picture(&mut self, p: &Project, shot: Shot, to: &Target, zoom: Rect, d: Draw, got: &Got) -> Result<()> {
         self.card.clear(to, BLACK);
-        let Some((n, begin)) = p.file_of(shot.part) else { return Ok(()) };
+        let Some((n, _)) = p.file_of(shot.part) else { return Ok(()) };
         let file = &p.sources[n];
         let source = if file.still || p.is_picture() { self.pictures.at(&file.file, 0.).map(|s| Source::still(&s)) }
-            else { frames.frame(Lane::Clip { file: n, part: shot.part }, &file.file, shot.source - begin).map(|f| Source::of(&f)) };
+            else { got.of(Lane::Clip { file: n, part: shot.part }) };
         let (w, h) = (to.width as f64, to.height as f64);
         let (at, window) = p.placed(n);
         if let Some(s) = &source {
@@ -300,9 +322,7 @@ impl Compositor {
             }
             self.placed(s, p.turn, at, window, zoom, d, to)?;
         }
-        if let Some(f) = p.frame.as_ref().filter(|f| f.kind == FrameKind::Camera) && let Some(camera) = &f.camera
-            && let Some(c) = frames.frame(Lane::Camera, camera, shot.source - begin + f.camera_offset) {
-            let c = Source::of(&c);
+        if let Some(f) = p.frame.as_ref().filter(|f| f.kind == FrameKind::Camera) && let Some(c) = got.of(Lane::Camera) {
             let band = Rect::new(0., 0., 1., Frame9::CAMERA);
             self.placed(&c, Turn::default(), band, cover(f.aspect / Frame9::CAMERA, c.aspect(), 0.5), zoom, d, to)?;
         }
@@ -383,7 +403,7 @@ impl Compositor {
 
     // ------------------------------------------------------------ what lies over it
 
-    fn layer(&mut self, item: &Arc<Item>, source: f64, out: &Target, frames: &mut dyn Frames) -> Result<()> {
+    fn layer(&mut self, item: &Arc<Item>, source: f64, out: &Target, got: &Got) -> Result<()> {
         let pose = item.pose_at(source);
         if pose.opacity <= 0.001 || pose.scale <= 0.001 { return Ok(()); }
         let (w, h) = (out.width as f64, out.height as f64);
@@ -402,8 +422,7 @@ impl Compositor {
                 (i.rect.fit(s.aspect(), w / h), s)
             }
             What::Video(v) => {
-                let Some(f) = frames.frame(Lane::Over(item.id), &v.file, v.from + source - item.start) else { return Ok(()) };
-                let s = Source::of(&f);
+                let Some(s) = got.of(Lane::Over(item.id)) else { return Ok(()) };
                 cut = Some((&v.cut, v.rect));
                 (v.rect.fit(s.aspect(), w / h), s)
             }

@@ -284,7 +284,8 @@ impl<'a> TextField<'a> {
                 }
                 vk::RETURN if multi && !c => self.put(e, "\n", false),
                 vk::RETURN => r.entered = true,
-                vk::ESCAPE => { ui.focus = None; r.focused = false; }
+                // In a menu or a dialog Esc is theirs too: it closes them.
+                vk::ESCAPE => { ui.focus = None; r.focused = false; took = ui.on_page(); }
                 0x41 if c => { e.anchor = 0; e.caret = self.v.len(); }
                 0x43 | 0x58 if c => { self.copy(e); if k.vk == 0x58 && !self.secret { self.put(e, "", false); } }
                 0x56 if c => if let Some(p) = crate::window::paste_text() { self.put(e, &if multi { p } else { p.replace('\n', " ") }, false) },

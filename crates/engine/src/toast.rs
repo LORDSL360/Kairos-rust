@@ -253,11 +253,20 @@ fn words(card: &Card, theme: &Theme, cup: Option<&Image>, cup_as_icon: bool, w: 
     let small = font(&theme.text_font, "Source Sans Pro ExtraLight", line, 25.0 * s);
     let left = (if cup.is_some() { 139.94 } else { 115.0 } * s) as i32;
     let width = (if cup.is_some() { 437.8 } else { 462.73 } * s) as i32;
-    let two = big.measure(title, None).0 > width;
-    let extra = if two { 15.0 * s } else { 0.0 };
-    let top = (12.0 * s - extra * 0.7) as i32;
-    c.text(&big, title, 0xFFFFFF, RECT { left, top, right: left + width, bottom: top + ((if two { 70.0 } else { 42.0 }) * s) as i32 }, if two { DT_WORDBREAK | DT_END_ELLIPSIS } else { DT_SINGLELINE | DT_END_ELLIPSIS });
-    let y = (64.0 * s + extra) as i32;
+    // Two lines at most, closer to each other than the font would have them.
+    const PITCH: f32 = 29.94;
+    let mut lines = vec![String::new()];
+    for word in title.split_whitespace() {
+        let last = lines.last().expect("never empty").clone();
+        let longer = if last.is_empty() { word.to_string() } else { format!("{last} {word}") };
+        if last.is_empty() || lines.len() == 2 || big.measure(&longer, None).0 <= width { *lines.last_mut().expect("never empty") = longer; } else { lines.push(word.into()); }
+    }
+    let extra = (lines.len() - 1) as f32 * PITCH * s;
+    for (i, l) in lines.iter().enumerate() {
+        let top = (9.0 * s - extra / 2.0 + i as f32 * PITCH * s) as i32;
+        c.text(&big, l, 0xFFFFFF, RECT { left, top, right: left + width, bottom: top + (46.0 * s) as i32 }, DT_SINGLELINE | DT_END_ELLIPSIS);
+    }
+    let y = (64.0 * s + extra / 2.0) as i32;
     c.text(&small, line, 0xFFFFFF, RECT { left: (115.0 * s) as i32, top: y, right: (578.0 * s) as i32, bottom: h }, DT_SINGLELINE | DT_END_ELLIPSIS);
     c
 }

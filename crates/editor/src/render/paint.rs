@@ -28,13 +28,15 @@ fn at(x: f64, y: f64) -> Vector2 { Vector2 { x: x as f32, y: y as f32 } }
 /// Something drawn: its texture and the box it fills, in pixels of the frame at the size it was drawn.
 pub struct Drawn { pub target: Target, pub x: f64, pub y: f64, pub scale: f64 }
 
+/// The editor's fonts and how its texts are laid out: on any thread, without a graphics card.
+pub struct Letters { write: IDWriteFactory, fonts: Option<IDWriteFontCollection> }
+
 pub struct Painter {
     gpu: Arc<Gpu>,
     d2d: ID2D1Factory1,
-    write: IDWriteFactory,
     device: ID2D1Device,
     dc: ID2D1DeviceContext,
-    fonts: Option<IDWriteFontCollection>,
+    letters: Letters,
     round: ID2D1StrokeStyle1,
     kept: HashMap<u64, (Arc<Drawn>, u64)>,
     bytes: usize,
@@ -51,15 +53,13 @@ impl Painter {
     pub fn new(gpu: &Arc<Gpu>) -> Result<Painter> {
         unsafe {
             let d2d: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, None)?;
-            let write: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let device = d2d.CreateDevice(&gpu.device.cast::<IDXGIDevice>()?)?;
             device.SetMaximumTextureMemory(32 << 20);
             let dc = device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
             dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             let round = d2d.CreateStrokeStyle(&D2D1_STROKE_STYLE_PROPERTIES1 { startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_ROUND, dashCap: D2D1_CAP_STYLE_ROUND, lineJoin: D2D1_LINE_JOIN_ROUND, miterLimit: 10., ..Default::default() }, None)?;
-            let fonts = own_fonts(&write).inspect_err(|e| kairos_core::warn!("the editor's fonts: {e}")).ok();
-            Ok(Painter { gpu: gpu.clone(), d2d, write, device, dc, fonts, round, kept: HashMap::new(), bytes: 0, now: 0 })
+            Ok(Painter { gpu: gpu.clone(), d2d, device, dc, letters: Letters::new()?, round, kept: HashMap::new(), bytes: 0, now: 0 })
         }
     }
 
@@ -102,7 +102,7 @@ impl Painter {
         let mut area = (b.x * w - room, b.y * h - room, b.right() * w + room, b.bottom() * h + room);
         let layout = if let What::Text(t) = &item.what {
             if t.text.is_empty() || state.typed == 0 { return Ok(None); }
-            let l = self.layout(t, w, h)?;
+            let l = self.letters.layout(t, w, h)?;
             // Letters may be taller (or wider: one long word) than their box.
             let mut m = DWRITE_TEXT_METRICS::default();
             unsafe { l.GetMetrics(&mut m)?; }
@@ -138,30 +138,6 @@ impl Painter {
         self.bytes += (d.target.width * d.target.height * 4) as usize;
         self.kept.insert(key, (d.clone(), self.now));
         Ok(Some(d))
-    }
-
-    fn layout(&self, t: &Text, w: f64, h: f64) -> Result<IDWriteTextLayout> {
-        let font = font_of(&t.font);
-        let own = self.fonts.as_ref().filter(|_| font.file.is_some());
-        unsafe {
-            let f = self.write.CreateTextFormat(&HSTRING::from(font.family), own, DWRITE_FONT_WEIGHT(font.weight as i32), DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, (t.size * h).max(1.) as f32,
-                &HSTRING::from(if t.rtl() { "ar" } else { "en-us" }))?;
-            f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
-            f.SetReadingDirection(if t.rtl() { DWRITE_READING_DIRECTION_RIGHT_TO_LEFT } else { DWRITE_READING_DIRECTION_LEFT_TO_RIGHT })?;
-            let text: Vec<u16> = t.text.encode_utf16().collect();
-            self.write.CreateTextLayout(&text, &f, (t.rect.w * w).max(1.) as f32, 100_000.)
-        }
-    }
-    /// How big a text's box is for its letters on a frame of this size, as shares of it; `most`: no wider than this.
-    pub fn text_box(&self, t: &Text, frame: (f64, f64), most: f64) -> Result<(f64, f64)> {
-        let (w, h) = frame;
-        let pad = t.size * h * 0.5;
-        let mut own = t.clone();
-        if own.text.is_empty() { own.text = "Aa".into(); }
-        own.rect.w = (most - pad * 2. / w).max(0.01);
-        let mut m = DWRITE_TEXT_METRICS::default();
-        unsafe { self.layout(&own, w, h)?.GetMetrics(&mut m)?; }
-        Ok((((m.widthIncludingTrailingWhitespace as f64 + pad * 2.) / w).min(1.), ((m.height as f64 + pad) / h).min(1.)))
     }
 
     unsafe fn text(&self, t: &Text, l: &IDWriteTextLayout, m: &DWRITE_TEXT_METRICS, state: &State, w: f64, h: f64) -> Result<()> {
@@ -276,6 +252,40 @@ impl Painter {
             }
             Ok(())
         }
+    }
+}
+
+impl Letters {
+    pub fn new() -> Result<Letters> {
+        let write: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
+        let fonts = own_fonts(&write).inspect_err(|e| kairos_core::warn!("the editor's fonts: {e}")).ok();
+        Ok(Letters { write, fonts })
+    }
+    /// DirectWrite's factory and the shipped fonts (families as `core::edit::FONTS` names them), for a list of fonts that shows each in itself.
+    pub fn fonts(&self) -> (&IDWriteFactory, Option<&IDWriteFontCollection>) { (&self.write, self.fonts.as_ref()) }
+    /// The text in its box's width on a frame `w` by `h`, as the compositor draws it.
+    pub fn layout(&self, t: &Text, w: f64, h: f64) -> Result<IDWriteTextLayout> {
+        let font = font_of(&t.font);
+        let own = self.fonts.as_ref().filter(|_| font.file.is_some());
+        unsafe {
+            let f = self.write.CreateTextFormat(&HSTRING::from(font.family), own, DWRITE_FONT_WEIGHT(font.weight as i32), DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, (t.size * h).max(1.) as f32,
+                &HSTRING::from(if t.rtl() { "ar" } else { "en-us" }))?;
+            f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            f.SetReadingDirection(if t.rtl() { DWRITE_READING_DIRECTION_RIGHT_TO_LEFT } else { DWRITE_READING_DIRECTION_LEFT_TO_RIGHT })?;
+            let text: Vec<u16> = t.text.encode_utf16().collect();
+            self.write.CreateTextLayout(&text, &f, (t.rect.w * w).max(1.) as f32, 100_000.)
+        }
+    }
+    /// How big a text's box is for its letters on a frame of this size, as shares of it; `most`: no wider than this.
+    pub fn text_box(&self, t: &Text, frame: (f64, f64), most: f64) -> Result<(f64, f64)> {
+        let (w, h) = frame;
+        let pad = t.size * h * 0.5;
+        let mut own = t.clone();
+        if own.text.is_empty() { own.text = "Aa".into(); }
+        own.rect.w = (most - pad * 2. / w).max(0.01);
+        let mut m = DWRITE_TEXT_METRICS::default();
+        unsafe { self.layout(&own, w, h)?.GetMetrics(&mut m)?; }
+        Ok((((m.widthIncludingTrailingWhitespace as f64 + pad * 2.) / w).min(1.), ((m.height as f64 + pad) / h).min(1.)))
     }
 }
 

@@ -63,11 +63,14 @@ impl<'a, T: PartialEq + Clone> Dropdown<'a, T> {
     }
 }
 fn list<T>(ui: &mut Ui, id: Id, items: &[(T, &str, &str)], chosen: Option<usize>, s: &mut State, search: bool) -> Option<usize> {
+    let mut enter = false;
     if search {
         let f = id.with("find");
         let r = crate::TextField::new(&mut s.find).search().hint(&t("picker.search")).show_id(ui, f);
         if s.fresh { ui.focus(f); }
         if r.changed { s.at = Some(0); }
+        // The field takes Enter for itself: here it means the line that is lit.
+        enter = r.entered;
         ui.space(6.0);
     }
     let find = s.find.trim().to_lowercase();
@@ -77,7 +80,7 @@ fn list<T>(ui: &mut Ui, id: Id, items: &[(T, &str, &str)], chosen: Option<usize>
     let by = ui.take_key(vk::DOWN, Mods::NONE) as i32 - ui.take_key(vk::UP, Mods::NONE) as i32;
     if by != 0 && !shown.is_empty() { s.at = Some(s.at.map_or(0, |a| (a as i32 + by).rem_euclid(shown.len() as i32) as usize)); }
     let mut pick = None;
-    if ui.take_key(vk::RETURN, Mods::NONE) || (!search && ui.take_key(vk::SPACE, Mods::NONE)) { pick = s.at.and_then(|a| shown.get(a).copied()); }
+    if enter || ui.take_key(vk::RETURN, Mods::NONE) || (!search && ui.take_key(vk::SPACE, Mods::NONE)) { pick = s.at.and_then(|a| shown.get(a).copied()); }
     if shown.is_empty() { ui.row(lay().h(44.0).center(), |ui| { ui.text(Text::new(t("picker.noResults")).size(12.0).muted()); }); return None; }
     // Wide enough for the widest line, as only the ones in sight are written.
     let wide = shown.iter().take(400).max_by_key(|&&i| items[i].1.chars().count().max(items[i].2.chars().count())).map_or(0.0, |&i| ui.measure(items[i].1).x.max(ui.measure(Text::new(items[i].2).size(11.5)).x));
@@ -86,7 +89,7 @@ fn list<T>(ui: &mut Ui, id: Id, items: &[(T, &str, &str)], chosen: Option<usize>
     if s.fresh || by != 0 { let at = s.at.unwrap_or(0) as f32 * tall; let st = ui.scrolls.entry(scroll).or_default(); (st.view, st.content) = (view, shown.len() as f32 * tall); let to = if s.fresh { at - (view - tall) / 2.0 } else { st.to.clamp(at + tall - view, at) }.clamp(0.0, st.most()); st.to = to; if s.fresh { st.at = to; } }
     s.fresh = false;
     let moved = ui.mouse_moved();
-    ui.scroll_id(scroll, lay().h(view).min_w((wide + 60.0).min(420.0)), |ui| {
+    ui.scroll_id(scroll, lay().max_h(view).min_w((wide + 60.0).min(420.0)), |ui| {
         ui.rows(shown.len(), tall, 0.0, |ui, n| {
             let i = shown[n];
             let me = id.with(("item", i));

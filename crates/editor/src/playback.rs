@@ -35,8 +35,9 @@ struct State {
     playing: bool,
     /// Where it stands (or was told to go).
     at: f64,
-    /// Up at every seek, so that the sound follows.
+    /// Up at every seek, so that the sound follows; and the one the newest picture was made after.
     seeks: u64,
+    settled: u64,
     /// Up at everything that changes the picture.
     version: u64,
     speed: f64,
@@ -52,10 +53,18 @@ struct Shared { state: Mutex<State>, changed: Condvar, turn: Turn, wake: Arc<dyn
 
 pub struct Player { shared: Arc<Shared>, thread: Option<std::thread::JoinHandle<()>> }
 
+impl State {
+    /// Where it plays, or where it was told to go while no picture of there is made yet.
+    fn now(&self) -> f64 { match &self.shown { Some(p) if self.playing && self.settled == self.seeks => p.at, _ => self.at } }
+}
+
 impl Player {
     /// Paused at the start. `wake` is called from another thread when there is a new picture ([`Player::shown`]) or playing ended.
     pub fn new(gpu: &Arc<Gpu>, project: Arc<Project>, size: (u32, u32), wake: Arc<dyn Fn() + Send + Sync>) -> Result<Player> {
-        let state = State { project, size, playing: false, at: 0., seeks: 0, version: 1, speed: 1., volume: 1., hidden: vec![], lost: false, closing: false, shown: None, anchor: None };
+        Player::with(gpu, project, size, wake, Decoders::new(gpu, false))
+    }
+    fn with(gpu: &Arc<Gpu>, project: Arc<Project>, size: (u32, u32), wake: Arc<dyn Fn() + Send + Sync>, decoders: Decoders) -> Result<Player> {
+        let state = State { project, size, playing: false, at: 0., seeks: 0, settled: 0, version: 1, speed: 1., volume: 1., hidden: vec![], lost: false, closing: false, shown: None, anchor: None };
         let shared = Arc::new(Shared { state: Mutex::new(state), changed: Condvar::new(), turn: Arc::new(AtomicU64::new(0)), wake });
         let (s, gpu) = (shared.clone(), gpu.clone());
         let (tell, told) = std::sync::mpsc::channel();
@@ -63,7 +72,7 @@ impl Player {
             kairos_win::com(true);
             let started = kairos_media::startup();
             match started.clone().and_then(|_| Compositor::new(&gpu)) {
-                Ok(c) => { let _ = tell.send(Ok(())); drawing(&s, c, &gpu); }
+                Ok(c) => { let _ = tell.send(Ok(())); drawing(&s, c, &gpu, decoders); }
                 Err(e) => { let _ = tell.send(Err(e)); }
             }
             if started.is_ok() { kairos_media::shutdown(); }
@@ -99,26 +108,27 @@ impl Player {
             s.seeks += 1;
         })
     }
-    pub fn pause(&self) { self.change(|s| if s.playing { s.playing = false; if let Some(p) = &s.shown { s.at = p.at; } }) }
+    pub fn pause(&self) { self.change(|s| if s.playing { s.at = s.now(); s.playing = false; }) }
     pub fn toggle(&self) { if self.playing() { self.pause() } else { self.play() } }
     pub fn playing(&self) -> bool { lock(&self.shared.state).playing }
     /// Pictures on (or back), exactly; playing stops.
     pub fn step(&self, pictures: i32) {
         self.change(|s| {
             let fps = s.project.fps();
+            s.at = s.now();
             s.playing = false;
-            s.at = lim(((s.at * fps + 0.3).floor() + pictures as f64) / fps, 0., s.project.output());
+            s.at = lim(((s.at * fps + 0.1).floor() + pictures as f64) / fps, 0., s.project.output());
             s.seeks += 1;
         })
     }
     /// How fast it plays (0.25 to 4), the pitch kept.
-    pub fn set_speed(&self, speed: f64) { self.change(|s| { s.speed = lim(speed, 0.25, 4.); if let (true, Some(p)) = (s.playing, &s.shown) { s.at = p.at; } s.seeks += 1; }) }
+    pub fn set_speed(&self, speed: f64) { self.change(|s| { s.at = s.now(); s.speed = lim(speed, 0.25, 4.); s.seeks += 1; }) }
     /// 0..1, of the preview only.
     pub fn set_volume(&self, volume: f32) { self.change(|s| s.volume = volume.clamp(0., 1.)) }
     /// Items left out of the picture (a text while it is typed in place).
     pub fn hide(&self, items: &[Id]) { if lock(&self.shared.state).hidden != items { self.change(|s| s.hidden = items.to_vec()) } }
     /// Where it stands, in edit seconds.
-    pub fn time(&self) -> f64 { let s = lock(&self.shared.state); if s.playing { s.shown.as_ref().map_or(s.at, |p| p.at) } else { s.at } }
+    pub fn time(&self) -> f64 { lock(&self.shared.state).now() }
     /// The edit moment that was heard at a clock moment (`win::now`) while playing: where a voice-over's first sample belongs.
     pub fn time_at(&self, clock: Ticks) -> Option<f64> {
         let s = lock(&self.shared.state);
@@ -177,8 +187,7 @@ impl Fence {
     }
 }
 
-fn drawing(shared: &Shared, mut c: Compositor, gpu: &Arc<Gpu>) {
-    let mut decoders = Decoders::new(gpu, false);
+fn drawing(shared: &Shared, mut c: Compositor, gpu: &Arc<Gpu>, mut decoders: Decoders) {
     let fence = Fence::new(gpu);
     let mut targets: Vec<Arc<Target>> = vec![];
     let mut line: Option<Line> = None;
@@ -224,15 +233,17 @@ fn drawing(shared: &Shared, mut c: Compositor, gpu: &Arc<Gpu>) {
                 if s.playing && s.seeks == seek { s.playing = false; s.at = end; s.version += 1; drop(s); (shared.wake)(); }
                 continue;
             }
-            let n = (now * fps + 1e-6).floor() as i64;
+            // As many pictures a second at a higher speed, further apart.
+            let rate = fps / speed.max(1.);
+            let n = (now * rate + 1e-6).floor() as i64;
             if n == last && version == drawn {
                 // A high resolution wait up to the next picture, but short enough to follow a wish.
-                let left = ((n + 1) as f64 / fps - now) / speed;
+                let left = ((n + 1) as f64 / rate - now) / speed;
                 std::thread::sleep(Duration::from_secs_f64(lim(left, 0.0005, 0.016)));
                 continue;
             }
             last = n;
-            at = n as f64 / fps;
+            at = n as f64 / rate;
         } else if running && let Some(l) = &line { l.pause(); running = false; }
 
         // A picture nobody holds any more is drawn over.
@@ -245,15 +256,16 @@ fn drawing(shared: &Shared, mut c: Compositor, gpu: &Arc<Gpu>) {
         decoders.begin(if playing { None } else { Some((shared.turn.clone(), turn)) });
         let m = project.moment(at);
         let part = m.and_then(|m| project.parts.get(m.now.part));
-        decoders.step = part.map_or(1. / fps, |k| k.speed * if playing { speed } else { 1. } / fps * if k.reversed { -1. } else { 1. });
-        // A quarter of a picture on: a moment that lies on a picture's first instant never rounds to the one before.
-        let made = c.draw_on(&target, &project, (at + 0.25 / project.fps()).min(end), &mut decoders);
+        decoders.step = part.map_or(1. / fps, |k| k.speed * if playing { speed.max(1.) } else { 1. } / fps * if k.reversed { -1. } else { 1. });
+        // A tenth of a picture on: a moment that lies on a picture's first instant never rounds to the one before.
+        let made = c.draw_on(&target, &project, (at + 0.1 / project.fps()).min(end), &mut decoders);
         if made.is_err() { failed(shared, gpu); if !playing { drawn = version; } continue; }
         fence.wait(gpu);
         serial += 1;
         {
             let mut s = lock(&shared.state);
             s.shown = Some(Shown { target, at, serial });
+            s.settled = seek;
             drawn = version;
         }
         (shared.wake)();
@@ -400,5 +412,74 @@ impl Fast {
             for (i, v) in buf.iter_mut().enumerate() { let n = 2 * (at - *begin) + i as i64; *v = if n >= 0 { kept.get(n as usize).copied().unwrap_or(0.) } else { 0. }; }
         }, out);
         self.hops += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::decode::tests::{clip, fake, gpu};
+    use crate::render::tests::at;
+    use std::time::Instant;
+
+    fn grey(gpu: &Gpu, s: &Shown) -> i32 { at(&s.target.pixels(gpu).unwrap(), 64, 0.5, 0.5)[1] }
+    fn until(what: &str, f: impl Fn() -> bool) { let from = Instant::now(); while !f() { assert!(from.elapsed() < Duration::from_secs(8), "waited for {what}"); std::thread::sleep(Duration::from_millis(1)); } }
+
+    #[test]
+    fn it_scrubs_steps_and_plays_in_time() {
+        let Some(gpu) = gpu() else { return };
+        let woken = Arc::new(AtomicU64::new(0));
+        let w = woken.clone();
+        let p = Player::with(&gpu, Arc::new(clip("clip.mp4")), (64, 36), Arc::new(move || { w.fetch_add(1, Ordering::Relaxed); }), Decoders::with(&gpu, false, fake(300))).unwrap();
+        until("the first picture", || p.shown().is_some());
+        assert_eq!(grey(&gpu, &p.shown().unwrap()), 40);
+        // A hand that drags: only where it stops matters, and that is exact.
+        for i in 0..200 { p.seek(i as f64 * 0.02); if i % 7 == 0 { std::thread::sleep(Duration::from_millis(2)); } }
+        until("where the hand stopped", || p.shown().is_some_and(|s| (s.at - 3.98).abs() < 1e-6));
+        assert_eq!(grey(&gpu, &p.shown().unwrap()), 40 + 238 - 160);
+        p.step(1);
+        until("one on", || p.shown().is_some_and(|s| s.at > 3.98 && grey(&gpu, &s) == 40 + 239 - 160));
+        p.step(-2);
+        until("two back", || p.shown().is_some_and(|s| grey(&gpu, &s) == 40 + 237 - 160));
+        // It plays by the clock, each picture its own moment's, none out of order.
+        for speed in [1., 2.] {
+            p.set_speed(speed);
+            p.seek(1.);
+            let before = woken.load(Ordering::Relaxed);
+            p.play();
+            until("playing", || p.time() > 1.02);
+            let (from, start, mut last, mut seen) = (Instant::now(), p.time(), 0., 0);
+            while from.elapsed() < Duration::from_millis(900) {
+                if let Some(s) = p.shown() && s.at != last {
+                    assert!(s.at > last, "never back: {} after {last}", s.at);
+                    let n = (s.at * 60. + 0.1) as i32;
+                    let off = (40 + n % 160) - grey(&gpu, &s);
+                    assert!((0..=6).contains(&off) || off < -140, "at {} its picture is {off} old", s.at);
+                    (last, seen) = (s.at, seen + 1);
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let past = (p.time() - start) / from.elapsed().as_secs_f64();
+            assert!((past - speed).abs() < 0.12 * speed, "x{speed}: went {past} seconds a second");
+            eprintln!("x{speed}: {seen} pictures in 0.9 s, {} wakes", woken.load(Ordering::Relaxed) - before);
+            p.pause();
+        }
+        let still = p.time();
+        std::thread::sleep(Duration::from_millis(80));
+        let quiet = woken.load(Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!((p.time(), woken.load(Ordering::Relaxed)), (still, quiet), "paused is still");
+        // To the end: it stops there, and playing again starts over.
+        p.set_speed(1.);
+        p.seek(5.8);
+        p.play();
+        until("the end", || !p.playing());
+        assert!((p.time() - 6.).abs() < 1e-6);
+        p.play();
+        until("over again", || p.playing() && p.time() < 1. && p.time() > 0.02);
+        // An edit made while it plays goes in at once.
+        p.set_project(Arc::new(clip("clip.mp4").with_parts(&[0], |k| k.speed = 0.5)));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(p.playing());
     }
 }

@@ -103,6 +103,37 @@ impl Project {
         let start = if self.parts[i].hold > 0. { self.parts[i].start } else { self.to_source(at).unwrap_or(0.) };
         (start, (start + seconds).min(self.duration()))
     }
+    /// Added sounds (what a project keeps for the file, and its length), one after another from the playhead on.
+    pub fn with_sounds(&self, files: &[(String, f64)], playhead: f64) -> (Project, Vec<Id>) {
+        let (mut p, mut at, mut ids, out) = (self.clone(), playhead.max(0.), vec![], self.output());
+        for (file, seconds) in files {
+            let end = (at + seconds).min(out);
+            if end - at < MIN_PIECE { continue; }
+            let kind = if file.starts_with("kairos:") { SoundKind::Kairos } else { SoundKind::File };
+            let item = Item::new(at, end, What::Sound(Sound { file: file.clone(), file_seconds: *seconds, kind, ..Sound::default() }));
+            ids.push(item.id);
+            p = p.with(item);
+            at = end;
+        }
+        (p, ids)
+    }
+    /// A box `wide` of the frame in its middle for something `w` by `h` pixels big.
+    pub fn new_box(&self, w: u32, h: u32, wide: f64) -> Rect {
+        let tall = wide * self.aspect() * h.max(1) as f64 / w.max(1) as f64;
+        let k = (0.9 / tall).min(1.);
+        Rect::new((1. - wide * k) / 2., (1. - tall * k) / 2., wide * k, tall * k)
+    }
+    /// A picture, sticker or GIF at the playhead.
+    pub fn new_image(&self, file: &str, w: u32, h: u32, wide: f64, playhead: f64) -> Item {
+        let (start, end) = self.new_item_time(playhead, NEW_ITEM_SECONDS);
+        Item::new(start, end, What::Image(Image { file: file.into(), rect: self.new_box(w, h, wide), cut: Cut::default() }))
+    }
+    /// A video over the clip at the playhead, as long as it lasts; none where as many as may be are shown already.
+    pub fn new_video(&self, file: &Source, playhead: f64) -> Option<Item> {
+        let (start, end) = self.new_item_time(playhead, file.seconds);
+        self.can_add_video(start, end).then(|| Item::new(start, end, What::Video(Video { file: file.file.clone(), from: 0., rect: self.new_box(file.width, file.height, 0.4), cut: Cut::default(),
+            level: 1., muted: false, fade_in: 0., fade_out: 0., file_seconds: file.seconds, has_sound: !file.tracks.is_empty() })))
+    }
     /// Copies of items at new places; a fifth video at one time is left out. The copies' ids, too.
     fn with_copies(&self, items: &[Arc<Item>], shift: impl Fn(bool) -> f64) -> (Project, Vec<Id>) {
         let (mut p, mut ids) = (self.clone(), vec![]);

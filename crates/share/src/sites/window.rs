@@ -113,7 +113,10 @@ impl Win {
     pub fn reveal(&self) {
         unsafe {
             let front = GetForegroundWindow();
-            let ours = fore::front().is_none_or(|a| a.pid == std::process::id() || a.exe.eq_ignore_ascii_case("Kairos") || a.exe.eq_ignore_ascii_case("KairosStudio"));
+            let app = fore::front();
+            let ours = app.as_ref().is_none_or(|a| a.pid == std::process::id() || a.exe.eq_ignore_ascii_case("Kairos") || a.exe.eq_ignore_ascii_case("KairosStudio"));
+            // The desktop or the taskbar in front is no game: under them the window would be hidden for good.
+            let desktop = app.is_some_and(|a| a.exe.eq_ignore_ascii_case("explorer"));
             if !self.on_screen.replace(true) {
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
                 let style = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) & !((WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE).0 as isize);
@@ -124,7 +127,9 @@ impl Win {
                 let a = m.rcWork;
                 let (w, h) = ((r.right - r.left).min(a.right - a.left), (r.bottom - r.top).min(a.bottom - a.top));
                 // Shown without the focus it would sit above the game: under it first.
-                let _ = SetWindowPos(self.hwnd, if ours { None } else { under(front, self.hwnd) }, a.left + (a.right - a.left - w) / 2, a.top + (a.bottom - a.top - h) / 2, w, h, SWP_NOACTIVATE);
+                let move_to = |after: Option<HWND>, flags| SetWindowPos(self.hwnd, after, a.left + (a.right - a.left - w) / 2, a.top + (a.bottom - a.top - h) / 2, w, h, SWP_NOACTIVATE | flags);
+                let after = if ours || desktop { None } else { under(front, self.hwnd) };
+                if move_to(after, SET_WINDOW_POS_FLAGS(0)).is_err() { let _ = move_to(None, SWP_NOZORDER); } // that window just went
                 let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
             }
             if !ours { return; } // restoring a minimized window would give it the focus

@@ -93,30 +93,3 @@ pub mod zoom {
     }
     pub fn about(m: Point, w: f64, h: f64) -> Rect { Rect::new(lim(m.x - w / 2., 0., 1. - w), lim(m.y - h / 2., 0., 1. - h), w, h) }
 }
-
-/// Where the pointer was while the clip was recorded: source seconds and shares of the stored picture, in order.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Pointer { pub points: Vec<(f64, f32, f32)> }
-impl Pointer {
-    const HALF: f64 = 0.5;
-    /// Smoothed over a second, so the picture glides; none while it was hidden all around the moment.
-    pub fn at(&self, t: f64) -> Option<Point> {
-        let (mut x, mut y, mut n) = (0., 0., 0.);
-        for i in -5..=5 {
-            if let Some(p) = self.raw(t + i as f64 * Self::HALF / 5.) { x += p.x; y += p.y; n += 1.; }
-        }
-        (n > 0.).then(|| Point { x: x / n, y: y / n })
-    }
-    fn raw(&self, t: f64) -> Option<Point> {
-        let p = |i: usize| self.points.get(i).map(|&(t, x, y)| (t, x as f64, y as f64));
-        let next = self.points.partition_point(|p| p.0 <= t);
-        let Some(a) = next.checked_sub(1).and_then(p) else {
-            return p(0).filter(|a| a.0 - t <= Self::HALF).map(|a| Point { x: a.1, y: a.2 });
-        };
-        if let Some(b) = p(next) && b.0 - a.0 <= 2. * Self::HALF {
-            let k = (t - a.0) / (b.0 - a.0).max(1e-9);
-            return Some(Point { x: a.1 + (b.1 - a.1) * k, y: a.2 + (b.2 - a.2) * k });
-        }
-        (t - a.0 <= Self::HALF).then_some(Point { x: a.1, y: a.2 })
-    }
-}

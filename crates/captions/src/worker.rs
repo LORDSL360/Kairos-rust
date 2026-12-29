@@ -94,9 +94,10 @@ fn read(clip: &Path, source: &Source, models: &Path, progress: &mut dyn FnMut(f6
     while going {
         stereo.clear();
         going = reader.read(&mut stereo).map_err(clip_error)?;
+        let before = mono.len();
         mono.extend(stereo.chunks_exact(2).map(|f: &[f32]| { let v = (f[0] + f[1]) * 0.5; if v.is_finite() { v } else { 0.0 } }));
+        if let Some(h) = &mut s.high { h.push(mono[before..].iter().copied()); }
         if !going { mono.resize(mono.len().next_multiple_of(BLOCK), 0.0); }
-        if let Some(h) = &mut s.high { h.push(&mono); }
         let mut used = 0;
         while let Some(block) = mono.get(used..used + BLOCK).and_then(|b| <&[f32; BLOCK]>::try_from(b).ok()) {
             let mut chunk = [0f32; CHUNK];
@@ -106,7 +107,6 @@ fn read(clip: &Path, source: &Source, models: &Path, progress: &mut dyn FnMut(f6
             used += BLOCK;
         }
         mono.drain(..used);
-        if let Some(h) = &mut s.high { h.taken(used); }
         let at = (s.samples.len() as f64 / RATE as f64 / length).min(1.0);
         if at - shown >= 0.01 { shown = at; progress(at); }
     }
@@ -132,31 +132,31 @@ fn pieces(source: &Source, s: Sound, note: &mut dyn FnMut(String)) -> Vec<Piece>
 }
 
 /// How much of a 48 kHz track's power is above 8 kHz, frame by frame (2048 samples every 1024).
-struct Highs { spectra: Spectra, frames: Vec<(f32, f32)>, /// Samples given of which the first frames are done.
-    done: usize }
+struct Highs { spectra: Spectra, frames: Vec<(f32, f32)>, held: Vec<f32> }
 impl Highs {
     const FRAME: usize = 2048;
     const STEP: usize = 1024;
     fn new() -> Highs {
         let window = (0..Self::FRAME).map(|i| (0.5 - 0.5 * (std::f64::consts::TAU * i as f64 / (Self::FRAME - 1) as f64).cos()) as f32).collect();
-        Highs { spectra: Spectra::new(window), frames: vec![], done: 0 }
+        Highs { spectra: Spectra::new(window), frames: vec![], held: vec![] }
     }
-    /// The sound not taken yet, from the same place as the last time.
-    fn push(&mut self, x: &[f32]) {
-        while x.len() >= self.done + Self::FRAME {
-            let lanes = ((x.len() - self.done - Self::FRAME) / Self::STEP + 1).min(8);
-            self.spectra.run(&x[self.done..], Self::STEP, lanes);
+    /// The next mono samples.
+    fn push(&mut self, x: impl Iterator<Item = f32>) {
+        self.held.extend(x);
+        let mut at = 0;
+        while self.held.len() >= at + Self::FRAME {
+            let lanes = ((self.held.len() - at - Self::FRAME) / Self::STEP + 1).min(8);
+            self.spectra.run(&self.held[at..], Self::STEP, lanes);
             let from = 8000 * Self::FRAME / 48_000;
             let sum = |bins: &[L], lane: usize| bins.iter().map(|b| b[lane]).sum::<f32>();
             for lane in 0..lanes {
                 let high = sum(&self.spectra.power[from..Self::FRAME / 2], lane);
                 self.frames.push((sum(&self.spectra.power[..from], lane) + high, high));
             }
-            self.done += lanes * Self::STEP;
+            at += lanes * Self::STEP;
         }
+        self.held.drain(..at);
     }
-    /// So many samples go from the front.
-    fn taken(&mut self, n: usize) { self.done -= n.min(self.done); }
     fn share(&self, from: f64, to: f64) -> f64 {
         let step = Self::STEP as f64 / 48_000.0;
         let (first, last) = ((from / step).ceil() as usize, ((to / step) as usize).saturating_sub(1).min(self.frames.len()));
@@ -234,7 +234,7 @@ mod tests {
     }
     #[test]
     fn a_track_is_read_and_its_speech_found() {
-        let clip = Path::new(env!("CARGO_MANIFEST_DIR")).join("../voice/tests/fixtures/chat_v1_1.wav");
+        let clip = Path::new(env!("CARGO_MANIFEST_DIR")).join(std::env::var("CLIP").unwrap_or("../voice/tests/fixtures/chat_v1_1.wav".into()));
         kairos_win::com(true);
         kairos_media::startup().unwrap();
         let source = Source { track: 0, role: Role::Game, label: "Game".into(), on: true };
@@ -257,9 +257,7 @@ mod tests {
         let tone = |hz: f64, amp: f64| (0..96_000).map(move |i| (amp * (std::f64::consts::TAU * hz * i as f64 / 48_000.0).sin()) as f32);
         let share = |x: Vec<f32>| {
             let mut h = Highs::new();
-            // As it is read: a little at a time, what is used dropped from the front.
-            let mut held: Vec<f32> = vec![];
-            for part in x.chunks(960) { held.extend(part); h.push(&held); let used = held.len() / BLOCK * BLOCK; held.drain(..used); h.taken(used); }
+            for part in x.chunks(960) { h.push(part.iter().copied()); }
             assert!(h.frames.len() >= 85, "{}", h.frames.len());
             h.share(0.2, 1.8)
         };

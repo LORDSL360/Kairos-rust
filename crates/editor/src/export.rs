@@ -14,7 +14,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Storage::FileSystem::*;
 use windows::Win32::System::Threading::*;
-use windows::core::{Interface, PCWSTR, Result};
+use windows::core::{Interface, PCWSTR};
 
 /// What the window knows of the clip that is saved.
 #[derive(Clone, Debug, Default)]
@@ -155,7 +155,7 @@ impl Job<'_> {
             if let Some((at, file)) = cover {
                 let (w, h) = p.size();
                 frames.begin(None);
-                let t = c.draw(p, at + 0.25 / p.fps(), (w, h), &mut frames)?;
+                let t = c.draw(p, at + 0.1 / p.fps(), (w, h), &mut frames)?;
                 save_png(&file, &Image { width: w, height: h, pixels: t.pixels(&gpu)? })?;
             }
         }
@@ -204,7 +204,7 @@ impl Job<'_> {
             }
             frames.begin(None);
             frames.step = Self::step(p, at, fps);
-            c.draw_on(&picture, p, (at + 0.25 / fps.max(p.fps())).min(length), frames)?;
+            c.draw_on(&picture, p, (at + 0.1 / fps.max(p.fps())).min(length), frames)?;
             let to = loop {
                 if let Some(t) = pool.get()? { break t; }
                 self.goes_on(n as f64 / count as f64)?;
@@ -228,7 +228,7 @@ impl Job<'_> {
             self.goes_on(n as f64 / count as f64)?;
             frames.begin(None);
             frames.step = Self::step(p, at, fps);
-            c.draw_on(&picture, p, at + 0.25 / fps.max(p.fps()), frames)?;
+            c.draw_on(&picture, p, at + 0.1 / fps.max(p.fps()), frames)?;
             out.push(&picture.pixels(gpu)?, 1. / fps)?;
         }
         out.finish()?.into_inner().map_err(|e| e.into_error())?.sync_all()?;
@@ -236,13 +236,40 @@ impl Job<'_> {
     }
 }
 
-/// A picture edit saved as a PNG (or a JPEG by its name) at its own size.
-pub fn save_picture(gpu: &Arc<Gpu>, p: &Project, file: &Path) -> Result<()> {
-    let (width, height) = p.size();
-    let mut c = Compositor::new(gpu)?;
-    let mut frames = Decoders::new(gpu, true);
-    frames.begin(None);
-    let pixels = c.draw(p, 0., (width, height), &mut frames)?.pixels(gpu)?;
-    let image = Image { width, height, pixels };
-    if file.extension().is_some_and(|e| e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg")) { kairos_media::save_jpeg(file, &image, 92) } else { save_png(file, &image) }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kairos_core::edit::{Source, What, Item, Effect, EffectKind};
+
+    fn done(e: &Export) -> Outcome { loop { if let Some(o) = e.outcome() { return o; } std::thread::sleep(std::time::Duration::from_millis(5)); } }
+    fn out() -> PathBuf { let d = std::env::var_os("KAIROS_TEST_OUT").map_or_else(std::env::temp_dir, PathBuf::from).join("export"); std::fs::create_dir_all(&d).unwrap(); d }
+
+    #[test]
+    fn a_gif_of_a_picture_and_a_cancelled_one() {
+        if crate::decode::tests::gpu().is_none() { return; }
+        let picture = kairos_core::paths::asset("stickers/fire.png").to_string_lossy().into_owned();
+        let p = Project::new(vec![Source { file: picture, seconds: 2., width: 320, height: 240, fps: 30., still: true, ..Source::default() }]).with(Item::new(0., 2., What::Effect(Effect { kind: EffectKind::ZoomPunch, strength: 1., speed: 1. })));
+        let c = ExportChoice { name: "a: b?".into(), folder: out(), format: Format::Gif, fps: 10, replace: true, cover: Some(1.), ..ExportChoice::default() };
+        let e = Export::start(Arc::new(p.clone()), c.clone(), About::default(), Arc::new(|| ()));
+        let Outcome::Done { file, copied: false } = done(&e) else { panic!("{:?}", e.outcome()) };
+        assert_eq!((file.file_name().unwrap().to_str().unwrap(), e.progress()), ("a  b.gif", 1.));
+        assert_eq!(kairos_core::edit::gif::delays(&std::fs::read(&file).unwrap()).len(), 20);
+        assert!(file.with_file_name("a  b cover.png").exists());
+        let e = Export::start(Arc::new(p), ExportChoice { name: "gone".into(), ..c }, About::default(), Arc::new(|| ()));
+        e.cancel();
+        assert_eq!(done(&e), Outcome::Cancelled);
+        assert!(!out().join("gone.gif").exists() && !out().join("gone.gif.part").exists());
+    }
+    #[test]
+    fn a_plain_cut_is_copied() {
+        let Ok(file) = std::env::var("KAIROS_TEST_CLIP") else { return };
+        let p = Project::new(vec![Source { file, seconds: 6., width: 640, height: 360, fps: 60., ..Source::default() }]).trim_at(1.5, true).unwrap().trim_at(2., false).unwrap();
+        let c = ExportChoice { name: "cut".into(), folder: out(), replace: true, ..ExportChoice::default() };
+        let e = Export::start(Arc::new(p), c, About { codec: Some(Codec::H264), ..About::default() }, Arc::new(|| ()));
+        let Outcome::Done { file, copied: true } = done(&e) else { panic!("{:?}", e.outcome()) };
+        let d = kairos_core::mp4::Demuxer::open(std::fs::File::open(file).unwrap()).unwrap();
+        assert!((d.duration() - 2 * SECOND).abs() < SECOND / 20, "{}", d.duration());
+        let e = Export::start(Arc::new(Project::new(vec![Source::default()])), ExportChoice { name: "x".into(), folder: "Z:\\proc\\no".into(), ..ExportChoice::default() }, About::default(), Arc::new(|| ()));
+        assert!(matches!(done(&e), Outcome::Failed(_)));
+    }
 }

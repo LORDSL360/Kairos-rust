@@ -161,7 +161,8 @@ pub fn draw_item(d: &DRAWITEMSTRUCT) {
                 let mut t: Vec<u16> = t.encode_utf16().collect();
                 DrawTextW(dc, &mut t, &mut RECT { left: r.left + side, right: r.right - side, ..r }, style | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
             };
-            write(&i.text, 0xF5ECEA, DT_LEFT);
+            // Whatever way the mirrored place reads, a line with an English name in it stays in Arabic's order.
+            write(&if text::rtl() { format!("\u{202B}{}\u{202C}", i.text) } else { i.text.clone() }, 0xF5ECEA, DT_LEFT);
             if !i.key.is_empty() { write(&i.key, 0xBBAAA7, DT_RIGHT); }
             SelectObject(dc, old);
         }

@@ -4,7 +4,6 @@ use crate::record::Recorder;
 use kairos_core::mp4::{FileMeta, Muxer};
 use kairos_core::packet::{Packet, SECOND, Ticks, TrackInfo};
 use kairos_core::ring::Ring;
-use kairos_media::TrackHandle;
 use kairos_win::now;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -72,14 +71,14 @@ impl Router {
     pub fn newest(&self) -> Ticks { self.ways().seen.0 }
 
     /// The way of an encoder's packets.
-    pub fn video(self: &Arc<Self>, track: TrackHandle, camera: bool) -> Box<dyn FnMut(Packet) + Send> {
+    pub fn video(self: &Arc<Self>, track: crate::video::Track, camera: bool) -> Box<dyn FnMut(Packet) + Send> {
         let r = self.clone();
         let mut known = false;
         Box::new(move |mut p| {
             p.track = 0;
             let mut w = r.ways();
             if !std::mem::replace(&mut known, true) {
-                let mut info = track.get();
+                let mut info = track();
                 info.name = if camera { "Camera" } else { "Video" }.into();
                 if let Some(ring) = if camera { &w.camera_ring } else { &w.ring } { ring.set_track(0, info.clone()); }
                 *if camera { &mut w.camera } else { &mut w.video } = Some(info);

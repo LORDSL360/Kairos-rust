@@ -12,9 +12,7 @@ use windows::Win32::Graphics::Dxgi::DXGI_ERROR_WAS_STILL_DRAWING;
 use windows::Win32::System::Threading::Sleep;
 use windows::core::{Error, Result};
 
-pub fn desc(t: &ID3D11Texture2D) -> D3D11_TEXTURE2D_DESC { let mut d = Default::default(); unsafe { t.GetDesc(&mut d); } d }
-/// A texture to copy `t` to and convert from.
-pub fn texture_like(gpu: &Gpu, t: &ID3D11Texture2D) -> Result<ID3D11Texture2D> { make(gpu, t, D3D11_USAGE_DEFAULT, (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32, 0) }
+fn desc(t: &ID3D11Texture2D) -> D3D11_TEXTURE2D_DESC { let mut d = Default::default(); unsafe { t.GetDesc(&mut d); } d }
 fn make(gpu: &Gpu, t: &ID3D11Texture2D, usage: D3D11_USAGE, bind: u32, cpu: u32) -> Result<ID3D11Texture2D> {
     let from = desc(t);
     let d = D3D11_TEXTURE2D_DESC { Width: from.Width, Height: from.Height, MipLevels: 1, ArraySize: 1, Format: from.Format, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: usage, BindFlags: bind, CPUAccessFlags: cpu, MiscFlags: 0 };
@@ -134,8 +132,13 @@ pub fn alone(screen: &Screen, window: Option<isize>) -> Result<Image> {
     let mut s = capture::open(&gpu, screen, window, false, SECOND / 60)?;
     let start = now();
     loop {
+        if let Source::Screen(d) = &s && d.blank() {
+            drop(s);
+            s = capture::open(&gpu, screen, window, false, SECOND / 60)?;
+            if let Source::Screen(d) = &mut s { d.any = true; }
+        }
         if s.look(50)? == Look::New && let Some(p) = s.picture() { return Raw::copy(&gpu, &p, screen.white)?.image(); }
-        if now() - start > 2 * SECOND { return Err(Error::new(E_FAIL, "the screen gave no picture")); }
+        if now() - start > 2 * SECOND { return Err(Error::from(E_FAIL)); }
         // The window's thread hands its first picture when it can.
         if matches!(s, Source::Window(_)) { unsafe { Sleep(10); } }
     }

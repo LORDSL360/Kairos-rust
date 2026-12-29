@@ -17,7 +17,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use windows::Win32::Foundation::RECT;
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12};
+use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12};
 use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
 
 /// A GIF's most: seconds, pictures a second, the short side.
@@ -330,7 +331,7 @@ fn encode<T: Clone + Send + 'static>(job: &Job<T>, gpu: &Arc<Gpu>, m: &Make, cli
     }
     let (start, length) = (ticks(p.start), ticks(p.seconds));
     reader.seek(start).map_err(unreadable)?;
-    let mut picture = Frames::new(gpu, reader.info(), clip, p).map_err(failed)?;
+    let mut picture = Frames::new(gpu, reader.info(), clip, p, (DXGI_FORMAT_NV12, Colour::Video)).map_err(failed)?;
     let mut sound = Mix::open(&m.clip, &m.sound, start, p.seconds).map_err(unreadable)?;
     let fps = whole(p.fps);
     let audio = if p.audio_bps > 0 { p.audio_bps } else { clip.sound_bps().clamp(96_000, 320_000) };
@@ -356,7 +357,7 @@ fn encode<T: Clone + Send + 'static>(job: &Job<T>, gpu: &Arc<Gpu>, m: &Make, cli
         if n <= last { if thinned || n < last { continue; } n = last + 1; }
         if moment(n) >= length { break; }
         last = n;
-        let made = picture.make(job, &f).map_err(|e| e.unwrap_or_else(failed))?;
+        let made = picture.make(job, &f.texture, f.subresource).map_err(|e| e.unwrap_or_else(failed))?;
         out.push_video(made, moment(n)).map_err(failed)?;
         if let Some(s) = &mut sound { s.push(secs(t) + 0.5, &mut out).map_err(|e| e.map_or_else(unreadable, failed))?; }
         at((t as f64 / length.max(1) as f64).clamp(0.0, 0.99));
@@ -375,24 +376,25 @@ trait Which { fn unwrap_or_else(self, f: impl FnOnce(windows::core::Error) -> Sh
 impl Which for Box<Odd> { fn unwrap_or_else(self, f: impl FnOnce(windows::core::Error) -> ShareError) -> ShareError { match *self { Ok(e) => e, Err(e) => f(e) } } }
 
 /// The plan's picture from the clip's: scaled, a window of it, or all of it over a blurred mirror of itself.
-struct Frames { main: Converter, from: Option<RECT>, pool: TexturePool, behind: Option<Behind> }
+struct Frames { colour: Colour, main: Converter, from: Option<RECT>, pool: TexturePool, behind: Option<Behind> }
 /// The blur: halved again and again to 1/32, mirrored there, and doubled back up. Each step costs a quarter of the one before, and
 /// the way up smooths like a wide, soft brush.
 struct Behind { front: Converter, front_to: PoolTexture, place: RECT, first: Converter, first_from: RECT, first_to: PoolTexture, steps: Vec<(Converter, PoolTexture)>, _pools: Vec<TexturePool> }
 
 impl Frames {
-    fn new(gpu: &Arc<Gpu>, i: &kairos_media::VideoInfo, clip: &Clip, p: &Plan) -> windows::core::Result<Frames> {
+    /// `out`: what the encoder takes.
+    fn new(gpu: &Arc<Gpu>, i: &kairos_media::VideoInfo, clip: &Clip, p: &Plan, out: (DXGI_FORMAT, Colour)) -> windows::core::Result<Frames> {
         // BGRA pictures come upright already.
         let bgra = i.format == DXGI_FORMAT_B8G8R8A8_UNORM;
         let (w, h) = if bgra && i.rotation % 180 != 0 { (i.height, i.width) } else { (i.width, i.height) };
         let colour = if bgra { Colour::Srgb } else { Colour::Video };
-        let pool = TexturePool::new(gpu, p.width, p.height, DXGI_FORMAT_NV12, 14);
-        let video = |iw, ih, f, c, ow, oh| Converter::new(gpu, iw, ih, f, c, ow, oh, DXGI_FORMAT_NV12, Colour::Video);
+        let pool = TexturePool::new(gpu, p.width, p.height, out.0, 14);
+        let video = |iw, ih, f, c, ow, oh| Converter::new(gpu, iw, ih, f, c, ow, oh, out.0, out.1);
         if !p.blurred {
             // The plan was made for the size the clip says it has.
             let same = (w, h) == (clip.width, clip.height);
             let from = p.crop.map(|c| if same { rect(c) } else { fitted(c, (clip.width, clip.height), (w, h)) });
-            return Ok(Frames { main: video(w, h, i.format, colour, p.width, p.height)?, from, pool, behind: None });
+            return Ok(Frames { colour: out.1, main: video(w, h, i.format, colour, p.width, p.height)?, from, pool, behind: None });
         }
         let (part, place, _) = rules::background(w, h, p.width, p.height);
         let mut pools = vec![];
@@ -414,12 +416,12 @@ impl Frames {
             at = (sw, sh);
         }
         let behind = Behind {
-            front: video(w, h, i.format, colour, place.w, place.h)?, front_to: one(place.w, place.h, DXGI_FORMAT_NV12)?, place: rect(place),
+            front: video(w, h, i.format, colour, place.w, place.h)?, front_to: one(place.w, place.h, out.0)?, place: rect(place),
             first, first_from: rect(part), first_to, steps, _pools: pools,
         };
-        Ok(Frames { main: video(fw, fh, small, Colour::Srgb, p.width, p.height)?, from: None, pool, behind: Some(behind) })
+        Ok(Frames { colour: out.1, main: video(fw, fh, small, Colour::Srgb, p.width, p.height)?, from: None, pool, behind: Some(behind) })
     }
-    fn make<T: Clone + Send + 'static>(&mut self, job: &Job<T>, f: &kairos_media::Frame) -> std::result::Result<PoolTexture, Box<Odd>> {
+    fn make<T: Clone + Send + 'static>(&mut self, job: &Job<T>, src: &ID3D11Texture2D, slice: u32) -> std::result::Result<PoolTexture, Box<Odd>> {
         let win = |e| Box::new(Err(e));
         // The encoder gives its pictures back as it goes; five seconds without one is a driver that hangs.
         let mut out = None;
@@ -431,10 +433,10 @@ impl Frames {
         }
         let Some(out) = out else { return Err(Box::new(Ok(ShareError::new("share.err.encoder", "the encoder is stuck")))) };
         match &mut self.behind {
-            None => self.main.convert_slice(&f.texture, f.subresource, self.from, &out).map_err(win)?,
+            None => self.main.convert_slice(src, slice, self.from, &out).map_err(win)?,
             Some(b) => {
-                b.front.convert_slice(&f.texture, f.subresource, None, &b.front_to).map_err(win)?;
-                b.first.convert_slice(&f.texture, f.subresource, Some(b.first_from), &b.first_to).map_err(win)?;
+                b.front.convert_slice(src, slice, None, &b.front_to).map_err(win)?;
+                b.first.convert_slice(src, slice, Some(b.first_from), &b.first_to).map_err(win)?;
                 let mut from = b.first_to.clone();
                 for (i, (c, to)) in b.steps.iter_mut().enumerate() {
                     if i == 3 {
@@ -445,7 +447,7 @@ impl Frames {
                     c.convert(&from, None, to).map_err(win)?;
                     from = to.clone();
                 }
-                self.main.overlay(Some(Overlay { texture: (*b.front_to).clone(), colour: Colour::Video, from: None, to: b.place, alpha: 1.0, mirror: false }));
+                self.main.overlay(Some(Overlay { texture: (*b.front_to).clone(), colour: self.colour, from: None, to: b.place, alpha: 1.0, mirror: false }));
                 self.main.convert(&from, None, &out).map_err(win)?;
             }
         }
@@ -680,5 +682,57 @@ mod tests {
         assert_eq!((whole(60.0), whole(59.94), whole(29.97)), ((60, 1), (59_940, 1000), (29_970, 1000)));
         assert!(soft(0.5) == 0.5 && soft(3.0) < 1.0 && soft(-3.0) > -1.0 && (soft(0.8001) - 0.8).abs() < 0.001);
         assert_eq!(fitted(Rect::new(100, 0, 50, 100), (200, 100), (400, 200)), RECT { left: 200, top: 0, right: 300, bottom: 200 });
+    }
+    /// A BGRA picture of 640x360: red on the left half, blue on the right, a white line along the top.
+    fn picture(gpu: &Gpu) -> ID3D11Texture2D {
+        use windows::Win32::Graphics::Direct3D11::*;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+        let px: Vec<u8> = (0..640 * 360).flat_map(|i| if i / 640 < 20 { [255, 255, 255, 255] } else if i % 640 < 320 { [0, 0, 255, 255] } else { [255, 0, 0, 255] }).collect();
+        let d = D3D11_TEXTURE2D_DESC { Width: 640, Height: 360, MipLevels: 1, ArraySize: 1, Format: DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: D3D11_USAGE_DEFAULT, BindFlags: (D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET).0 as u32, ..Default::default() };
+        let mut t = None;
+        unsafe { gpu.device.CreateTexture2D(&d, Some(&D3D11_SUBRESOURCE_DATA { pSysMem: px.as_ptr() as _, SysMemPitch: 640 * 4, SysMemSlicePitch: 0 }), Some(&mut t)).unwrap(); }
+        t.unwrap()
+    }
+    fn pixels(gpu: &Gpu, t: &PoolTexture) -> impl Fn(i32, i32) -> [u8; 3] + use<> {
+        use windows::Win32::Graphics::Direct3D11::*;
+        let mut d = D3D11_TEXTURE2D_DESC::default();
+        unsafe {
+            t.GetDesc(&mut d);
+            (d.Usage, d.BindFlags, d.CPUAccessFlags) = (D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ.0 as u32);
+            let mut s = None;
+            gpu.device.CreateTexture2D(&d, None, Some(&mut s)).unwrap();
+            let s = s.unwrap();
+            gpu.context.CopyResource(&s, &**t);
+            let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+            gpu.context.Map(&s, 0, D3D11_MAP_READ, 0, Some(&mut m)).unwrap();
+            let all = std::slice::from_raw_parts(m.pData as *const u8, (m.RowPitch * d.Height) as usize).to_vec();
+            gpu.context.Unmap(&s, 0);
+            move |x, y| { let i = y as usize * m.RowPitch as usize + x as usize * 4; [all[i + 2], all[i + 1], all[i]] }
+        }
+    }
+    #[test]
+    fn a_window_of_the_picture_or_all_of_it_over_its_blur() {
+        let gpu = Gpu::new(None).unwrap();
+        let info = kairos_media::VideoInfo { width: 640, height: 360, rotation: 0, fps: (60, 1), duration: SECOND, hdr: false, format: DXGI_FORMAT_B8G8R8A8_UNORM };
+        let c = Clip { seconds: 1.0, width: 640, height: 360, fps: 60.0, video: Some(Codec::H264), hdr: false, tracks: 0, aac: true, audio_bps: 0, bytes: 1 };
+        let (f, job) = (picture(&gpu), Job::<()>::start("t", |_| Ok(())));
+        let draw = |shape| {
+            let p = rules::plan(&rules::copy_spec(0), 0.0, 1.0, &c, shape, 360);
+            assert_eq!((p.width, p.height), (360, 640));
+            let mut frames = Frames::new(&gpu, &info, &c, &p, (DXGI_FORMAT_B8G8R8A8_UNORM, Colour::Srgb)).unwrap();
+            let t = frames.make(&job, &f, 0).unwrap_or_else(|e| panic!("{}", e.unwrap_or_else(|e| ShareError::new("", e))));
+            pixels(&gpu, &t)
+        };
+        let near = |a: [u8; 3], b: [u8; 3]| a.iter().zip(b).all(|(&a, b)| a.abs_diff(b) < 12);
+        let left = draw(rules::Shape::Crop(0.0));
+        assert!(near(left(20, 300), [255, 0, 0]) && near(left(340, 300), [255, 0, 0]) && near(left(180, 5), [255; 3]), "the left end only");
+        let at = draw(rules::Shape::Blurred);
+        // The picture is 360x202 in the middle (from row 218), as it is.
+        assert!(near(at(20, 320), [255, 0, 0]) && near(at(340, 320), [0, 0, 255]) && near(at(20, 222), [255; 3]), "{:?} {:?}", at(20, 320), at(340, 320));
+        // Behind it: mirrored, so blue on the left; soft, so the middle is a mix, and no step between neighbours is hard.
+        let (l, m, r) = (at(10, 560), at(180, 560), at(350, 560));
+        assert!(l[2] > 200 && l[0] < 60 && r[0] > 200 && r[2] < 60, "mirrored: {l:?} {r:?}");
+        assert!(m[0] > 60 && m[2] > 60, "blurred: {m:?}");
+        assert!((1..360).all(|x| at(x, 560)[0].abs_diff(at(x - 1, 560)[0]) < 14), "smooth");
     }
 }

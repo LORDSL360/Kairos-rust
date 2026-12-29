@@ -94,12 +94,14 @@ float4 Fetch(float2 at, float2 dx, float2 dy)
 {
     if (Kind.x < 0.5)
         return saturate(Read(Tex, at, Size.xy, dx, dy));
-    float y = (Read(Tex, at, Size.xy, dx, dy).r - 16.0 / 255) * (255.0 / 219);
+    // 16..235 and 16..240 of 8 bits, 64..940 and 64..960 of ten.
+    bool ten = Kind.x > 1.5;
+    float y = (Read(Tex, at, Size.xy, dx, dy).r - (ten ? 64.0 / 1023 : 16.0 / 255)) * (ten ? 1023.0 / 876 : 255.0 / 219);
     // Colour is half as fine and sits on the left of its two luma columns.
-    float2 c = (Read(Uv, at + float2(0.5 / Size.x, 0), Size.xy * 0.5, dx, dy).rg - 128.0 / 255) * (255.0 / 224);
+    float2 c = (Read(Uv, at + float2(0.5 / Size.x, 0), Size.xy * 0.5, dx, dy).rg - (ten ? 512.0 / 1023 : 128.0 / 255)) * (ten ? 1023.0 / 896 : 255.0 / 224);
     float r = y + (2 - 2 * Yuv.x) * c.y, b = y + (2 - 2 * Yuv.y) * c.x;
     float3 rgb = float3(r, (y - Yuv.x * r - Yuv.y * b) / (1 - Yuv.x - Yuv.y), b);
-    if (Kind.x > 1.5)
+    if (ten)
         rgb = PqToSdr(rgb);
     return float4(saturate(rgb), 1);
 }
@@ -232,16 +234,16 @@ float4 Small(V i) : SV_Target
 // One direction of a Gaussian, two texels a read. A.xy: one texel along; Kind.w: sigma in texels (at most 5).
 float4 Soft(V i) : SV_Target
 {
-    float s = Kind.w, all = 1;
+    float s = Kind.w, total = 1;
     float4 sum = Tex.SampleLevel(Lin, i.T, 0);
     [loop] for (float k = 1; k < 3 * s; k += 2)
     {
         float a = exp(-0.5 * k * k / (s * s)), b = exp(-0.5 * (k + 1) * (k + 1) / (s * s)), w = a + b;
         float2 off = A.xy * (k + b / w);
         sum += (Tex.SampleLevel(Lin, clamp(i.T + off, Bounds.xy, Bounds.zw), 0) + Tex.SampleLevel(Lin, clamp(i.T - off, Bounds.xy, Bounds.zw), 0)) * w;
-        all += 2 * w;
+        total += 2 * w;
     }
-    return sum / all;
+    return sum / total;
 }
 
 // Two parts meeting: Tex goes, Other comes, A.x of the way. Kind.z: 1 fade, 2 through black, 3 wipe, 4 slide.

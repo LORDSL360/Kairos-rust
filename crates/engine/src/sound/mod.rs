@@ -118,13 +118,47 @@ impl Drop for Sound {
     }
 }
 
+/// Windows's encoder, or a development run's stand-in.
+enum Encoder {
+    Windows(AacEncoder),
+    #[cfg(debug_assertions)]
+    Fake(crate::fake::Aac),
+}
+impl Encoder {
+    fn new(kbps: u32, index: u16) -> windows::core::Result<Encoder> {
+        #[cfg(debug_assertions)]
+        if crate::fake() { return Ok(Encoder::Fake(crate::fake::Aac::new(index))); }
+        Ok(Encoder::Windows(AacEncoder::new(48_000, 2, kbps, index)?))
+    }
+    fn track(&self, name: &str) -> TrackInfo {
+        match self {
+            Encoder::Windows(e) => e.track(name),
+            #[cfg(debug_assertions)]
+            Encoder::Fake(e) => e.track(name),
+        }
+    }
+    fn push(&mut self, sound: &[f32], pts: Ticks, out: &mut dyn FnMut(Packet)) -> windows::core::Result<()> {
+        match self {
+            Encoder::Windows(e) => e.push(sound, pts, out),
+            #[cfg(debug_assertions)]
+            Encoder::Fake(e) => { e.push(sound, pts, out); Ok(()) }
+        }
+    }
+    fn finish(&mut self, out: &mut dyn FnMut(Packet)) -> windows::core::Result<()> {
+        match self {
+            Encoder::Windows(e) => e.finish(out),
+            #[cfg(debug_assertions)]
+            Encoder::Fake(_) => Ok(()),
+        }
+    }
+}
 /// One track's encoder. Silence goes on as copies of the encoder's own silent packet, which costs nothing.
-struct Track { index: u16, encoder: AacEncoder, silent: u32, last: Option<Arc<[u8]>>, resting: bool, next: Ticks }
+struct Track { index: u16, encoder: Encoder, silent: u32, last: Option<Arc<[u8]>>, resting: bool, next: Ticks }
 /// Silent frames through the encoder before its packets hold nothing but silence.
 const SETTLED: u32 = 6;
 impl Track {
     fn new(index: u16, kbps: u32) -> windows::core::Result<Track> {
-        Ok(Track { index, encoder: AacEncoder::new(48_000, 2, kbps, index)?, silent: 0, last: None, resting: false, next: Ticks::MIN })
+        Ok(Track { index, encoder: Encoder::new(kbps, index)?, silent: 0, last: None, resting: false, next: Ticks::MIN })
     }
     fn feed(&mut self, sound: Option<&[f32]>, pts: Ticks, out: &mut dyn FnMut(Packet)) -> windows::core::Result<()> {
         const FRAME: Ticks = BLOCK as i64 * 625 / 3;

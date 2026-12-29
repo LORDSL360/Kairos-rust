@@ -59,8 +59,9 @@ const KEPT: usize = 8;
 impl VideoReader {
     pub fn open(gpu: &Arc<Gpu>, path: &Path) -> Result<VideoReader> { VideoReader::open_with(gpu, path, &ReadOptions::default()) }
     pub fn open_with(gpu: &Arc<Gpu>, path: &Path, options: &ReadOptions) -> Result<VideoReader> {
-        let attributes = |views: bool| {
+        let attributes = |card: bool, views: bool| {
             let a = mft::attributes(5)?;
+            if !card { return Ok(a); }
             unsafe {
                 a.SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, &gpu.manager)?;
                 a.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
@@ -68,9 +69,9 @@ impl VideoReader {
             }
             Ok(a)
         };
-        let open = |views| Pictures::open(path, || attributes(views), (&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, Layout::Nv12));
-        // Not every driver's decoder textures can be seen by shaders; the converter copies those.
-        let pictures = open(true).or_else(|_| open(false))?;
+        let open = |card, views| Pictures::open(path, || attributes(card, views), (&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, Layout::Nv12));
+        // Not every driver's decoder textures can be seen by shaders (the converter copies those), and not every card decodes.
+        let pictures = open(true, true).or_else(|_| open(true, false)).or_else(|_| open(false, false))?;
         let mut r = VideoReader {
             gpu: gpu.clone(),
             info: VideoInfo { width: 0, height: 0, rotation: pictures.rotation, fps: pictures.fps, duration: pictures.duration, hdr: pictures.hdr, format: DXGI_FORMAT_UNKNOWN },

@@ -66,6 +66,8 @@ pub enum Event {
     Action(String),
     Heard(Action, Ticks),
     Trophy(Card),
+    /// The recording's colours changed.
+    Colours(f64),
     Ask(Request, mpsc::Sender<Reply>),
 }
 /// Hands events to the main thread from any other.
@@ -96,8 +98,8 @@ enum Record { No, Asked(Ticks), On { name: String, path: PathBuf, since: Ticks, 
 
 thread_local!(static APP: RefCell<Option<App>> = const { RefCell::new(None) });
 
-/// Runs until Kairos exits; true: a new one starts in its place.
-pub fn run(settings: Settings, first: Vec<String>, paused: bool, record: bool) -> bool {
+/// Runs until Kairos exits. Some: a new one starts in its place, its replay paused or not.
+pub fn run(settings: Settings, first: Vec<String>, paused: bool, record: bool) -> Option<bool> {
     unsafe {
         let instance = GetModuleHandleW(None).unwrap_or_default();
         let class = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: instance.into(), lpszClassName: w!("KairosEngine"), ..Default::default() };
@@ -105,7 +107,7 @@ pub fn run(settings: Settings, first: Vec<String>, paused: bool, record: bool) -
         // Not a message-only window: those hear no broadcast.
         let window = match CreateWindowExW(WS_EX_TOOLWINDOW, w!("KairosEngine"), w!("Kairos engine"), WS_POPUP, 0, 0, 0, 0, None, None, Some(instance.into()), None) {
             Ok(w) => w,
-            Err(e) => { warn!("no window: {e}"); return false; }
+            Err(e) => { warn!("no window: {e}"); return None; }
         };
         WINDOW.set(window.0 as isize);
         let (to, events) = mpsc::channel();
@@ -125,7 +127,7 @@ pub fn run(settings: Settings, first: Vec<String>, paused: bool, record: bool) -
         while GetMessageW(&mut m, None, 0, 0).0 > 0 { DispatchMessageW(&m); }
         SHAppBarMessage(ABM_REMOVE, &mut bar);
         let app = APP.with(|a| a.borrow_mut().take());
-        let restart = app.as_ref().is_some_and(|a| a.leaving == Some(true));
+        let restart = app.as_ref().filter(|a| a.leaving == Some(true)).map(|a| a.paused);
         drop(app);
         restart
     }
@@ -224,7 +226,7 @@ impl App {
     fn side_things(&mut self) {
         let c = &self.settings.colours;
         if !c.games.is_empty() || self.vibrance.is_some() {
-            let v = self.vibrance.get_or_insert_with(|| Vibrance::start(|_| {}));
+            let v = self.vibrance.get_or_insert_with(|| { let b = self.bus.clone(); Vibrance::start(move |k| b.send(Event::Colours(k))) });
             self.colours = v.configure(c);
             if !self.colours { self.vibrance = None; }
         }
@@ -284,7 +286,7 @@ impl App {
             self.retry = now() + 5 * SECOND;
             return;
         };
-        let want = Want { settings: self.settings.clone(), screen, window, game: self.games.now.as_ref().map_or(0, |g| g.pid), replay: self.wants_replay(), clips };
+        let want = Want { settings: self.settings.clone(), screen, window, game: self.games.now.as_ref().map_or(0, |g| g.pid), colours: self.vibrance.as_ref().map_or(0.0, Vibrance::recording), replay: self.wants_replay(), clips };
         let voice = self.hears().then(|| { let v = self.voice.clone(); Box::new(move |s: &[f32], t| v.feed(s, t)) as crate::sound::Ear });
         let b = bus.clone();
         spawn("Build", move || {
@@ -419,6 +421,7 @@ impl App {
                 self.next_card();
                 if self.settings.trophies.save_clip && self.wants_replay() { self.timer_in(TROPHY_CLIP, trophies::CLIP_DELAY_MS as u32); }
             }
+            Event::Colours(k) => if let Engine::On(p) = &mut self.engine { p.colours(k); },
             Event::Ask(r, to) => { let _ = to.send(self.ask(r)); }
         }
     }
@@ -488,7 +491,7 @@ impl App {
         }
         if let Some(e) = p.replay_failed() {
             warn!("replay: {e}");
-            if let Engine::On(p) = &mut self.engine { p.replay(true); }
+            if let Engine::On(p) = &mut self.engine { p.replay_without_disk(); }
         }
         if stuck && self.stopped_pictures < 3 {
             self.stopped_pictures += 1;
@@ -670,7 +673,7 @@ impl App {
         let name = mine.unwrap_or_default();
         info!("recording: {} ({:.1} s, {} MB)", d.path.display(), d.seconds, d.bytes >> 20);
         if d.seconds > 0.0 {
-            self.keep(&d.path, &[]);
+            self.keep(&d.path, &d.marks);
             self.last_clip = Some(d.path.clone());
         } else { let _ = std::fs::remove_file(&d.path); }
         match &d.error {

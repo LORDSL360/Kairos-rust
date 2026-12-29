@@ -36,6 +36,32 @@ impl<'a> Thumb<'a> {
 }
 
 impl Ui {
+    /// Kairos's drawn name, `h` high, in the language's own letters: light ones in the text's colour, rose ones in the accent's.
+    #[track_caller]
+    pub fn wordmark(&mut self, h: f32) -> Response {
+        let id = self.id();
+        let (ar, t) = (kairos_core::text::language() == "ar", &self.theme);
+        let (text, accent) = (t.text.over(t.bg), t.accent_text);
+        let key = format!("wordmark {ar} {} {}", text.0, accent.0);
+        let i = match self.assets.get(&key) {
+            Some(i) => i.clone(),
+            None => {
+                let i = self.asset(if ar { "brand/wordmark-ar.png" } else { "brand/wordmark-en.png" }, 360).and_then(|i| i.map(|[_, g, _, a]| {
+                    if a == 0 { return [0; 4]; }
+                    // Two flat colours, told apart by their green.
+                    let c = if (g as u32 * 255 / a as u32) < 0xC0 { accent } else { text };
+                    let m = |v: u8| (v as u32 * a as u32 / 255) as u8;
+                    [m(c.b()), m(c.g()), m(c.r()), a]
+                }));
+                self.assets.insert(key, i.clone());
+                i
+            }
+        };
+        let w = i.as_ref().map_or(0.0, |i| (h * i.aspect()).round());
+        let r = self.canvas_id(id, lay().size(w, h), Sense::NONE, |p, _| if let Some(i) = &i { let r = p.rect(); p.image(i, r, 0.0, 1.0) });
+        self.name(id, "Kairos", Role::Image);
+        r
+    }
     /// A card: `surface`, round, padded; a column inside.
     #[track_caller]
     pub fn card<R>(&mut self, f: impl FnOnce(&mut Ui) -> R) -> R { let id = self.id(); let l = lay().bg(self.theme.surface).radius(22.0).pad_xy(20.0, 16.0); self.boxed(id, Kind::Col, l, Sense::NONE, f) }

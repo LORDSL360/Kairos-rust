@@ -196,7 +196,7 @@ mod tests {
         let j = folder().join("a.jpg");
         save_jpeg(&j, &i, 95).unwrap();
         let back = load_image(&j).unwrap();
-        assert!(back.pixels[400] < 12 && back.pixels[402] > 240);
+        assert!(back.pixels[360] < 12 && back.pixels[362] > 240);
         assert!(load_bytes(b"not a picture at all", 9, 9).is_err());
         assert!(save_png(&folder().join("no/such/folder.png"), &i).is_err());
     }

@@ -155,7 +155,8 @@ unsafe fn open<A: App>(o: WindowOptions, make: impl FnOnce(&mut Ui) -> A) -> Res
         ui.win.wheel_px = wheel_px();
         let app = make(&mut ui);
 
-        let style = WS_OVERLAPPEDWINDOW;
+        // Wine draws into a window whose title bar was taken over at the wrong height: there it has no frame at all.
+        let style = if gpu::under_wine() { WS_POPUP | WS_MINIMIZEBOX | WS_MAXIMIZEBOX } else { WS_OVERLAPPEDWINDOW };
         let title = wide(&o.title);
         let outer = Box::new(Outer { busy: Cell::new(true), due: Cell::new(true), full: Cell::new(false), win: UnsafeCell::new(Win {
             hwnd: HWND::default(), ui, app, gfx: Some(gfx), chain: None, min: o.min_size, minimized: false, occluded: false, covered: false, looked: 0.0, deadline: None, tracking: false,
