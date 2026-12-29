@@ -80,7 +80,11 @@ fn all(gpu: &Arc<Gpu>, o: &Options, r: &mut Report) {
     let mut said = false;
     for (part, codec) in [("h264", Codec::H264), ("hevc", Codec::Hevc), ("av1", Codec::Av1)] {
         if !wanted(part) { continue; }
-        if !encoders(gpu).contains(&codec) { r.line(&format!("NOTE this card has no {codec:?} encoder")); continue; }
+        if !encoders(gpu).contains(&codec) {
+            // Every card that encodes has H.264; the others are a matter of its age.
+            if codec == Codec::H264 { r.fail("this card has no H264 encoder"); } else { r.line(&format!("NOTE this card has no {codec:?} encoder")); }
+            continue;
+        }
         let quality = RateMode::Quality { cq: if codec == Codec::Av1 { 26 } else { 21 }, max_kbps: kbps(60_000.0) };
         let c = EncoderConfig { codec, rate: quality, speed: 2, ..base(o) };
         let mut jobs = vec![("quality", c.clone()), ("bitrate", EncoderConfig { rate: RateMode::Bitrate { kbps: kbps(20_000.0) }, ..c.clone() }), ("quality with B pictures", EncoderConfig { b_frames: 2, ..c.clone() })];

@@ -408,6 +408,8 @@ impl Mixer {
                 let room = client.room_ms();
                 short |= room.is_some_and(|r| r < TICK_MS * 2);
                 let (place, fx, pending, pending_at) = (&mut c.place, &mut c.mic, &mut c.pending, &mut c.pending_at);
+                // The filters hold a block back and give it out later still.
+                let back = fx.as_ref().map_or(0, |f| f.delay() + fx::BLOCK as i64);
                 let (mono, mut voice) = (&mut self.mono, if row.voice { self.voice.as_mut() } else { None });
                 let done = client.read(&mut self.fold, |piece| {
                     let (n, sound) = (piece.frames, piece.sound);
@@ -415,7 +417,7 @@ impl Mixer {
                     let Put { at, frames: made, lap, joined, hole } = place.put(due, (t - start) * 3 / 625 + offset - n as i64, n, piece.broken);
                     // Sound lost between two looks: Windows kept less than was asked for.
                     if piece.broken && room.is_none_or(|r| r < TICK_MS * 4) && (LOSS..LOSS * 60).contains(&hole) { self.losses += 1; }
-                    if joined && row.tracks != 0 { tardy = tardy.max(line.next() - at); }
+                    if joined && row.tracks != 0 { tardy = tardy.max(line.next() - at + back); }
                     if joined && line.next() - at > LATEST && place.go_blind() { info!("sound: a device's times are far from the clock: its reads count"); tardy = 0; }
                     if mic {
                         match sound { Some(s) => fx::voice(s, mono), None => { mono.clear(); mono.resize(n, 0.0); } }
@@ -538,4 +540,24 @@ impl partition::Look for Processes {
     fn started(&self, pid: u32) -> Option<u64> { *self.0.borrow_mut().entry(pid).or_insert_with(|| crate::perf::started(pid)) }
     fn path(&self, pid: u32) -> Option<std::path::PathBuf> { fore::path_of(pid) }
     fn install_folder(&self, exe: &std::path::Path) -> Option<std::path::PathBuf> { crate::games::install_folder(exe) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// Whatever sound this PC has or lacks: it starts, tells the levels of its rows and ends.
+    #[test]
+    fn listens_with_or_without_devices() {
+        kairos_win::com(true);
+        let audio = Audio { layout: kairos_core::settings::AudioLayout::Together, ..Default::default() };
+        let heard = Arc::new(AtomicU32::new(0));
+        let h = heard.clone();
+        let (s, tracks) = Sound::start(Config { audio, game_only: true, voice: true, start: now() }, 0, None, Some(Box::new(move |x, _| { h.fetch_add(x.len() as u32, Relaxed); }))).unwrap();
+        assert!(tracks.is_empty());
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        assert_eq!(s.levels().iter().map(|l| l.0.as_str()).collect::<Vec<_>>(), ["system", "mic"]);
+        println!("microphone: {} (heard {} frames)", !s.no_mic(), heard.load(Relaxed));
+        assert!(s.no_mic() || heard.load(Relaxed) > 24_000);
+        drop(s);
+    }
 }

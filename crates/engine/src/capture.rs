@@ -21,8 +21,10 @@ use windows::core::{Error, Interface, Result, factory};
 /// What a look at a source found.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Look {
-    /// A new picture, in `Source::picture` until the next look.
+    /// A new picture, in `Source::picture` until `Source::done`.
     New,
+    /// The same picture; only the pointer is another.
+    Moved,
     /// Nothing changed.
     Same,
 }
@@ -68,6 +70,8 @@ impl Source {
             Source::Fake(f) => Some(f.shown.clone()),
         }
     }
+    /// The picture of the last look is used (and what reads it is on its way to the card).
+    pub fn done(&mut self) { if let Source::Screen(s) = self { s.done(); } }
     pub fn pointer(&self) -> Option<&Pointer> { match self { Source::Screen(s) => Some(&s.pointer), _ => None } }
 }
 
@@ -76,7 +80,7 @@ impl Source {
 pub struct Pointer {
     pub visible: bool,
     pub at: (i32, i32),
-    pub image: Option<PointerImage>,
+    pub image: Option<Arc<PointerImage>>,
     /// Counts the images.
     pub version: u32,
 }
@@ -84,9 +88,27 @@ pub struct Pointer {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PointerImage { pub width: u32, pub height: u32, pub pixels: Vec<u8> }
 
+/// Whether a picture is kept until the next look. Given back at once, Windows copies every picture a game shows to where the
+/// next look finds it: always the newest, at the price of copies nobody takes. Kept, it copies nothing, but the next picture
+/// then comes only when the game shows another: right for a game that shows several within each look, and for no other.
+#[derive(Debug)]
+struct Pace { keep: bool, looks: u32, shown: u32, need: u32 }
+impl Pace {
+    const FIRST: u32 = 60;
+    fn new() -> Pace { Pace { keep: false, looks: 0, shown: 0, need: Pace::FIRST } }
+    /// A look found that the game showed so many since the last one.
+    fn look(&mut self, shown: u32) {
+        if self.keep { if shown == 0 { *self = Pace { need: (self.need * 4).min(Pace::FIRST * 240), ..Pace::new() }; } return; }
+        (self.looks, self.shown) = (self.looks + 1, self.shown + shown.min(8));
+        // One look without anything: it is not that steady.
+        if shown == 0 { (self.looks, self.shown) = (0, 0); }
+        if self.looks >= self.need { (self.keep, self.looks, self.shown) = (self.shown * 2 >= self.looks * 5, 0, 0); }
+    }
+}
+
 pub struct Duplication {
     output: IDXGIOutputDuplication, held: Option<ID3D11Texture2D>, owned: bool, size: (u32, u32), format: DXGI_FORMAT, turn: u32, hdr: bool,
-    pub pointer: Pointer, shape: Vec<u8>, seen: bool, born: i64,
+    pub pointer: Pointer, shape: Vec<u8>, seen: bool, masked: bool, born: i64, pace: Pace,
     /// The first picture counts whatever Windows says of it.
     pub any: bool,
 }
@@ -100,28 +122,31 @@ impl Duplication {
             let output = match output.cast::<IDXGIOutput5>().and_then(|o| o.DuplicateOutput1(&gpu.device, 0, formats)) {
                 Ok(d) => d,
                 Err(e) if e.code() == E_ACCESSDENIED || e.code() == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE || e.code() == DXGI_ERROR_SESSION_DISCONNECTED => return Err(e),
-                Err(_) => output.cast::<IDXGIOutput1>()?.DuplicateOutput(&gpu.device)?,
+                Err(e) => {
+                    // The older call knows 8 bits only: an HDR desktop comes washed out from it.
+                    warn!("picture: DuplicateOutput1 failed{}: {e}", if screen.hdr { " on an HDR screen" } else { "" });
+                    output.cast::<IDXGIOutput1>()?.DuplicateOutput(&gpu.device).inspect_err(|e| warn!("picture: DuplicateOutput failed: {e}"))?
+                }
             };
             let d = output.GetDesc();
             let turn = match d.Rotation { DXGI_MODE_ROTATION_ROTATE90 => 90, DXGI_MODE_ROTATION_ROTATE180 => 180, DXGI_MODE_ROTATION_ROTATE270 => 270, _ => 0 };
-            Ok(Duplication { output, held: None, owned: false, size: (d.ModeDesc.Width, d.ModeDesc.Height), format: d.ModeDesc.Format, turn, hdr: screen.hdr, pointer: Pointer::default(), shape: vec![], seen: false, born: kairos_win::now(), any: false })
+            Ok(Duplication { output, held: None, owned: false, size: (d.ModeDesc.Width, d.ModeDesc.Height), format: d.ModeDesc.Format, turn, hdr: screen.hdr, pointer: Pointer::default(), shape: vec![], seen: false, masked: false, born: kairos_win::now(), pace: Pace::new(), any: false })
         }
     }
-    /// Lets the last picture go and takes the newest. Kairos holds it in between, so Windows copies nothing for pictures
-    /// nobody takes; what came meanwhile is there a moment after the letting go, which is what `wait_ms` waits for.
+    /// Takes the newest picture. After a kept one it waits up to `wait_ms` for the game's next.
     fn look(&mut self, wait_ms: u32) -> Result<Look> {
         unsafe {
-            let held = std::mem::take(&mut self.owned);
-            self.held = None;
-            if held { let _ = self.output.ReleaseFrame(); }
+            let kept = self.owned;
+            self.release();
             let (mut i, mut r) = (DXGI_OUTDUPL_FRAME_INFO::default(), None);
-            match self.output.AcquireNextFrame(if held { wait_ms } else { 0 }, &mut i, &mut r) {
+            match self.output.AcquireNextFrame(if kept { wait_ms } else { 0 }, &mut i, &mut r) {
                 Ok(()) => {}
-                Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(Look::Same),
+                Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => { self.pace.look(0); return Ok(Look::Same); }
                 Err(e) => return Err(e),
             }
             self.owned = true;
             let texture: ID3D11Texture2D = r.ok_or_else(|| Error::from(E_FAIL))?.cast()?;
+            if i.ProtectedContentMaskedOut.as_bool() && !std::mem::replace(&mut self.masked, true) { info!("picture: Windows blacks out a protected part of the screen"); }
             let was = self.pointer.visible;
             let mut moved = false;
             if i.LastMouseUpdateTime != 0 {
@@ -135,15 +160,23 @@ impl Duplication {
             let changed = i.LastPresentTime != 0 || !self.seen && (i.AccumulatedFrames > 0 || self.any);
             self.seen |= changed;
             self.held = Some(texture);
-            Ok(if changed || self.seen && moved && (was || self.pointer.visible) { Look::New } else { Look::Same })
+            let kept = self.pace.keep;
+            self.pace.look(if i.LastPresentTime != 0 { i.AccumulatedFrames.max(1) } else { 0 });
+            if self.pace.keep != kept { info!("picture: {} between looks", if kept { "given back" } else { "kept" }); }
+            Ok(if changed { Look::New } else if self.seen && moved && (was || self.pointer.visible) { Look::Moved } else { Look::Same })
         }
     }
+    fn release(&mut self) {
+        self.held = None;
+        if std::mem::take(&mut self.owned) { unsafe { let _ = self.output.ReleaseFrame(); } }
+    }
+    fn done(&mut self) { if !self.pace.keep { self.release(); } }
     unsafe fn read_shape(&mut self, size: u32) {
         unsafe {
             self.shape.resize(size as usize, 0);
             let (mut need, mut info) = (0, DXGI_OUTDUPL_POINTER_SHAPE_INFO::default());
             if self.output.GetFramePointerShape(size, self.shape.as_mut_ptr() as _, &mut need, &mut info).is_ok() && let Some(p) = pointer_image(&info, &self.shape) {
-                self.pointer.image = Some(p);
+                self.pointer.image = Some(Arc::new(p));
                 self.pointer.version += 1;
             }
         }
@@ -161,7 +194,7 @@ impl Duplication {
     pub fn describe(&self) -> String { format!("{}x{} format {} turned {}", self.size.0, self.size.1, self.format.0, self.turn) }
 }
 impl Drop for Duplication {
-    fn drop(&mut self) { self.held = None; if self.owned { unsafe { let _ = self.output.ReleaseFrame(); } } }
+    fn drop(&mut self) { self.release(); }
 }
 
 /// The adapter a screen hangs on: its desktop can be copied on that one only.
@@ -237,7 +270,7 @@ impl Window {
             let session = pool.CreateCaptureSession(&item)?;
             // What this Windows does not know is left as it is.
             let _ = session.SetIsCursorCaptureEnabled(cursor);
-            let _ = session.SetIsBorderRequired(false);
+            if let Err(e) = session.SetIsBorderRequired(false) { info!("picture: Windows draws its border round the window: {e}"); }
             let _ = session.SetMinUpdateInterval(windows::Foundation::TimeSpan { duration: interval * 9 / 10 });
             session.StartCapture()?;
             Ok(Window { hwnd, item, pool, session, device, size, held: None, hdr, checked: 0, part: None })
@@ -294,6 +327,26 @@ fn client_part(hwnd: isize, size: SizeInt32) -> Option<RECT> {
 /// A window that can give a picture now.
 pub fn shows(hwnd: isize) -> bool { unsafe { let h = HWND(hwnd as _); IsWindow(Some(h)).as_bool() && !IsIconic(h).as_bool() && IsWindowVisible(h).as_bool() } }
 
+/// What Windows says of every card and screen, for the self-test's report.
+pub fn describe_all() -> Vec<String> {
+    let mut v = vec![];
+    unsafe {
+        let Ok(f) = CreateDXGIFactory1::<IDXGIFactory1>() else { return vec!["no graphics cards can be listed".into()] };
+        for a in (0..).map_while(|i| f.EnumAdapters1(i).ok()) {
+            let Ok(d) = a.GetDesc1() else { continue };
+            let driver = a.CheckInterfaceSupport(&IDXGIDevice::IID).map(|n| format!("{}.{}.{}.{}", n >> 48 & 0xFFFF, n >> 32 & 0xFFFF, n >> 16 & 0xFFFF, n & 0xFFFF)).unwrap_or_else(|e| e.to_string());
+            v.push(format!("card: {} ({:04X}:{:04X}), {} MB, driver {driver}, luid {:X}:{:X}", kairos_win::from_wide(&d.Description).trim(), d.VendorId, d.DeviceId, d.DedicatedVideoMemory >> 20, d.AdapterLuid.HighPart, d.AdapterLuid.LowPart));
+            for o in outputs(&a) {
+                let Ok(d) = o.cast::<IDXGIOutput6>().and_then(|o| o.GetDesc1()) else { continue };
+                let r = d.DesktopCoordinates;
+                v.push(format!("  {} {}x{} at {},{}, turned {}, {} bit, colour space {}{}, {:.0} to {:.0} nits ({:.0} over all)", kairos_win::from_wide(&d.DeviceName), r.right - r.left, r.bottom - r.top, r.left, r.top, d.Rotation.0,
+                    d.BitsPerColor, d.ColorSpace.0, if d.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 { " (HDR)" } else { "" }, d.MinLuminance, d.MaxLuminance, d.MaxFullFrameLuminance));
+            }
+        }
+    }
+    v
+}
+
 /// The errors after which the screen is asked for again: a mode change, exclusive full screen, the secure desktop.
 pub fn passes(e: &Error) -> bool {
     [DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_ACCESS_DENIED, E_ACCESSDENIED, DXGI_ERROR_NOT_CURRENTLY_AVAILABLE, DXGI_ERROR_SESSION_DISCONNECTED, DXGI_ERROR_MODE_CHANGE_IN_PROGRESS,
@@ -343,6 +396,21 @@ impl Fake {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_picture_is_kept_only_from_a_fast_game() {
+        let mut p = Pace::new();
+        // As many as looks, or twice as many: given back at once, for ever.
+        for i in 0..1000 { p.look(1 + i % 2); assert!(!p.keep); }
+        for _ in 0..120 { p.look(4); }
+        assert!(p.keep);
+        // It slowed down: at once back, and trusted later than before.
+        p.look(0);
+        assert!(!p.keep && p.need == 240);
+        for _ in 0..200 { p.look(4); assert!(!p.keep); }
+        p.look(0);
+        for _ in 0..240 { p.look(4); }
+        assert!(p.keep);
+    }
     #[test]
     fn pointers_of_every_kind() {
         let info = |kind: DXGI_OUTDUPL_POINTER_SHAPE_TYPE, w, h, pitch| DXGI_OUTDUPL_POINTER_SHAPE_INFO { Type: kind.0 as u32, Width: w, Height: h, Pitch: pitch, HotSpot: Default::default() };

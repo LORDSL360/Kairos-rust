@@ -90,6 +90,8 @@ impl Video {
         let thread = std::thread::Builder::new().name("Picture".into()).stack_size(512 << 10).spawn(move || {
             kairos_win::com(true);
             perf::video_thread();
+            // Without it Windows refuses DuplicateOutput1.
+            unsafe { windows::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2); }
             let done = match Stage::new(gpu, config, out, s) {
                 Ok((mut stage, started)) => { let _ = tx.send(Ok(started)); stage.run() }
                 Err(e) => { let _ = tx.send(Err(e)); Ok(()) }
@@ -125,6 +127,12 @@ struct Stage {
     size: (u32, u32), hdr: bool, format: DXGI_FORMAT, interval: f64, gop: u64,
     source: Option<Source>, retry: Ticks, wait: Ticks, window_check: Ticks, white: f32,
     converter: Option<(Shape, Converter)>, painter: Option<Painter>, pool: TexturePool, last: Option<PoolTexture>,
+    /// The encoder has had `last` already.
+    given: bool,
+    /// The source holds a picture that was looked at for a screenshot only.
+    again: bool,
+    /// When the loss of a source was written down last.
+    lost_told: Ticks,
     /// With a camera: the picture without it, for a camera that moves over a still screen.
     base: Option<ID3D11Texture2D>, base_pool: Option<TexturePool>,
     camera: Option<Camera>, encoder: Encoder, out: MakeOut, camera_file: Option<EncoderConfig>, camera_encoder: Option<(Encoder, TexturePool)>, camera_failed: bool, key_due: bool,
@@ -152,8 +160,8 @@ impl Stage {
         let base_pool = c.camera.enabled.then(|| TexturePool::new(&gpu, size.0, size.1, format, 1));
         let timer = unsafe { CreateWaitableTimerExW(None, None, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0).or_else(|_| CreateWaitableTimerExW(None, None, 0, TIMER_ALL_ACCESS.0))? };
         let stage = Stage {
-            pool: TexturePool::new(&gpu, size.0, size.1, format, 12), gpu, shared, white: c.screen.white, screen: c.screen, window: c.window, cursor: c.cursor, colours: c.colours, look: c.camera, size, hdr: e.hdr, format, interval, gop: e.gop_frames.max(1) as u64,
-            source: None, retry: 0, wait: 0, window_check: 0, converter: None, painter: None, last: None, base: None, base_pool, camera, encoder, out,
+            pool: TexturePool::new(&gpu, size.0, size.1, format, 16), gpu, shared, white: c.screen.white, screen: c.screen, window: c.window, cursor: c.cursor, colours: c.colours, look: c.camera, size, hdr: e.hdr, format, interval, gop: e.gop_frames.max(1) as u64,
+            source: None, retry: 0, wait: 0, window_check: 0, converter: None, painter: None, last: None, given: false, again: false, lost_told: 0, base: None, base_pool, camera, encoder, out,
             camera_file: c.camera_file, camera_encoder: None, camera_failed: false, key_due: false, timer, told: false, any: false,
         };
         Ok((stage, started))
@@ -173,7 +181,8 @@ impl Stage {
             if now() < at(start, tick) { continue; } // a command woke it
             let due = at(start, tick);
             let fresh = self.picture(due)?;
-            let stats = |f: fn(&Stats) -> &AtomicU64, n: u64| { f(&self.shared.stats).fetch_add(n, Relaxed); };
+            let shared = self.shared.clone();
+            let stats = |f: fn(&Stats) -> &AtomicU64, n: u64| { f(&shared.stats).fetch_add(n, Relaxed); };
             if self.last.is_none() { (start, next, second) = (now() + interval as i64, 0, now()); continue; }
             if tick - next > (BEHIND as f64 / interval) as u64 {
                 let lost = tick - next;
@@ -188,6 +197,7 @@ impl Stage {
                     if let Some(c) = &self.camera_encoder { c.0.request_key(); }
                     (self.key_due, from_key) = (false, 0);
                 }
+                if self.given { self.renew()?; }
                 let Some(last) = &self.last else { break };
                 let pts = at(start, next);
                 if !self.encoder.submit(last, pts, at(start, next + 1) - pts)? {
@@ -195,6 +205,7 @@ impl Stage {
                     if !self.encoder.wait_room(Duration::from_micros(interval as u64 / 40))? { break; }
                     continue;
                 }
+                self.given = true;
                 stats(|s| &s.sent, 1);
                 stats(|s| &s.due, 1);
                 if next < tick { stats(|s| &s.late, 1); }
@@ -211,6 +222,14 @@ impl Stage {
                 self.shared.stats.camera_silent.store(self.camera.as_ref().is_some_and(Camera::silent), Relaxed);
             }
         }
+    }
+    /// A picture that goes to the encoder once more while it still reads it goes as a copy: NVENC maps a texture once at a time.
+    fn renew(&mut self) -> Result<()> {
+        if let Some(last) = &self.last && last.in_use() && let Some(to) = self.pool.get()? {
+            unsafe { self.gpu.context.CopyResource(&*to, &**last); }
+            self.last = Some(to);
+        }
+        Ok(())
     }
     /// Until it is time, or a command comes; true: stop.
     fn sleep(&mut self, time: Ticks) -> Result<bool> {
@@ -236,7 +255,7 @@ impl Stage {
         Ok(false)
     }
     /// The converter goes with its source: it keeps hold of its textures.
-    fn close(&mut self) { self.converter = None; self.source = None; }
+    fn close(&mut self) { self.converter = None; self.source = None; self.again = false; }
     fn reopen(&mut self) { self.close(); self.retry = 0; self.wait = 0; }
 
     fn open(&mut self, t: Ticks) {
@@ -269,14 +288,25 @@ impl Stage {
 
     /// Makes `self.last` the picture to send; true: it shows something new.
     fn picture(&mut self, t: Ticks) -> Result<bool> {
+        let new = self.newest(t);
+        if matches!(new, Ok(true)) {
+            self.given = false;
+            // On its way to the card now: the source gives its texture back, and the encoder waits less.
+            unsafe { self.gpu.context.Flush(); }
+        }
+        if !self.again && let Some(s) = &mut self.source { s.done(); }
+        new
+    }
+    fn newest(&mut self, t: Ticks) -> Result<bool> {
         self.watch_window(t);
         self.open(t);
         let wait = (self.interval as i64 / 2 / 10_000).clamp(1, 8) as u32;
-        let looked = match self.source.as_mut().map(|s| s.look(wait)) {
+        let again = std::mem::take(&mut self.again) && self.source.as_ref().and_then(Source::picture).is_some();
+        let looked = match if again { Some(Ok(Look::New)) } else { self.source.as_mut().map(|s| s.look(wait)) } {
             Some(Ok(l)) => l,
             Some(Err(e)) => {
                 self.gpu.check()?;
-                if !capture::passes(&e) { warn!("picture: {e}"); }
+                if t - self.lost_told > 5 * SECOND || self.lost_told == 0 { self.lost_told = t; if capture::passes(&e) { info!("picture: the source is gone for now: {e}"); } else { warn!("picture: the source failed: {e}"); } }
                 self.close();
                 self.wait = SECOND / 20;
                 self.retry = t + self.wait;
@@ -288,10 +318,10 @@ impl Stage {
         if let Some(Source::Screen(d)) = &self.source && d.blank() { self.reopen(); self.any = true; }
         let camera = self.camera.as_mut().is_some_and(Camera::look);
         if camera { self.camera_file_picture(t); }
-        let shown = if looked == Look::New { self.source.as_ref().and_then(Source::picture) } else { None };
+        let shown = if looked == Look::New || looked == Look::Moved && self.cursor { self.source.as_ref().and_then(Source::picture) } else { None };
         if shown.is_none() && !(camera && self.base.is_some()) { return Ok(false); }
         // Every texture still in the encoder: it is behind, and this picture is the last one again.
-        let Some(to) = self.pool.get()? else { self.shared.stats.late.fetch_add(1, Relaxed); return Ok(false) };
+        let Some(to) = self.pool.get()? else { self.shared.stats.late.fetch_add(1, Relaxed); self.again = shown.is_some(); return Ok(false) };
         if let Some(pool) = &self.base_pool {
             if let Some(shown) = &shown {
                 if self.base.is_none() { self.base = pool.get()?.map(|t| (*t).clone()); }
@@ -316,7 +346,7 @@ impl Stage {
             c.rotate(s.turn);
             c.sdr_white(self.white);
             c.dest(fit(s, self.size, self.vertical()).1);
-            info!("picture: {}x{} -> {}x{}", s.upright().0, s.upright().1, self.size.0, self.size.1);
+            info!("picture: {}x{} format {} -> {}x{} by the {}", s.upright().0, s.upright().1, s.format.0, self.size.0, self.size.1, c.how());
             self.converter = Some((shape, c));
         }
         let part = fit(s, self.size, self.vertical()).0;
@@ -377,17 +407,22 @@ impl Stage {
     /// The source's picture as it is, for a file.
     fn shot(&mut self) -> Result<shot::Raw> {
         let t = now();
-        if self.source.as_ref().and_then(Source::picture).is_none() {
+        let there = |s: &Option<Source>| s.as_ref().and_then(Source::picture).is_some();
+        // A moving screen's next picture is there in a moment.
+        for _ in 0..4 { if there(&self.source) { break; } if let Some(s) = &mut self.source { let _ = s.look(10); } if !there(&self.source) { unsafe { Sleep(5); } } }
+        if !there(&self.source) {
             // A still screen's picture is not kept: a new copy starts with one.
             self.reopen();
             for i in 0..40 {
                 if i == 15 { self.reopen(); self.any = true; }
                 self.open(now());
-                if let Some(Ok(Look::New)) = self.source.as_mut().map(|s| s.look(20)) && self.source.as_ref().and_then(Source::picture).is_some() { break; }
+                if let Some(Ok(Look::New)) = self.source.as_mut().map(|s| s.look(20)) && there(&self.source) { break; }
                 if now() - t > SECOND / 2 { break; }
                 unsafe { Sleep(5); }
             }
         }
+        // The recording has not had it yet.
+        self.again = there(&self.source);
         let s = self.source.as_ref().and_then(Source::picture).ok_or_else(|| Error::from(E_FAIL))?;
         shot::Raw::copy(&self.gpu, &s, self.white)
     }

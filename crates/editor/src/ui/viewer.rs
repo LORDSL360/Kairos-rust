@@ -1,6 +1,7 @@
 //! The picture: the player's newest frame, and on it what is chosen with its handles, the crop box and the zoom's area.
 use super::cursor::wish;
-use super::state::{Carry, EditorState, Mode, Place, Tool, View};
+use super::library::{self, Drag};
+use super::state::{EditorState, Mode, Place, Tool, View};
 use kairos_core::edit::{Corner, Frame, FrameKind, Id, Item, Matrix, Part, Point, Project, Prop, Rect as Share, What, cover, lim, resize, turned, zoom};
 use kairos_core::text::t;
 use kairos_uikit::{Align, Color, Cursor, Dropdown, Id as Name, Painter, Rect, Response, Sense, Text, Texture, Ui, Vec2, lay, rect, vec2};
@@ -40,8 +41,18 @@ pub struct State {
     still: Option<kairos_uikit::Image>,
     grab: Option<Grab>,
     guides: (Option<f32>, Option<f32>),
+    last: Rect,
+    /// Where the picture lies in the window.
+    #[cfg(test)]
+    pub(super) at: Rect,
+    /// The picture being saved beside the clip.
+    pub(super) saving: Option<super::state::Job<Option<std::path::PathBuf>>>,
 }
 
+impl State {
+    /// Everything of the player's is let go of (its last picture stays as it is no longer: the file is being replaced).
+    pub fn let_go(&mut self) { self.held = [None, None]; self.opened.clear(); }
+}
 impl EditorState {
     /// The edit as the picture shows it now: while it is cropped, or a zoom's area is drawn, all of the picture.
     pub fn shown(&self) -> Arc<Project> {
@@ -67,8 +78,8 @@ impl EditorState {
 /// Fills its box. `bare`: the picture alone, nothing chosen on it (full screen).
 pub fn show(ui: &mut Ui, st: &mut EditorState, bare: bool) {
     let mut v = std::mem::take(&mut st.viewer);
-    let dark = ui.theme.player;
-    ui.ltr(|ui| ui.stack(lay().fill().clip().bg(if bare { Color::BLACK } else { dark }), |ui| {
+    let dark = if bare { Color::BLACK } else if st.memory.mode == Mode::Simple { ui.theme.player } else { Color::CLEAR };
+    ui.ltr(|ui| ui.stack(lay().fill().clip().bg(dark), |ui| {
         let id = ui.id();
         let sense = Sense::DRAG | Sense::MOVE | Sense::WHEEL | Sense::FILES | Sense::DROP;
         let r = ui.respond(id, sense);
@@ -79,6 +90,8 @@ pub fn show(ui: &mut Ui, st: &mut EditorState, bare: bool) {
         let picture = |v: &State| if bare || v.zoom <= 1. { fit } else { Rect::around(fit.center() + v.pan, fit.w * v.zoom, fit.h * v.zoom) };
         if area.x > 1. && !bare { looked(ui, &mut v, &r, fit); }
         let picture = picture(&v);
+        #[cfg(test)]
+        { v.at = picture.offset(r.rect.pos()); }
         let (w, h) = shown.size();
         let view = View { picture, area, frame: (w as f64, h as f64), source: st.source() };
         if area.x > 1. {
@@ -86,11 +99,11 @@ pub fn show(ui: &mut Ui, st: &mut EditorState, bare: bool) {
             newest(ui, st, &mut v, &shown);
             if !bare {
                 hand(ui, st, &mut v, &r, &view);
-                if let Some(c) = ui.dropped::<Carry>(&r) { let at = st.playhead; st.put(c, at); }
+                if let Some(d) = ui.dropped::<Drag>(&r) { let at = st.playhead; library::drop(st, d, at, Some(view.point(r.local()))); }
                 if let Some(f) = ui.files_dropped(&r) { st.add_files(f, Place::Over); }
             } else if r.double_clicked { st.full = false; } else if r.clicked { st.toggle_play(); }
         }
-        let carried = !bare && (ui.drag_over::<Carry>(&r) || ui.files_over(&r));
+        let carried = !bare && (ui.drag_over::<Drag>(&r) || ui.files_over(&r));
         ui.canvas_id(id, lay().over(), sense, |q, r| {
             let round = if bare || v.zoom > 1. { 0. } else { 8. };
             let whole = Rect::of_size(q.size());
@@ -118,7 +131,7 @@ pub fn show(ui: &mut Ui, st: &mut EditorState, bare: bool) {
             let words = format!("{}%", (v.zoom * 100.).round());
             ui.row(lay().float(Align::End, Align::Start).pads(0., 10., 10., 0.), |ui| if ui.button(&words).tip(ui, t("editor.view.fit")).clicked { (v.zoom, v.pan) = (1., Vec2::ZERO); });
         }
-        if st.player.is_none() && !st.demo { ui.row(lay().over().center(), |ui| { ui.text(Text::new(t("editor.view.none")).muted()); }); }
+        if st.gpu.is_none() && !st.demo { ui.row(lay().over().center(), |ui| { ui.text(Text::new(t("editor.view.none")).muted()); }); }
     }));
     st.viewer = v;
 }
@@ -130,7 +143,9 @@ fn size(ui: &mut Ui, st: &EditorState, v: &mut State, picture: Rect) {
     let (w, h) = ((picture.w * k).round().max(16.), (picture.h * k).round().max(16.));
     let less = (own.0 as f32 / w).min(own.1 as f32 / h).min(1.);
     let px = ((w * less) as u32 & !1, (h * less) as u32 & !1);
-    if px == v.pixels || v.grab.is_some() || ui.window().hwnd != 0 && dragging_pane(ui) { return; }
+    if px == v.pixels || v.grab.is_some() || dragging_pane(ui) { return; }
+    // Growing or shrinking (a sheet opens, the window is resized): once it rests.
+    if picture != v.last { v.last = picture; return ui.repaint(); }
     v.pixels = px;
     if let Some(p) = &st.player { p.set_size(px.0, px.1); }
 }
@@ -253,7 +268,7 @@ fn hand(ui: &mut Ui, st: &mut EditorState, v: &mut State, r: &Response, view: &V
     if r.right_clicked && let Some(id) = under(st, view, at) && !st.chosen.items.contains(&id) { st.choose(id, false); }
     if r.pressed {
         let (ctrl, shift) = (ui.mods().ctrl, ui.mods().shift);
-        st.typing = None;
+        super::text_edit::stop(st);
         let mut hold = hold_at(st, view, at);
         if hold.is_none() {
             hold = match st.tool {
@@ -274,7 +289,7 @@ fn hand(ui: &mut Ui, st: &mut EditorState, v: &mut State, r: &Response, view: &V
     }
     if r.double_clicked && st.tool == Tool::Select {
         match under(st, view, at) {
-            Some(id) if st.history.now().item(id).is_some_and(|i| i.text().is_some()) => { st.choose(id, false); st.typing = Some(id); }
+            Some(id) if st.history.now().item(id).is_some_and(|i| i.text().is_some()) => { st.choose(id, false); super::text_edit::start(st, id); }
             Some(_) => {}
             None => st.full = true,
         }
@@ -422,7 +437,7 @@ fn framed(q: &mut Painter, view: &View, b: Share, crop: bool) {
 }
 /// Where TikTok, Reels and Shorts lay their own words and buttons over a clip.
 fn safe(q: &mut Painter, r: Rect) {
-    let c = Color(0x4DF48BA4);
+    let c = Color(0x38F48BA4);
     q.fill(rect(r.x, r.y, r.w, r.h * 0.08), 0., c);
     q.fill(rect(r.x, r.bottom() - r.h * 0.2, r.w, r.h * 0.2), 0., c);
     q.fill(rect(r.right() - r.w * 0.14, r.y + r.h * 0.4, r.w * 0.14, r.h * 0.4), 0., c);
@@ -434,12 +449,12 @@ fn menu(ui: &mut Ui, st: &mut EditorState, r: &Response) {
     ui.context_menu(r, |m| {
         if st.chosen.items.is_empty() {
             if m.item_keys("copy", &t("editor.menu.paste"), "Ctrl+V", st.can_paste()) { st.paste(); }
-            if m.item_keys("text-t", &t("keys.textTool"), "T", true) { super::keys::add_text(st); }
-            if m.item("corners-out", &t("editor.view.full")) { st.full = true; }
+            if m.item_keys("text-t", &t("keys.textTool"), "T", true) { super::text_edit::add(st, None); }
+            if m.item("corners-out", &t("viewer.fullScreen")) { st.full = true; }
             return;
         }
         if let Some(i) = st.one() {
-            if i.text().is_some() && m.item_keys("pencil-simple", &t("keys.type"), "Enter", true) { st.typing = Some(i.id); }
+            if i.text().is_some() && m.item_keys("pencil-simple", &t("keys.type"), "Enter", true) { super::text_edit::start(st, i.id); }
             if i.bounds().is_some() && m.item("arrows-out-cardinal", &t("editor.menu.center")) {
                 let s = st.source();
                 st.edit(|p| p.with(if i.keys.iter().any(|k| k.prop == Prop::Position) { let b = i.middle(); i.with_pose(Prop::Position, 0.5 - b.x, 0.5 - b.y, s) } else { let b = i.middle(); i.moved(0.5 - b.x, 0.5 - b.y) }));

@@ -114,6 +114,9 @@ impl VoiceTrigger {
     /// Whether the microphone's sound is wanted now (one atomic read): open the microphone for it when nothing else has.
     pub fn listening(&self) -> bool { self.0.wanted.load(Relaxed) }
 
+    /// A phrase is being recorded or tested now: the microphone is wanted whatever else runs.
+    pub fn trying(&self) -> bool { let mut s = self.0.state(); s.expire(); s.mode != Mode::Idle }
+
     /// The microphone's sound, 48 kHz mono, first heard at `at`. For one audio thread: it never waits and wakes nobody in silence.
     pub fn feed(&self, sound: &[f32], at: Ticks) {
         if !self.listening() { return; }

@@ -7,6 +7,7 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::*;
 
+pub mod cloud;
 pub mod fore;
 pub mod hash;
 pub mod http;

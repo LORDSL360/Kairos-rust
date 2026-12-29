@@ -4,7 +4,7 @@ use crate::pages::status::reveal;
 use crate::shell::{Ctx, Page, page_head, size_words};
 use kairos_core::library::{self, Item, Kind};
 use kairos_core::text::{self, count, ltr, t, tf};
-use kairos_uikit::*;
+use kairos_uikit::{Kind as Look, *};
 use std::collections::HashSet;
 use std::ops::Range;
 use std::path::PathBuf;
@@ -33,13 +33,14 @@ struct Here {
     over: Option<(PathBuf, f64)>,
     rename: Option<(PathBuf, String)>,
     renaming: bool,
+    /// What was deleted last, while it can be taken back: its number, the words, until when.
+    undo: Option<(u64, String, f64)>,
     forever: Vec<PathBuf>,
     sure: bool,
 }
 pub fn page() -> Box<dyn Page> { Box::<Here>::default() }
 
 enum Act { Open(PathBuf), Choose(PathBuf), Range(PathBuf), Edit(PathBuf), Share(Vec<PathBuf>), Copy(Vec<PathBuf>), Reveal(PathBuf), Star(Vec<PathBuf>, bool), Rename(PathBuf), Delete(Vec<PathBuf>), Camera(PathBuf), Drag(PathBuf) }
-const UNDO: u64 = 0x4C49_4200_0000;
 
 impl Page for Here {
     fn opened(&mut self, ctx: &mut Ctx) { ctx.clips.look(); }
@@ -63,7 +64,7 @@ impl Page for Here {
         if ctx.front { self.keys(ui, &mut acts); }
         for a in acts { self.act(ui, ctx, a); }
         self.dialogs(ui, ctx);
-        if let Some(n) = ui.toast_action() && n & UNDO == UNDO { ctx.clips.undo(n - UNDO); }
+        self.undo_bar(ui, ctx);
         match ctx.clips.trouble() { Some(Trouble::Rename) => ui.toast(Toast::bad(t("clips.renameFailed"))), Some(Trouble::Delete) => ui.toast(Toast::bad(t("clips.deleteFailed"))), None => {} }
     }
 }
@@ -311,9 +312,25 @@ impl Here {
         let words = tf("clips.recycled", &[&count("count.items", p.len() as u64)]);
         for f in &p { self.chosen.remove(f); }
         let n = ctx.clips.delete(p);
-        let mut toast = Toast::new(words).action(t("editor.undo"), UNDO + n);
-        toast.ms = clips::UNDO_MS - 600;
-        ui.toast(toast);
+        // A little before the thread does it, so a late press is never too late.
+        self.undo = Some((n, words, ui.time() + (clips::UNDO_MS - 600) as f64 / 1000.0));
+        ui.repaint();
+    }
+    /// What was just deleted, and the way back: a press or Ctrl+Z.
+    fn undo_bar(&mut self, ui: &mut Ui, ctx: &mut Ctx) {
+        let Some((n, words, until)) = &self.undo else { return };
+        let (n, left) = (*n, until - ui.time());
+        if left <= 0.0 { self.undo = None; return; }
+        ui.repaint_after((left * 1000.0) as u32 + 10);
+        let (bg, line, ink) = (ui.theme.flyout_raised, ui.theme.flyout_stroke, ui.theme.text2);
+        let mut back = ctx.front && ui.shortcut(b'Z' as u16, Mods::CTRL);
+        let up = if self.chosen.is_empty() { -20.0 } else { -86.0 };
+        ui.row(lay().fit().h(48.0).pads(16.0, 0.0, 7.0, 0.0).gap(10.0).radius(24.0).bg(bg).stroke(line, 1.0).shadow(22.0).float(Align::Center, Align::End).shift(0.0, up), |ui| {
+            ui.icon("trash", 19.0, ink);
+            ui.text(Text::new(words).medium());
+            back |= Button::new(&t("editor.undo")).icon("arrow-counter-clockwise").kind(Look::Accent).show(ui).clicked;
+        });
+        if back { ctx.clips.undo(n); self.undo = None; }
     }
     fn dialogs(&mut self, ui: &mut Ui, ctx: &mut Ctx) {
         let mut open = self.renaming;

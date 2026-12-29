@@ -89,7 +89,7 @@ fn curve(ui: &mut Ui, st: &mut EditorState, i: usize) {
             p.text(rect(6.0, y(1.) - 14.0, 30.0, 13.0), Text::new("1×").size(9.5).mono().color(quiet));
             let n = (q.w / 2.0) as usize;
             let points: Vec<Vec2> = (0..=n).map(|i| { let t = a + (b - a) * i as f64 / n.max(1) as f64; vec2(x(t), y(rate(t))) }).collect();
-            if let Some(g) = p.polygon(&points, false) { p.path_stroke(&g, Vec2::ZERO, 1.0, 2.0, accent); }
+            parts::curve(p, &points, 2.0, accent);
             if now >= a && now <= b { p.fill(rect(x(now) - 0.75, 0.0, 1.5, q.h), 0.0, accent.fade(0.6)); }
         });
         if (r.pressed || r.dragged) && r.rect.w > 0.0 { to = Some(a + (b - a) * (r.local().x / r.rect.w).clamp(0.0, 1.0) as f64); }

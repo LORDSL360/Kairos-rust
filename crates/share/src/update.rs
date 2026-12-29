@@ -62,18 +62,7 @@ pub fn due() -> bool { let (last, now) = (Kept::read().looked, now()); now < las
 /// What the last look found, if it is still newer than this Kairos.
 pub fn known() -> Option<Update> { Kept::read().found.filter(|u| newer(&u.version, info::VERSION)) }
 
-/// Is `a` a later version than `b`? "v2.10.0" after "2.9"; a pre-release ("2.1.0-beta") before its own release.
-pub fn newer(a: &str, b: &str) -> bool {
-    fn parts(v: &str) -> Option<([u64; 4], bool)> {
-        let v = v.trim().trim_start_matches(['v', 'V']);
-        let v = v.split('+').next()?;
-        let (nums, pre) = v.split_once('-').map_or((v, false), |x| (x.0, true));
-        let mut out = [0; 4];
-        for (i, n) in nums.split('.').enumerate() { *out.get_mut(i)? = n.parse().ok()?; }
-        Some((out, !pre))
-    }
-    matches!((parts(a), parts(b)), (Some(a), Some(b)) if a > b)
-}
+pub use kairos_core::info::newer;
 
 /// The installer in a release as GitHub's API tells it; None: not newer, or a release without one that can be verified.
 fn read_release(v: &Value, current: &str) -> Option<Update> {

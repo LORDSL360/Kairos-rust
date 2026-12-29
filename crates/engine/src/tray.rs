@@ -7,13 +7,15 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_SELECTED};
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCSTR, PCWSTR, w};
 
 /// What the icon says to the window.
 pub const MESSAGE: u32 = WM_APP + 1;
+/// The icon was chosen from the keyboard.
+pub const KEY_SELECT: u32 = NIN_SELECT | NINF_KEY;
 const ID: u32 = 1;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -51,10 +53,14 @@ impl Tray {
         }
     }
 }
+impl Tray {
+    /// Takes it away, while its window is still there.
+    pub fn hide(&mut self) { if self.shown.take().is_some() { unsafe { let _ = Shell_NotifyIconW(NIM_DELETE, &self.data()); } } }
+}
 impl Drop for Tray {
     fn drop(&mut self) {
+        self.hide();
         unsafe {
-            let _ = Shell_NotifyIconW(NIM_DELETE, &self.data());
             for (_, i) in self.icons.drain() { let _ = DestroyIcon(i); }
         }
     }
@@ -78,17 +84,20 @@ fn draw(state: State) -> Canvas {
 
 /// One line of the menu; an empty `text` is a line between groups.
 #[derive(Clone, Default)]
-pub struct Item { pub id: &'static str, pub text: String, pub key: String }
+pub struct Item { pub id: &'static str, pub text: String, pub key: String, pub accent: bool }
 
 struct Look { items: Vec<Item>, font: Font, scale: f32 }
 thread_local!(static LOOK: RefCell<Option<Look>> = const { RefCell::new(None) });
 
-/// Shows the menu at the pointer and gives what was chosen. The window's messages go on meanwhile.
-pub fn menu(window: HWND, items: Vec<Item>) -> Option<&'static str> {
+/// Shows the menu at a place of the screen and gives what was chosen. The window's messages go on meanwhile.
+pub fn menu(window: HWND, items: Vec<Item>, (x, y): (i32, i32)) -> Option<&'static str> {
     dark();
     unsafe {
         let m = CreatePopupMenu().ok()?;
-        let scale = GetDpiForWindow(window).max(96) as f32 / 96.0;
+        // The size of the screen the menu comes up on, not of the one the hidden window is on.
+        let (mut dpi, mut same) = (96, 96);
+        let _ = GetDpiForMonitor(MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST), MDT_EFFECTIVE_DPI, &mut dpi, &mut same);
+        let scale = dpi.max(96) as f32 / 96.0;
         let sample = items.first().map(|i| i.text.clone()).unwrap_or_default();
         for (i, item) in items.iter().enumerate() {
             let flags = MF_OWNERDRAW | if item.text.is_empty() { MF_SEPARATOR | MF_DISABLED } else { MF_ENABLED };
@@ -98,12 +107,10 @@ pub fn menu(window: HWND, items: Vec<Item>) -> Option<&'static str> {
         let _ = SetMenuInfo(m, &MENUINFO { cbSize: size_of::<MENUINFO>() as u32, fMask: MIM_BACKGROUND | MIM_STYLE, dwStyle: MNS_NOCHECK, hbrBack: back, ..Default::default() });
         let ids: Vec<&'static str> = items.iter().map(|i| i.id).collect();
         LOOK.with(|l| *l.borrow_mut() = Some(Look { items, font: Font::new(&sample, 13.5 * scale, false), scale }));
-        let mut p = POINT::default();
-        let _ = GetCursorPos(&mut p);
         // Without this the menu would stay when the user clicks elsewhere.
         let _ = SetForegroundWindow(window);
         let flags = TPM_RETURNCMD.0 | TPM_RIGHTBUTTON.0 | if text::rtl() { TPM_LAYOUTRTL.0 | TPM_RIGHTALIGN.0 } else { 0 };
-        let chosen = TrackPopupMenuEx(m, flags, p.x, p.y, window, None).0;
+        let chosen = TrackPopupMenuEx(m, flags, x, y, window, None).0;
         let _ = PostMessageW(Some(window), WM_NULL, WPARAM(0), LPARAM(0));
         LOOK.with(|l| l.borrow_mut().take());
         let _ = DestroyMenu(m);
@@ -162,7 +169,7 @@ pub fn draw_item(d: &DRAWITEMSTRUCT) {
                 DrawTextW(dc, &mut t, &mut RECT { left: r.left + side, right: r.right - side, ..r }, style | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
             };
             // Whatever way the mirrored place reads, a line with an English name in it stays in Arabic's order.
-            write(&if text::rtl() { format!("\u{202B}{}\u{202C}", i.text) } else { i.text.clone() }, 0xF5ECEA, DT_LEFT);
+            write(&if text::rtl() { format!("\u{202B}{}\u{202C}", i.text) } else { i.text.clone() }, if i.accent { art::ROSE } else { 0xF5ECEA }, DT_LEFT);
             if !i.key.is_empty() { write(&i.key, 0xBBAAA7, DT_RIGHT); }
             SelectObject(dc, old);
         }

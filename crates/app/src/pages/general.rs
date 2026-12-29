@@ -197,7 +197,7 @@ impl GeneralPage {
             ui.divider();
             let words = |g: u32| if g == 0 { t("saving.noLimit") } else if g.is_multiple_of(1000) { ltr(&format!("{} {}", g / 1000, t("unit.tb"))) } else { ltr(&format!("{g} {}", t("unit.gb"))) };
             let items: Vec<(u32, String)> = with_own(&[0, 25, 50, 100, 200, 500, 1000, 2000], ctx.settings.output.max_folder_gb).into_iter().map(|g| (g, words(g))).collect();
-            changed |= choose(ui, &t("saving.limit"), &t("saving.limitTip"), &mut ctx.settings.output.max_folder_gb, &items, 150.0);
+            changed |= choose(ui, &t("saving.limit"), &t("saving.limitTip"), &mut ctx.settings.output.max_folder_gb, &items, 176.0);
             for (n, (title, parts)) in [("general.captions", &[Part::Whisper, Part::Engine][..]), ("general.captionsArabic", &[Part::Arabic])].into_iter().enumerate() {
                 // The Arabic one is a big file of its own: its line shows once it is here.
                 if n == 1 && self.models[1] == 0 { continue; }

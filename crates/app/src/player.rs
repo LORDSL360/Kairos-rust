@@ -265,7 +265,7 @@ impl Player {
         });
         on
     }
-    fn begin_trim(&mut self) { if self.long() > SECOND { if let Some(p) = &mut self.play { p.pause(); } self.trim = Some((0.0, 1.0)); } }
+    fn begin_trim(&mut self) { if self.long() > SECOND && !self.play.as_ref().is_some_and(|p| p.failed()) { if let Some(p) = &mut self.play { p.pause(); } self.trim = Some((0.0, 1.0)); } }
     /// The picture that shows, as a screenshot in the clip's folder.
     fn save_picture(&mut self, ctx: &Ctx) {
         let at = self.play.as_ref().and_then(|p| p.shown_at()).unwrap_or(0);
@@ -279,6 +279,8 @@ impl Player {
     }
 
     fn bar(&mut self, ui: &mut Ui, ctx: &mut Ctx) {
+        // Nothing to steer in a file that does not play.
+        if self.play.as_ref().is_some_and(|p| p.failed()) { return; }
         let ink = ui.theme.on_video;
         let long = self.long().max(1);
         ui.col(lay().pads(16.0, 26.0, 16.0, 12.0).gap(8.0), |ui| {
@@ -446,19 +448,19 @@ impl Overlay for Player {
         if !self.started { self.start(ui, ctx); }
         // Another graphics device: the pictures are of the old one.
         if !ctx.demo && self.epoch != ui.device_epoch() { let at = self.time(); self.play = None; self.make(ui, ctx); self.seek(at); }
-        if !ctx.front && self.playing() { if let Some(p) = &mut self.play { p.pause(); } }
+        let failed = self.play.as_ref().is_some_and(|p| p.failed());
+        if (failed || !ctx.front) && self.playing() { if let Some(p) = &mut self.play { p.pause(); } }
         if self.item.as_ref().is_none_or(|i| i.seconds.is_none()) && let Some(i) = ctx.clips.get(&self.path) { self.item = Some(i.clone()); }
         if self.playing() && self.dragging.is_none() {
             if let Some((a, b)) = self.trim { let l = self.long() as f64; if self.time() as f64 >= b * l { if let Some(p) = &mut self.play { p.pause(); } self.seek((a * l) as Ticks); } }
             else if self.play.as_ref().is_some_and(|p| p.ended()) { if self.looping { self.seek(0); } else if let Some(p) = &mut self.play { p.pause(); } }
         }
         match self.trimming.take() {
-            Some(Ok(f)) => { self.trim = None; ctx.clips.look(); ui.toast(Toast::good(t("viewer.trimSaved")).action(t("clips.show"), SHOW)); ctx.put(Trimmed(f)); }
+            Some(Ok(f)) => { self.trim = None; ctx.clips.look(); ui.toast(Toast::good(t("viewer.trimSaved"))); info!("trimmed: {}", f.display()); }
             Some(Err(e)) => { info!("trim: {e}"); ui.toast(Toast::bad(t(if e.raw_os_error() == Some(112) { "error.diskFull" } else { "error.generic" }))); }
             None => {}
         }
         if let Some(ok) = self.shot.take() { ui.toast(if ok { Toast::good(t("toast.shot")) } else { Toast::bad(t("toast.shotFailed")) }); }
-        if ui.toast_action() == Some(SHOW) { let f = ctx.take::<Trimmed>(); reveal(&f.0); }
 
         let mut on = true;
         if ctx.front { on = self.keys(ui, ctx); }
@@ -492,6 +494,28 @@ impl Overlay for Player {
     }
     fn hidden(&mut self) { if let Some(p) = &mut self.play { p.pause(); } }
 }
-const SHOW: u64 = 0x504C_4159;
-#[derive(Default)]
-struct Trimmed(PathBuf);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// Needs a clip: KAIROS_TEST_CLIP, any H.264 file with sound of some 12 seconds.
+    #[test]
+    #[ignore = "needs KAIROS_TEST_CLIP"]
+    fn trims_beside_the_clip() {
+        let clip = PathBuf::from(std::env::var_os("KAIROS_TEST_CLIP").unwrap());
+        let before = std::fs::metadata(&clip).unwrap().len();
+        let (a, b) = (3 * SECOND, 7 * SECOND);
+        let one = cut(&clip, a, b, "Trim").unwrap();
+        let two = cut(&clip, a, b, "Trim").unwrap();
+        assert!(one != two && one.parent() == clip.parent(), "{one:?} {two:?}");
+        for f in [&one, &two] {
+            let s = mp4::probe(f).unwrap().seconds;
+            assert!((s - 4.0).abs() < 0.1, "{s}");
+            std::fs::remove_file(f).unwrap();
+        }
+        assert_eq!(std::fs::metadata(&clip).unwrap().len(), before);
+        // Nothing half made stays behind when it cannot be done.
+        assert!(cut(&clip, b, a, "Trim").is_err());
+        assert!(!std::fs::read_dir(clip.parent().unwrap()).unwrap().flatten().any(|e| names::is_part(&e.file_name().to_string_lossy())));
+    }
+}

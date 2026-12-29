@@ -1,6 +1,6 @@
 //! Sounds: Kairos's own twenty, music on this PC, and what the microphone recorded. Each is heard with its play button.
 use super::*;
-use crate::ui::{Job, Pick, names, voice};
+use crate::ui::{Job, Pick, names};
 use kairos_media::{AudioOut, AudioReader};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -66,10 +66,10 @@ fn takes(st: &mut EditorState) -> Vec<PathBuf> {
 }
 
 pub fn pane(ui: &mut Ui, st: &mut EditorState) {
-    voice::button(ui, st);
+    record(ui, st);
     let find = search(ui, st, Tab::Sound);
     let chip = chips(ui, st, Tab::Sound, &[t("app"), t("picker.thisPc"), t("editor.lib.recorded")]);
-    ui.scroll_id(Id::new(("lib-sound", chip)), lay().grow().pads(0.0, 2.0, 0.0, 12.0).gap(4.0), |ui| match chip {
+    ui.scroll_id(Name::new(("lib-sound", chip)), lay().grow().pads(0.0, 2.0, 0.0, 12.0).gap(4.0), |ui| match chip {
         0 => {
             let mut any = false;
             for n in SOUNDS {
@@ -151,4 +151,11 @@ fn row(ui: &mut Ui, st: &mut EditorState, name: &str, file: &str, wave: bool, wh
     ui.name(r.id, name, Role::Button);
     if on { ui.repaint_after(50); }
     if play { st.library.hear.toggle(&st.waker, file); } else { acts(ui, st, &r, name, what); }
+}
+
+/// The voice-over: counted in, then recorded while the edit plays (its level shows over the picture).
+fn record(ui: &mut Ui, st: &mut EditorState) {
+    let on = st.voice.busy();
+    let r = crate::ui::inspector::parts::wide_button(ui, if on { "stop" } else { "microphone" }, &t(if on { "status.stopRecord" } else { "editor.voice.record" }), on);
+    if r.clicked { st.library.hear.stop(); crate::ui::voice::press(ui, st); }
 }

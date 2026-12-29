@@ -112,7 +112,7 @@ pub fn open(files: Vec<PathBuf>, ctx: &mut Ctx) -> Box<dyn Overlay> {
             #[cfg(debug_assertions)]
             if ctx.demo { hub.pretend(ctx); }
         }
-        (hub.told, hub.leave) = (false, false);
+        (hub.told, hub.leave, hub.open) = (false, false, true);
         dialog::Dialog::new(hub.turn)
     }))
 }
@@ -207,19 +207,19 @@ pub fn foot(ui: &mut Ui, ctx: &mut Ctx, icons_only: bool) {
 fn reopen(ctx: &mut Ctx) -> Box<dyn Overlay> {
     Box::new(with(ctx, |hub, ctx| {
         hub.turn += 1;
-        (hub.told, hub.leave) = (false, false);
+        (hub.told, hub.leave, hub.open) = (false, false, true);
         if std::mem::take(&mut hub.link_waits) && let Some(l) = hub.share.as_ref().and_then(|s| s.link.as_ref()) { let url = l.url.clone(); hub.panel.put(&ctx.waker, dialog::What::Link, move || files::copy_text(&url)); }
         dialog::Dialog::new(hub.turn)
     }))
 }
 /// A line at the foot of the side bar, as its own entries look.
 fn foot_line(ui: &mut Ui, key: &str, icons_only: bool, words: &str, mark: impl FnOnce(&mut Ui)) -> Response {
-    let r = ui.key(key, |ui| ui.sensed_row(lay().h(38.0).radius(19.0).pad_xy(13.0, 0.0).gap(11.0), Sense::CLICK | Sense::FOCUS, |ui, r| {
+    let r = ui.key(key, |ui| ui.sensed_row(lay().min_h(38.0).radius(19.0).pad_xy(13.0, 3.0).gap(11.0), Sense::CLICK | Sense::FOCUS, |ui, r| {
         let h = ui.fade(r.id.with("h"), r.hovered);
         let bg = ui.theme.accent_soft.mix(ui.theme.accent_chosen, h);
         ui.under(|p| { let q = p.rect(); p.fill(q, 19.0, bg); });
         mark(ui);
-        if !icons_only { ui.text_in(Text::new(words).size(13.0).medium(), lay().grow()); }
+        if !icons_only { ui.text_in(Text::new(words).size(12.5).medium().lines(2), lay().grow()); }
     }));
     ui.name(r.id, words, Role::Button);
     ui.space(4.0);

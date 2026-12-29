@@ -56,7 +56,7 @@ fn main() {
     if let Some(i) = args.iter().position(|a| a == "--self-test") { std::process::exit(selftest::run(settings, &args[i + 1..])); }
 
     // The engine this one takes the place of ends first.
-    if let Some(pid) = args.iter().position(|a| a == "--after").and_then(|i| args.get(i + 1)).and_then(|p| p.parse().ok()) { wait_for(pid); }
+    if let Some(pid) = args.iter().position(|a| a == "--after").and_then(|i| args.get(i + 1)).and_then(|p| p.parse().ok()) { wait_for(pid, 30_000); }
     let asks: Vec<String> = ASKS.iter().filter(|a| has(a.0)).map(|a| a.1.to_string()).collect();
     let mut lock = None;
     for _ in 0..if has("--after") { 50 } else { 1 } {
@@ -68,7 +68,12 @@ fn main() {
         // For scripts: what the running one does now, as JSON.
         if has("--status") { if let Some(kairos_core::ipc::Reply::Status(s)) = kairos_win::pipe::ask(&Request::Status) { println!("{}", serde_json::to_string_pretty(&s).unwrap_or_default()); } return; }
         let one = |r| { kairos_win::pipe::ask(&r); };
-        if has("--exit") { one(Request::Exit); } else if has("--restart") { one(Request::Restart); } else if has("--apply") { one(Request::Apply); }
+        if has("--exit") {
+            // Back only when it is gone: whoever asked (the installer) wants its files, and a recording is finished first.
+            let running = kairos_win::pipe::ask(&Request::Status);
+            one(Request::Exit);
+            if let Some(kairos_core::ipc::Reply::Status(s)) = running { wait_for(s.pid, 180_000); }
+        } else if has("--restart") { one(Request::Restart); } else if has("--apply") { one(Request::Apply); }
         else if !asks.is_empty() { for id in asks { one(Request::Action { id }); } }
         else if !has("--background") { let _ = kairos_win::spawn_beside(kairos_core::info::UI_EXE, &[]); }
         return;
@@ -90,9 +95,9 @@ fn main() {
     std::process::exit(0);
 }
 
-fn wait_for(pid: u32) {
+fn wait_for(pid: u32, ms: u32) {
     unsafe {
-        if let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) { WaitForSingleObject(h, 30_000); let _ = CloseHandle(h); }
+        if let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) { WaitForSingleObject(h, ms); let _ = CloseHandle(h); }
     }
 }
 fn start_again(more: &[&str]) {

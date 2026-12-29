@@ -261,7 +261,7 @@ fn numbers(ui: &mut Ui, ctx: &Ctx) {
     let all = [
         (t("load.cpu"), load.map_or_else(none, |l| format!("{:.1}%", l.cpu))),
         (t("load.encoder"), load.and_then(|l| l.encoder).filter(|_| recording).map_or_else(none, |e| format!("{e:.0}%"))),
-        (t("status.memory"), load.map_or_else(none, |l| size_words(l.memory))),
+        (t("status.memory"), load.filter(|l| l.memory > 0).map_or_else(none, |l| size_words(l.memory))),
         (t("quality.fps"), ctx.engine.status().filter(|_| recording).map_or_else(none, |s| format!("{}", s.fps.round() as u32))),
     ];
     ui.grid(4, lay().bg(bg).stroke(line, 1.0).radius(22.0).pad_xy(24.0, 13.0).gap(12.0), |ui| for (label, value) in all { ui.stat(&label, &value); });

@@ -22,3 +22,15 @@ pub fn pipe_name(session: u32) -> String {
         _ => format!(r"\\.\pipe\KairosRust.{session}"),
     }
 }
+
+/// Is `a` a later version than `b`? "v2.10.0" after "2.9"; a pre-release ("2.1.0-beta") before its own release.
+pub fn newer(a: &str, b: &str) -> bool {
+    fn parts(v: &str) -> Option<([u64; 4], bool)> {
+        let v = v.trim().trim_start_matches(['v', 'V']).split('+').next()?;
+        let (nums, pre) = v.split_once('-').map_or((v, false), |x| (x.0, true));
+        let mut out = [0; 4];
+        for (i, n) in nums.split('.').enumerate() { *out.get_mut(i)? = n.parse().ok()?; }
+        Some((out, !pre))
+    }
+    matches!((parts(a), parts(b)), (Some(a), Some(b)) if a > b)
+}

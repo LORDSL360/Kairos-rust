@@ -50,6 +50,10 @@ debug = 1
 opt-level = 1
 debug = false
 
+# Signal processing: unusably slow without it.
+[profile.dev.package.kairos-voice]
+opt-level = 3
+
 [profile.release]
 opt-level = 3
 lto = "fat"

@@ -106,9 +106,9 @@ pub fn ease(ui: &mut Ui, st: &mut EditorState, i: &Item) {
         let r = ui.key(key, |ui| ui.canvas(lay().h(40.0).wide().radius(10.0), Sense::CLICK | Sense::FOCUS, |p, r| {
             let b = p.rect();
             p.fill(b, 10.0, if e == now { lit } else if r.hovered { over } else { fill });
-            let q = Rect::around(b.center(), 26.0, 18.0);
+            let q = Area::around(b.center(), 26.0, 18.0);
             let points: Vec<Vec2> = (0..=16).map(|n| { let u = n as f64 / 16.; vec2(q.x + q.w * u as f32, q.bottom() - q.h * e.at(u) as f32) }).collect();
-            if let Some(g) = p.polygon(&points, false) { p.path_stroke(&g, Vec2::ZERO, 1.0, 2.0, if e == now { accent } else { quiet }); }
+            parts::curve(p, &points, 2.0, if e == now { accent } else { quiet });
         }));
         let name = t(&format!("editor.ease.{key}"));
         ui.name(r.id, &name, Role::Choice);
@@ -257,3 +257,5 @@ pub fn transition_group(ui: &mut Ui, st: &mut EditorState) {
         st.edit(|p| { let all: Vec<usize> = (0..p.parts.len().saturating_sub(1)).collect(); p.with_parts(&all, |x| (x.transition, x.transition_seconds) = (k, s)) });
     }
 }
+/// The colour picked from the picture is the one that goes.
+pub fn change_key(st: &mut EditorState, hex: &str) { change_cut(st, "chroma", |c| c.key.get_or_insert_with(ColourKey::default).color = hex.into()); st.settle(); }

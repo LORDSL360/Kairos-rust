@@ -43,7 +43,7 @@ impl Bench {
         let mut q = Project { sources: p.sources.clone(), turn: p.turn, crop: p.crop, frame: p.frame.clone(), adjust: p.adjust, ..Project::default() };
         q.parts = if seconds > 0. { vec![Part::of(from, from + seconds)] } else { p.parts.iter().take(1).map(|k| Part::of(k.start, k.end)).collect() };
         let at = lim(source - from, 0., (seconds - 0.05).max(0.));
-        let key = Id::new((format!("{:?}{:?}{:?}{:?}", q.turn, q.crop, q.frame, q.adjust), &p.sources.get(n).map(|s| &s.file), (at * 1000.) as i64)).0;
+        let key = Name::new((format!("{:?}{:?}{:?}{:?}", q.turn, q.crop, q.frame, q.adjust), &p.sources.get(n).map(|s| &s.file), (at * 1000.) as i64)).0;
         // A tile's own shape at twice its size; a tall picture as wide as the tile.
         let a = q.aspect();
         let even = |v: f64| (v / 2.).round() as u32 * 2;
@@ -75,7 +75,7 @@ impl Bench {
         self.kept(st, ("fx", kind), i)
     }
     fn kept(&self, st: &mut EditorState, name: impl std::hash::Hash, i: Option<Image>) -> Option<Image> {
-        let name = Id::new(name).0;
+        let name = Name::new(name).0;
         match i { Some(i) => { st.library.looks.last.insert(name, i.clone()); Some(i) } None => st.library.looks.last.get(&name).cloned() }
     }
 }

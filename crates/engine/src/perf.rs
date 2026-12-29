@@ -42,7 +42,7 @@ pub fn raise_gpu(gpu: &Gpu) {
         }
     }
 }
-fn hardware_scheduling(luid: LUID) -> bool {
+pub fn hardware_scheduling(luid: LUID) -> bool {
     #[repr(C)]
     struct Open { luid: LUID, adapter: u32 }
     #[repr(C)]

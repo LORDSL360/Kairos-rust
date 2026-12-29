@@ -71,12 +71,12 @@ impl Page for HotkeysPage {
                         let l = &mut h.lengths[n];
                         let w = why(&id);
                         ui.setting(&t("hotkeys.saveLastLabel"), "", |ui| ui.row(lay().fit_w().gap(8.0), |ui| {
+                            if ui.icon_toggle("x", &t("hotkeys.removeLength"), 34.0, false).clicked { gone = Some(n); }
                             let items: Vec<(u32, String)> = with_own(&LENGTHS, l.seconds).into_iter().map(|s| (s, ltr(&duration(s as u64)))).collect();
                             changed |= Dropdown::new(&mut l.seconds, &items).width(100.0).show(ui).changed;
                             let r = HotkeyBox::new(&mut l.key).width(BOX).taken(w.is_some()).show(ui);
                             typing |= r.focused;
                             changed |= r.changed;
-                            if ui.icon_toggle("x", &t("hotkeys.removeLength"), 34.0, false).clicked { gone = Some(n); }
                         }));
                         said(ui, w);
                     });

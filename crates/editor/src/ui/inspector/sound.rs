@@ -4,14 +4,25 @@ use super::*;
 
 /// A level with its mute: from silence to twice as loud.
 fn level(ui: &mut Ui, name: &str, icon: &str, v: &mut f64, muted: Option<&mut bool>, more: impl FnOnce(&mut Ui)) -> Response {
-    let off = muted.as_ref().is_some_and(|m| **m);
-    let mut turned = false;
-    let mut r = Slide::new(name, 0., MAX_LEVEL, 1.).icon(if off { "speaker-slash" } else { icon }).with(ui, v, |ui| {
-        if muted.is_some() { turned = ui.icon_toggle(if off { "speaker-slash" } else { "speaker-high" }, &t("editor.track.mute"), 26.0, off).clicked; }
-        more(ui);
-    });
-    if turned && let Some(m) = muted { *m = !*m; r.changed = true; r.clicked = true; }
-    r
+    let Some(m) = muted else { return Slide::new(name, 0., MAX_LEVEL, 1.).icon(icon).with(ui, v, more) };
+    // A track has its name over its slider: several stand under each other.
+    ui.key(("level", name), |ui| ui.col(lay().pads(0.0, 2.0, 0.0, 2.0), |ui| {
+        let (off, quiet) = (*m, ui.theme.text2);
+        let mut turned = false;
+        ui.row(lay().h(24.0).gap(7.0), |ui| {
+            ui.icon(icon, 15.0, quiet);
+            ui.text_in(Text::new(name).size(12.0).medium(), lay().grow());
+            ui.text(Text::new(if off { "0%".into() } else { parts::percent(*v) }).size(11.0).mono().ltr().muted());
+            turned = ui.icon_toggle(if off { "speaker-slash" } else { "speaker-high" }, &t("editor.track.mute"), 24.0, off).clicked;
+        });
+        let mut r = ui.row(lay().h(26.0).gap(6.0).fade(if off { 0.45 } else { 1.0 }), |ui| {
+            let r = ui.row(lay().grow(), |ui| Slider::new(v, 0.0..=MAX_LEVEL).default(1.).show_as(&parts::percent).no_bubble().show(ui));
+            more(ui);
+            r
+        });
+        if turned { *m = !off; r.changed = true; r.clicked = true; }
+        r
+    }))
 }
 fn cleaning(ui: &mut Ui, now: Clean) -> Option<Clean> {
     head(ui, &t("editor.clean"), false);

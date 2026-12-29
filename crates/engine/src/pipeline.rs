@@ -31,6 +31,8 @@ pub struct Want {
     pub colours: f64,
     pub replay: bool,
     pub clips: PathBuf,
+    /// Smart Save listens: a microphone is opened for it even with none recorded.
+    pub voice: bool,
 }
 /// What the status page shows of it.
 #[derive(Clone, Debug, Default)]
@@ -98,7 +100,7 @@ impl Pipeline {
         // HDR is a matter of HEVC and AV1, and of a screen that shows it.
         let hdr = v.hdr && want.screen.hdr && v.codec != VideoCodec::H264;
 
-        let sound_config = sound_config(s, hooks.ear.is_some());
+        let sound_config = sound_config(s, want.voice);
         let router = Arc::new(Router::default());
         // A PC with no sound service still records its picture.
         let sound = match Sound::start(sound_config.clone(), want.game, Some(router.sound()), hooks.ear) {
@@ -113,7 +115,7 @@ impl Pipeline {
             // The camera's file has the camera's own size and rate.
             camera_file: camera_file.then(|| EncoderConfig { codec: Codec::H264, fps: (v.fps.min(30), 1), rate: RateMode::Quality { cq: 21, max_kbps: 16_000 }, gop_frames: v.fps.min(30), speed: 0, ..Default::default() }),
         }, Box::new(move |track, which| r.video(track, which == Which::Camera)), Box::new(move |e: Error| {
-            if let Some(f) = lost.lock().unwrap_or_else(|e| e.into_inner()).take() { f(e.message()); }
+            if let Some(f) = lost.lock().unwrap_or_else(|e| e.into_inner()).take() { f(e.to_string()); }
         })).map_err(|e| {
             // Nothing else is recorded in its place: the user decides.
             warn!("the encoder did not start: {e}");
@@ -196,6 +198,12 @@ impl Pipeline {
     pub fn window(&mut self, w: Option<isize>) { if self.want.window != w { self.want.window = w; self.video.send(Cmd::Window(w)); } }
     pub fn screen(&mut self, s: Screen) { if self.want.screen != s { self.want.screen = s.clone(); self.video.send(Cmd::Screen(Box::new(s))); } }
     pub fn game(&mut self, pid: u32) { self.want.game = pid; if let Some(s) = &self.sound { s.game(pid); } }
+    /// Smart Save begins or stops to listen.
+    pub fn hear(&mut self, on: bool) {
+        if self.sound_config.voice == on { return; }
+        self.sound_config.voice = on;
+        if let Some(s) = &self.sound { s.configure(self.sound_config.clone()); }
+    }
     pub fn colours(&mut self, k: f64) { if self.want.colours != k { self.want.colours = k; self.video.send(Cmd::Colours(k as f32)); } }
     pub fn shot(&self) -> mpsc::Receiver<Result<shot::Raw>> { let (tx, rx) = mpsc::channel(); self.video.send(Cmd::Shot(tx)); rx }
     pub fn sound(&self) -> Option<&Sound> { self.sound.as_ref() }
@@ -211,10 +219,10 @@ impl Pipeline {
         let mode = |s: &Settings| (s.capture.mode, s.capture.monitor_id.clone());
         let sound = sound_config(s, voice);
         if video(s) != video(old) || camera(s) != camera(old) && (s.camera.enabled || old.camera.enabled) || mode(s) != mode(old)
-            || sound.plan().tracks != self.sound_config.plan().tracks || s.audio.bitrate_kbps != old.audio.bitrate_kbps || voice != self.sound_config.voice { return true; }
+            || sound.plan().tracks != self.sound_config.plan().tracks || s.audio.bitrate_kbps != old.audio.bitrate_kbps { return true; }
         if s.camera != old.camera { self.video.send(Cmd::Camera(s.camera.clone())); }
         if s.capture.capture_cursor != old.capture.capture_cursor { self.video.send(Cmd::Cursor(s.capture.capture_cursor)); }
-        if s.audio != old.audio && let Some(x) = &self.sound { x.configure(sound.clone()); }
+        if (s.audio != old.audio || voice != self.sound_config.voice) && let Some(x) = &self.sound { x.configure(sound.clone()); }
         self.sound_config = sound;
         // What the replay holds stays when only what a save takes of it changed.
         let ring = |r: &Replay| (r.on_disk, r.disk_drive.clone(), r.seconds.max(if r.quick_enabled { r.quick_seconds } else { 0 }));
@@ -230,7 +238,7 @@ pub fn camera_of(clip: &std::path::Path) -> PathBuf { clip.with_extension("camer
 
 /// The sound rows of these settings.
 pub fn sound_config(s: &Settings, voice: bool) -> sound::Config {
-    sound::Config { audio: s.audio.clone(), game_only: s.capture.mode == CaptureMode::Screen, voice, start: session_start() }
+    sound::Config { audio: s.audio.clone(), game_only: true, voice, start: session_start() }
 }
 /// One start for every session of this run, so a new session's sound goes on where the last one's clock was.
 fn session_start() -> i64 { static T: std::sync::OnceLock<i64> = std::sync::OnceLock::new(); *T.get_or_init(now) }

@@ -10,7 +10,9 @@ pub const PALETTE: [&str; 7] = ["#FFFFFF", "#F48BA4", "#FFD54A", "#FF5A5A", "#3D
 
 pub fn percent(v: f64) -> String { format!("{}%", (v * 100.).round()) }
 pub fn signed(v: f64) -> String { let n = (v * 100.).round() as i32; if n > 0 { format!("+{n}") } else { n.to_string() } }
-pub fn times(v: f64) -> String { let s = format!("{v:.2}"); format!("{}×", s.strip_suffix('0').unwrap_or(&s)) }
+pub fn times(v: f64) -> String { let s = format!("{v:.2}"); format!("{}×", s.trim_end_matches('0').trim_end_matches('.')) }
+/// A curve through many points: as lines, it needs no shape made for it.
+pub fn curve(p: &mut Painter, points: &[Vec2], width: f32, c: Color) { for w in points.windows(2) { p.line(w[0], w[1], width, c); } }
 pub fn seconds(v: f64) -> String { kairos_core::text::tf("unit.seconds", &[&format!("{v:.1}")]) }
 
 /// A group's name, with a small way back to how it was when `changed`. True: pressed.
@@ -106,11 +108,7 @@ pub fn keys(ui: &mut Ui, on: bool, before: bool, after: bool, has: bool) -> KeyA
         let (accent, quiet) = (ui.theme.accent_text, ui.theme.text2);
         let r = ui.canvas(lay().size(18.0, 22.0), Sense::CLICK, |p, r| {
             let c = p.rect().center();
-            let d = 5.0;
-            let points = [vec2(c.x, c.y - d), vec2(c.x + d, c.y), vec2(c.x, c.y + d), vec2(c.x - d, c.y)];
-            if let Some(g) = p.polygon(&points, true) {
-                if on { p.path(&g, Vec2::ZERO, 1.0, accent); } else { p.path_stroke(&g, Vec2::ZERO, 1.0, 1.4, if has || r.hovered { accent } else { quiet }); }
-            }
+            p.turn(45.0, c, |p| { let q = Rect::around(c, 7.5, 7.5); if on { p.fill(q, 1.5, accent) } else { p.stroke(q, 1.5, 1.4, if has || r.hovered { accent } else { quiet }) } });
         });
         if r.tip(ui, t("editor.key")).clicked { act = KeyAct::Toggle; }
         if has && arrow(ui, "caret-right", after, &t("editor.key.next")) { act = KeyAct::Next; }
@@ -124,7 +122,7 @@ pub fn colours(ui: &mut Ui, current: &str, recent: &[String]) -> Option<(String,
     let id = ui.id();
     let mut picked = None;
     let mut open = *ui.state::<bool>(id);
-    ui.key(id, |ui| ui.row(lay().min_h(34.0).gap(7.0), |ui| {
+    ui.key(id, |ui| ui.wrap(lay().gap(7.0).pads(0.0, 5.0, 0.0, 5.0), |ui| {
         for hex in PALETTE {
             let on = hex.eq_ignore_ascii_case(current);
             if swatch(ui, hex, on).clicked { picked = Some((hex.to_string(), true)); }
@@ -132,12 +130,12 @@ pub fn colours(ui: &mut Ui, current: &str, recent: &[String]) -> Option<(String,
         let other = !PALETTE.iter().any(|p| p.eq_ignore_ascii_case(current)) && !current.is_empty();
         let (ring, line) = (ui.theme.text, ui.theme.stroke_strong);
         let own = Color::parse(current);
-        let r = ui.canvas(lay().size(24.0, 24.0).radius(12.0), Sense::CLICK | Sense::FOCUS, |p, r| {
+        let r = ui.canvas(lay().size(22.0, 22.0).radius(11.0), Sense::CLICK | Sense::FOCUS, |p, r| {
             let b = p.rect();
             let c = b.center();
-            let radius = if other { 8.0 } else if r.hovered { 12.0 } else { 11.0 };
+            let radius = if other { 7.0 } else if r.hovered { 11.0 } else { 10.0 };
             for i in 0..12 { p.arc(c, radius / 2.0, i as f32 / 12.0, 1.0 / 11.0, radius, Color::from_hsv(i as f32 * 30.0, 0.75, 0.95)); }
-            if other && let Some(own) = own { p.circle(c, 8.0, own); p.stroke(b, 12.0, 2.0, ring); } else { p.stroke(b.shrink(if r.hovered { 0.0 } else { 1.0 }), 12.0, 1.0, line); }
+            if other && let Some(own) = own { p.circle(c, 7.0, own); p.stroke(b, 11.0, 2.0, ring); } else { p.stroke(b.shrink(if r.hovered { 0.0 } else { 1.0 }), 11.0, 1.0, line); }
         });
         ui.name(r.id, &t("editor.colour.custom"), Role::Button);
         ui.tip(&r, t("editor.colour.custom"));
@@ -155,10 +153,10 @@ pub fn colours(ui: &mut Ui, current: &str, recent: &[String]) -> Option<(String,
 fn swatch(ui: &mut Ui, hex: &str, on: bool) -> Response {
     let c = Color::parse(hex).unwrap_or(Color::WHITE);
     let (ring, line) = (ui.theme.text, ui.theme.stroke_strong);
-    let r = ui.canvas(lay().size(24.0, 24.0).radius(12.0), Sense::CLICK | Sense::FOCUS, |p, r| {
+    let r = ui.canvas(lay().size(22.0, 22.0).radius(11.0), Sense::CLICK | Sense::FOCUS, |p, r| {
         let b = p.rect();
-        p.fill(if on { b.shrink(4.0) } else if r.hovered { b } else { b.shrink(1.0) }, 12.0, c);
-        if on { p.stroke(b, 12.0, 2.0, ring); } else { p.stroke(b.shrink(if r.hovered { 0.0 } else { 1.0 }), 12.0, 1.0, line); }
+        p.fill(if on { b.shrink(4.0) } else if r.hovered { b } else { b.shrink(1.0) }, 11.0, c);
+        if on { p.stroke(b, 11.0, 2.0, ring); } else { p.stroke(b.shrink(if r.hovered { 0.0 } else { 1.0 }), 11.0, 1.0, line); }
     });
     ui.name(r.id, hex, Role::Button);
     r
@@ -181,10 +179,10 @@ pub fn choice(ui: &mut Ui, on: bool, icon: &str, words: &str) -> Response {
     let (ink, quiet, accent) = (ui.theme.text, ui.theme.text2, ui.theme.accent_text);
     let id = ui.id();
     let h = ui.fade(id.with("h"), false);
-    let r = ui.sensed_col(lay().h(if icon.is_empty() { 32.0 } else { 52.0 }).radius(10.0).center().gap(3.0).pad_xy(4.0, 0.0), Sense::CLICK | Sense::FOCUS, |ui, r| {
+    let r = ui.sensed_col(lay().h(if icon.is_empty() { 32.0 } else { 52.0 }).radius(10.0).center().gap(3.0).pad_xy(2.0, 0.0), Sense::CLICK | Sense::FOCUS, |ui, r| {
         let k = ui.fade(r.id.with("over"), r.hovered).max(h);
         ui.under(|p| { let b = p.rect(); p.fill(b, 10.0, if on { lit } else { fill.mix(over, k) }); });
-        if !icon.is_empty() { ui.icon(icon, 18.0, if on { accent } else { quiet }); }
+        if icon == "eraser" { eraser(ui, if on { accent } else { quiet }); } else if !icon.is_empty() { ui.icon(icon, 18.0, if on { accent } else { quiet }); }
         ui.text(Text::new(words).size(if icon.is_empty() { 12.0 } else { 11.0 }).weight(if on { Weight::Semi } else { Weight::Regular }).color(if on { ink } else { quiet.mix(ink, k) }).center());
     });
     ui.name(r.id, words, Role::Choice);
@@ -207,4 +205,9 @@ pub fn wide_button(ui: &mut Ui, icon: &str, words: &str, on: bool) -> Response {
         ui.name(r.id, words, Role::Button);
         r
     })
+}
+
+/// The icon set has none: a slanted rubber over the line it leaves.
+fn eraser(ui: &mut Ui, c: Color) {
+    ui.canvas(lay().size(18.0, 18.0), Sense::NONE, |p, _| if let Some(g) = p.svg("M9.6,2.6 L15.4,8.4 L8.8,15 L5.4,15 L2.4,12 A1.6,1.6 0 0 1 2.4,9.8 Z M6.2,6 L12,11.8 M8.8,15 L15.6,15") { p.path_stroke(&g, Vec2::ZERO, 1.0, 1.25, c); });
 }

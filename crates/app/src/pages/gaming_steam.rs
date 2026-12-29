@@ -150,10 +150,12 @@ impl Achievements {
         let could = |on: bool| self.rows.iter().filter(|r| !r.a.protected && r.on() != on).count();
         let (unlock, lock, busy) = (could(true), could(false), self.rows.iter().any(|r| r.wait.is_some()));
         let mut turn: Option<(Option<String>, bool)> = None;
+        let narrow = ui.size().x < 1000.0;
         ui.card_in(lay().gap(12.0), |ui| {
+            if narrow { TextField::new(&mut self.search).search().hint(&t("achievements.search")).show(ui); }
             ui.row(lay().gap(10.0), |ui| {
                 ui.segmented(&mut self.show, &[(Show::All, t("achievements.all").as_str()), (Show::Unlocked, &t("achievements.showUnlocked")), (Show::Locked, &t("achievements.showLocked"))]);
-                ui.col(lay().grow(), |ui| { TextField::new(&mut self.search).search().hint(&t("achievements.search")).show(ui); });
+                if narrow { ui.spacer(); } else { ui.col(lay().grow(), |ui| { TextField::new(&mut self.search).search().hint(&t("achievements.search")).show(ui); }); }
                 if Button::new(&t("achievements.unlockAll")).enabled(self.open && unlock > 0 && !busy).show(ui).clicked { self.ask = Some(true); }
                 if Button::new(&t("achievements.lockAll")).danger().enabled(self.open && lock > 0 && !busy).show(ui).clicked { self.ask = Some(false); }
             });

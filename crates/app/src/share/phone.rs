@@ -201,7 +201,7 @@ impl Phone {
                 ui.row(lay().pad_xy(12.0, 9.0).gap(10.0).radius(14.0).bg(bg).align(Align::Start), |ui| { ui.icon("info", 17.0, c); ui.text_in(Text::new(t("share.phone.firewall")).size(12.0).muted().wrap(), lay().grow()); });
             }
         }
-        let linkable = self.link.is_some() && matches!((&step, &self.at), (Some(Step::Waiting | Step::Opened | Step::Expired), _) | (_, At::LinkFailed)) || self.link.is_some() && matches!(self.at, At::Trouble("share.phone.noNetwork"));
+        let linkable = self.link.is_some() && matches!((&step, &self.at), (Some(Step::Waiting | Step::Opened | Step::Expired), _) | (_, At::LinkFailed)) || self.link.is_some() && step.is_none() && matches!(self.at, At::Trouble("share.phone.noNetwork"));
         let again = matches!(step, Some(Step::Saved | Step::Expired));
         if linkable { ui.row(lay().justify(Justify::Center), |ui| by_link = ui.link(&t("share.phone.useLink")).clicked); }
         ui.row(lay().justify(Justify::Center).gap(10.0).pads(0.0, 2.0, 0.0, 0.0), |ui| {

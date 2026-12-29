@@ -2,13 +2,14 @@
 //! over it. Only what shows is drawn, and drawn only when something changed.
 use super::cursor::wish;
 use super::lanes::*;
-use super::state::{Carry, EditorState, Mode, Place, Tool};
+use super::library::{self, Drag};
+use super::state::{EditorState, Mode, Place, Tool};
 use super::names;
 use kairos_core::edit::dsp::Peaks;
 use kairos_core::edit::{Family, Id, Item, Look, Project, Prop, SoundKind, Transition, What, lim, snap, snap_delta};
 use kairos_core::text::t;
 use kairos_uikit::{Color, Cursor, Mods, Painter, Path, Rect, Response, Sense, Text, TextField, Ui, Vec2, lay, rect, vec2, vk};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// How near the pointer grabs an edge, a cut, a key.
@@ -52,12 +53,14 @@ pub struct State {
     grab: Option<Grab>,
     guide: Option<f64>,
     boxed: Option<Rect>,
-    /// A track's name being typed.
-    naming: Option<(Id, String)>,
+    /// A track's name being typed; true: the field has had the keyboard.
+    naming: Option<(Id, String, bool)>,
     menu: Option<(Spot, f64)>,
+    /// What is chosen, to look up.
+    chosen: HashSet<Id>,
     waves: HashMap<u64, (Option<Path>, u64)>,
     tick: u64,
-    lane: Vec2,
+    lane: Rect,
     asked: Option<Ask>,
 }
 /// What the toolbar and the keys ask of it before it is drawn.
@@ -69,9 +72,36 @@ impl State {
     pub fn fit(&mut self) { self.asked = Some(Ask::Fit); }
     /// The playhead was moved by a key: it comes into sight.
     pub fn follow(&mut self) { self.asked = self.asked.or(Some(Ask::Follow)); }
+    /// The clip's own sound tracks, opened and in sight.
+    pub fn show_tracks(&mut self) { self.open = true; self.down = f32::MAX; }
     /// 0..1 for the slider: each step of it magnifies as much.
-    pub fn zoom_step(&self, st: &EditorState) -> f32 { (self.zoom.max(1.).ln() / most_zoom(st, self.lane.x).ln()) as f32 }
-    pub fn zoom_to_step(&mut self, st: &EditorState, k: f32) { self.asked = Some(Ask::ZoomTo(most_zoom(st, self.lane.x).powf(k as f64))); }
+    pub fn zoom_step(&self, st: &EditorState) -> f32 { (self.zoom.max(1.).ln() / most_zoom(st, self.lane.w).ln()) as f32 }
+    pub fn zoom_to_step(&mut self, st: &EditorState, k: f32) { self.asked = Some(Ask::ZoomTo(most_zoom(st, self.lane.w).powf(k as f64))); }
+    /// A row's top under the ruler, scrolled. The clip's own row never leaves: it waits at the edge the others go past.
+    fn top(&self, row: usize, view: f32) -> f32 {
+        let r = &self.rows.all[row];
+        if row == self.rows.video { (r.y - self.down).clamp(0., (view - r.h).max(0.)) } else { r.y - self.down }
+    }
+    /// How tall Simple's timeline wants to be.
+    pub fn simple_height(&self) -> f32 { self.rows.simple_height() }
+    /// Ctrl and the wheel: the time under the pointer stays under it.
+    pub(super) fn zoom_at(&mut self, x: f32, notches: f32, most: f64) {
+        let at = scale(self, self.lane.w).inside(x);
+        self.zoom = lim(self.zoom.max(1.) * 1.25f64.powf(notches as f64), 1., most);
+        self.scroll = PAD as f64 + at * scale(self, self.lane.w).per_second - x as f64;
+    }
+    /// Where an item's bar, or a part, stands in the window.
+    #[cfg(test)]
+    pub(super) fn place(&self, of: Result<Id, usize>) -> Rect {
+        let s = scale(self, self.lane.w);
+        let (row, a, b) = match of {
+            Ok(id) => self.rows.all.iter().enumerate().find_map(|(n, r)| r.bars.iter().find(|b| b.id == id || b.set.contains(&id)).map(|b| (n, b.a, b.b))).unwrap(),
+            Err(i) => (self.rows.video, self.rows.starts[i], self.rows.starts[i + 1]),
+        };
+        rect(self.lane.x + s.x(a), self.lane.y + RULER + self.top(row, self.lane.h - RULER) + 3., s.x(b) - s.x(a), self.rows.all[row].h - 6.)
+    }
+    #[cfg(test)]
+    pub(super) fn ruler_at(&self, t: f64) -> Vec2 { vec2(self.lane.x + scale(self, self.lane.w).x(t), self.lane.y + RULER - 3.) }
     /// Something is being dragged on it.
     pub fn busy(&self) -> bool { self.grab.is_some() }
 }
@@ -83,7 +113,8 @@ pub fn show(ui: &mut Ui, st: &mut EditorState) {
     tl.tick += 1;
     let simple = st.memory.mode == Mode::Simple;
     let p = st.p();
-    let view = (tl.lane.y - RULER).max(0.);
+    let view = (tl.lane.h - RULER).max(0.);
+    if tl.chosen.len() != st.chosen.items.len() || st.chosen.items.iter().any(|i| !tl.chosen.contains(i)) { tl.chosen = st.chosen.items.iter().copied().collect(); }
     if !matches!(tl.grab, Some(Grab::Bars { .. } | Grab::Edge { .. } | Grab::Track { .. })) { tl.rows.make(&p, st.history.version, simple, tl.open, view); }
     tl.down = tl.down.clamp(0., (tl.rows.height - view).max(0.));
     ui.row(lay().fill(), |ui| {
@@ -106,23 +137,28 @@ fn heads(ui: &mut Ui, st: &mut EditorState, tl: &mut State) {
         let r = ui.canvas(lay().grow().wide(), Sense::DRAG | Sense::MOVE | Sense::WHEEL, |q, r| {
             let size = q.size();
             q.fill(q.flip(rect(size.x - 1., -RULER, 1., size.y + RULER)), 0., line);
-            q.clip(q.rect(), 0., |q| for (n, row) in tl.rows.all.iter().enumerate() {
-                let y = row.y - tl.down;
+            // The video's row last: it lies over the ones that go past it.
+            let order = (0..tl.rows.all.len()).filter(|n| *n != tl.rows.video).chain([tl.rows.video]);
+            q.clip(q.rect(), 0., |q| for n in order {
+                let row = &tl.rows.all[n];
+                let y = tl.top(n, size.y);
                 if y + row.h < 0. || y > size.y { continue; }
+                if n == tl.rows.video { let c = q.theme().panel_solid; q.fill(rect(0., y - 1., size.x - 1., row.h + 1.), 0., c); }
                 let over = r.hovered && r.local().y >= y && r.local().y < y + row.h;
                 if let Some(f) = head(q, st, tl, &p, n, rect(0., y, size.x - 1., row.h), over, r) { field = Some(f); }
             });
         });
-        if let Some(at) = field && let Some((id, mut name)) = tl.naming.take() {
-            // The name typed in place, over the one it had.
-            let mut open = true;
+        if let Some(at) = field && let Some((id, mut name, begun)) = tl.naming.take() {
+            // The name typed in place, over the one it had: Enter or a press elsewhere keeps it, Esc does not.
+            let (mut done, mut had) = (false, begun);
             ui.col(lay().float(kairos_uikit::Align::Start, kairos_uikit::Align::Start).shift(at.x, RULER + at.y).size(at.w, at.h), |ui| {
                 let f = TextField::new(&mut name).size(13.).max(40).show(ui);
-                if !f.focused && st.timeline.tick == 0 { ui.focus(f.id); st.timeline.tick = 1; } else if !f.focused || f.entered { open = false; }
+                if f.focused { had = true; } else if !begun { ui.focus(f.id); ui.repaint(); }
+                done = f.entered || begun && !f.focused;
             });
-            if open { tl.naming = Some((id, name)); } else {
+            if ui.take_key(vk::ESCAPE, Mods::NONE) {} else if !done { tl.naming = Some((id, name, had)); } else {
                 let name = name.trim().to_string();
-                st.edit(|p| p.with_track(id, |t| t.name = (!name.is_empty()).then_some(name)));
+                if p.track(id).is_some_and(|t| names::track(&p, t) != name) { st.edit(|p| p.with_track(id, |t| t.name = (!name.is_empty()).then_some(name))); }
             }
         }
         head_pressed(ui, st, tl, &r);
@@ -136,7 +172,7 @@ fn head(q: &mut Painter, st: &EditorState, tl: &State, p: &Project, n: usize, b:
     let mid = b.y + b.h / 2.;
     let at = |q: &Painter, x: f32, w: f32, h: f32| q.flip(rect(x, mid - h / 2., w, h));
     let chosen = match row.kind {
-        RowKind::Track(..) => !row.bars.is_empty() && !st.chosen.items.is_empty() && row.bars.iter().all(|b| st.chosen.items.contains(&b.id)),
+        RowKind::Track(..) => !row.bars.is_empty() && tl.chosen.len() >= row.bars.len() && row.bars.iter().all(|b| tl.chosen.contains(&b.id)),
         RowKind::Video => !st.chosen.parts.is_empty() && st.chosen.parts.len() == p.parts.len(),
         RowKind::Own(k) => st.chosen.track == Some((k, None)),
         RowKind::Chips => false,
@@ -159,7 +195,7 @@ fn head(q: &mut Painter, st: &EditorState, tl: &State, p: &Project, n: usize, b:
     let (track, mute) = match row.kind { RowKind::Track(id, _) => (p.track(id), None), RowKind::Own(k) => (None, Some(p.sound.levels.muted[k])), _ => (None, None) };
     let dim = track.is_some_and(|t| t.hidden || t.locked || t.muted) || mute == Some(true);
     let room = at(q, 65. + indent, b.w - 65. - indent - if track.is_some() { 2. * SWITCH + 12. } else if mute.is_some() { SWITCH + 12. } else { 10. }, b.h);
-    let naming = matches!((&tl.naming, row.kind), (Some((id, _)), RowKind::Track(x, _)) if *id == x);
+    let naming = matches!((&tl.naming, row.kind), (Some((id, ..)), RowKind::Track(x, _)) if *id == x);
     if !naming { q.text(room, Text::new(name).size(13.).color(if dim { t.text2 } else { t.text })); }
     let mut switch = |k: usize, icon: &str, set: bool| {
         let s = at(q, b.w - 6. - SWITCH * (k + 1) as f32, SWITCH, SWITCH);
@@ -181,7 +217,9 @@ fn head_pressed(ui: &mut Ui, st: &mut EditorState, tl: &mut State, r: &Response)
     let p = st.p();
     let l = r.local();
     let x = if ui.rtl() { r.rect.w - l.x } else { l.x };
-    let row = tl.rows.at(l.y + tl.down);
+    let v = tl.rows.video;
+    let vt = tl.top(v, r.rect.h);
+    let row = if l.y >= vt && l.y < vt + tl.rows.all[v].h { Some(v) } else { tl.rows.at(l.y + tl.down) };
     if r.wheel.y != 0. { tl.down -= r.wheel.y * 48.; ui.repaint(); }
     let on = |k: usize| { let a = r.rect.w - 7. - SWITCH * (k + 1) as f32; x >= a && x < a + SWITCH };
     if r.hovered && let Some(n) = row {
@@ -205,7 +243,11 @@ fn head_pressed(ui: &mut Ui, st: &mut EditorState, tl: &mut State, r: &Response)
                 st.choose_items(items);
                 if family != Family::Sound { tl.grab = Some(Grab::Track { id, from: n, to: n }); }
             }
-            RowKind::Video if x < 42. && own_tracks(&p) > 0 => tl.open = !tl.open,
+            RowKind::Video if x < 42. && own_tracks(&p) > 0 => {
+                tl.open = !tl.open;
+                // Its tracks open under it: they come into sight.
+                if tl.open { tl.down = tl.rows.all[tl.rows.video].y; }
+            }
             RowKind::Video => st.choose_all_parts(),
             RowKind::Own(k) if on(0) => st.edit(|p| { let mut p = p.clone(); p.sound.levels.muted[k] = !p.sound.levels.muted[k]; p }),
             RowKind::Own(k) => st.choose_track(k, None),
@@ -214,9 +256,8 @@ fn head_pressed(ui: &mut Ui, st: &mut EditorState, tl: &mut State, r: &Response)
         ui.repaint();
     }
     if r.double_clicked && let Some(n) = row && let RowKind::Track(id, _) = tl.rows.all[n].kind && !on(0) && !on(1) {
-        tl.naming = p.track(id).map(|t| (id, names::track(&p, t)));
+        tl.naming = p.track(id).map(|t| (id, names::track(&p, t), false));
         tl.grab = None;
-        st.timeline.tick = 0; // the field takes the keyboard once
         ui.repaint();
     }
     if let Some(Grab::Track { id, from, to }) = &mut tl.grab {
@@ -233,11 +274,10 @@ fn head_pressed(ui: &mut Ui, st: &mut EditorState, tl: &mut State, r: &Response)
 
 struct Lane<'a> { st: &'a mut EditorState, tl: &'a mut State, p: Arc<Project>, s: Scale, size: Vec2, simple: bool }
 
-fn scale(tl: &State, p: &Project, wide: f32) -> Scale {
+fn scale(tl: &State, wide: f32) -> Scale {
     let total = tl.rows.total().max(1e-3);
     let fit = (wide as f64 - 2. * PAD as f64).max(1.) / total;
     let per_second = if let Some(Grab::PartEdge { scale, .. }) = &tl.grab { *scale } else { fit * tl.zoom.max(1.) };
-    let _ = p;
     let mut s = Scale { per_second, scroll: tl.scroll, wide, total };
     s.scroll = lim(s.scroll, 0., s.most());
     s
@@ -248,28 +288,29 @@ fn lanes(ui: &mut Ui, st: &mut EditorState, tl: &mut State) {
     let id = ui.id();
     let r = ui.respond(id, Sense::DRAG | Sense::MOVE | Sense::WHEEL | Sense::FILES | Sense::DROP);
     let size = r.rect.size();
-    if size != tl.lane && size.x > 0. { tl.lane = size; ui.repaint(); }
+    if r.rect != tl.lane && size.x > 0. { if size != tl.lane.size() { ui.repaint(); } tl.lane = r.rect; }
     if size.x > 0. && tl.rows.total() > 0. {
         asked(st, tl, size.x);
         wheel(ui, st, tl, &r);
         let p = st.p();
-        let s = scale(tl, &p, size.x);
+        let s = scale(tl, size.x);
         tl.scroll = s.scroll;
         let mut l = Lane { st, tl, p, s, size, simple };
         l.pressed(ui, &r);
         l.dragged(ui, &r);
         l.dropped(ui, &r);
         l.p = l.st.p();
+        l.tl.chosen = l.st.chosen.items.iter().copied().collect();
         if !matches!(l.tl.grab, Some(Grab::Bars { .. } | Grab::Edge { .. } | Grab::Track { .. })) { l.tl.rows.make(&l.p, l.st.history.version, simple, l.tl.open, (size.y - RULER).max(0.)); }
         if l.st.playing && l.tl.grab.is_none() { follow(l.st, l.tl, size.x); }
-        l.s = scale(l.tl, &l.p, size.x);
+        l.s = scale(l.tl, size.x);
         if r.hovered && !r.down { let c = l.cursor(r.local()); wish(c); } else if r.down { wish(l.held()); }
     }
-    let carried = ui.drag_over::<Carry>(&r) || ui.files_over(&r);
+    let carried = ui.drag_over::<Drag>(&r) || ui.files_over(&r);
     ui.canvas_id(id, lay().grow().tall(), Sense::DRAG | Sense::MOVE | Sense::WHEEL | Sense::FILES | Sense::DROP, |q, r| {
         if st.history.now().output() <= 0. { return; }
         let p = st.p();
-        let s = scale(tl, &p, q.size().x);
+        let s = scale(tl, q.size().x);
         let mut l = Lane { size: q.size(), st, tl, p, s, simple };
         l.paint(q, r, carried);
     });
@@ -279,15 +320,14 @@ fn lanes(ui: &mut Ui, st: &mut EditorState, tl: &mut State) {
 /// What the toolbar and the keys asked for.
 fn asked(st: &EditorState, tl: &mut State, wide: f32) {
     let Some(a) = tl.asked.take() else { return };
-    let p = st.p();
-    let before = scale(tl, &p, wide);
+    let before = scale(tl, wide);
     let zoom = |tl: &mut State, to: f64| {
         // Round the playhead when it shows, else round the middle.
         let x = before.x(st.playhead);
         let x = if (0. ..=wide).contains(&x) { x } else { wide / 2. };
         let at = before.t(x);
         tl.zoom = lim(to, 1., most_zoom(st, wide));
-        let now = scale(tl, &p, wide);
+        let now = scale(tl, wide);
         tl.scroll = PAD as f64 + at * now.per_second - x as f64;
     };
     match a {
@@ -298,22 +338,16 @@ fn asked(st: &EditorState, tl: &mut State, wide: f32) {
     }
 }
 fn follow(st: &EditorState, tl: &mut State, wide: f32) {
-    let s = scale(tl, st.history.now(), wide);
+    let s = scale(tl, wide);
     let x = s.x(st.playhead);
     if x > wide - 8. { tl.scroll = s.scroll + x as f64 - wide as f64 * 0.1; } else if x < 0. { tl.scroll = s.scroll + x as f64 - wide as f64 * 0.1; }
 }
 fn wheel(ui: &mut Ui, st: &EditorState, tl: &mut State, r: &Response) {
     if r.wheel == Vec2::ZERO { return; }
-    let p = st.p();
-    let s = scale(tl, &p, r.rect.w);
+    let s = scale(tl, r.rect.w);
     let tall = tl.rows.height > r.rect.h - RULER + 0.5;
     if ui.mods().ctrl {
-        // The time under the pointer stays under it.
-        let x = r.local().x;
-        let at = s.inside(x);
-        tl.zoom = lim(tl.zoom.max(1.) * 1.25f64.powf(r.wheel.y as f64), 1., most_zoom(st, r.rect.w));
-        let now = scale(tl, &p, r.rect.w);
-        tl.scroll = PAD as f64 + at * now.per_second - x as f64;
+        tl.zoom_at(r.local().x, r.wheel.y, most_zoom(st, r.rect.w));
     } else if r.wheel.x != 0. { tl.scroll = s.scroll - r.wheel.x as f64 * 60.; }
     else if tall && r.local().y > RULER { tl.down -= r.wheel.y * 48.; }
     else { tl.scroll = s.scroll - r.wheel.y as f64 * 60.; }
@@ -323,10 +357,11 @@ fn wheel(ui: &mut Ui, st: &EditorState, tl: &mut State, r: &Response) {
 
 impl Lane<'_> {
     /// A row's top in the box. Simple's parts stay under the ruler while its chips scroll.
-    fn top(&self, row: usize) -> f32 { let r = &self.tl.rows.all[row]; RULER + r.y - if self.simple && row == self.tl.rows.video { 0. } else { self.tl.down } }
+    fn top(&self, row: usize) -> f32 { RULER + self.tl.top(row, self.size.y - RULER) }
     fn row(&self, y: f32) -> Option<usize> {
         if y < RULER { return None; }
-        if self.simple && y < RULER + self.tl.rows.all[self.tl.rows.video].h { return Some(self.tl.rows.video); }
+        let v = self.tl.rows.video;
+        if y >= self.top(v) && y < self.top(v) + self.tl.rows.all[v].h { return Some(v); }
         self.tl.rows.at(y - RULER + self.tl.down)
     }
     fn part_box(&self, i: usize) -> Rect {
@@ -346,7 +381,7 @@ impl Lane<'_> {
         }
         next.item(b.id).and_then(|i| next.bar_on(i, &self.tl.rows.starts)).unwrap_or((b.a, b.b))
     }
-    fn is_chosen(&self, b: &Bar) -> bool { if b.set.len() > 1 { b.set.iter().all(|i| self.st.chosen.items.contains(i)) } else { self.st.chosen.items.contains(&b.id) } }
+    fn is_chosen(&self, b: &Bar) -> bool { if b.set.len() > 1 { b.set.iter().all(|i| self.tl.chosen.contains(i)) } else { self.tl.chosen.contains(&b.id) } }
     fn along_bar(&self) -> Option<Rect> {
         let most = self.s.most();
         if most <= 0.5 { return None; }
@@ -392,7 +427,7 @@ impl Lane<'_> {
         if row == self.tl.rows.video {
             let time = self.s.t(at.x);
             let Some(i) = self.tl.rows.part_at(lim(time, 0., self.s.total)) else { return Spot::Nothing };
-            if near(at.x, 0.) || self.s.x(self.s.total) + 4. < at.x || at.x < PAD - 4. - self.s.scroll as f32 { return Spot::Nothing; }
+            if at.x > self.s.x(self.s.total) + 4. || at.x < self.s.x(0.) - 4. { return Spot::Nothing; }
             for cut in [i.checked_sub(1), (i + 1 < self.tl.rows.parts()).then_some(i)].into_iter().flatten() {
                 let shows = self.p.parts[cut].transition != Transition::None || self.st.tool == Tool::Transitions;
                 if shows && near(self.s.x(self.tl.rows.starts[cut + 1]), 10.) { return Spot::Cut(cut); }
@@ -456,7 +491,7 @@ impl Lane<'_> {
         let m = ui.mods();
         let (ctrl, shift) = (m.ctrl, m.shift);
         let time = self.s.inside(at.x);
-        self.st.typing = None;
+        super::text_edit::stop(self.st);
         if let Some(b) = self.along_bar() && b.grow(4.).contains(at) { self.tl.grab = Some(Grab::Along { from: self.s.scroll, x: at.x }); return; }
         if let Some(b) = self.down_bar() && b.grow(3.).contains(at) { self.tl.grab = Some(Grab::Down { from: self.tl.down, y: at.y }); return; }
         let spot = self.spot(at);
@@ -473,7 +508,10 @@ impl Lane<'_> {
                 Some(Grab::PartEdge { base, part: i, start, at: time, scale: self.s.per_second })
             }
             Spot::Part(i) | Spot::PartEdge(i, _) => {
-                if shift { self.st.choose_part_range(i); None } else {
+                if shift { self.st.choose_part_range(i); None }
+                // One chosen already is carried to another place among them.
+                else if !ctrl && self.st.chosen.parts == [i] && self.tl.rows.parts() > 1 && at.y > RULER { self.st.seek(time); Some(Grab::Part { part: i, to: i }) }
+                else {
                     self.st.choose_part(i, ctrl);
                     if ctrl { None } else { Some(self.seek(time)) }
                 }
@@ -676,7 +714,7 @@ impl Lane<'_> {
 
     fn dropped(&mut self, ui: &mut Ui, r: &Response) {
         let time = self.s.inside(r.local().x);
-        if let Some(c) = ui.dropped::<Carry>(r) { self.st.put(c, time); }
+        if let Some(c) = ui.dropped::<Drag>(r) { library::drop(self.st, c, time, None); }
         if let Some(f) = ui.files_dropped(r) {
             // On the video's row, or in Simple, a video joins the clip; over it, it lies on the picture.
             let over = !self.simple && self.row(r.local().y).is_some_and(|n| n < self.tl.rows.video);
@@ -695,16 +733,18 @@ impl Lane<'_> {
         q.clip(rect(0., RULER, w, (h - RULER).max(0.)), 0., |q| {
             if !self.simple { for n in 0..self.tl.rows.all.len() { let y = self.top(n) + self.tl.rows.all[n].h - 1.; if y > RULER && y < h { q.fill(rect(0., y, w, 1.), 0., t.stroke.fade(0.55)); } } }
             if let Some(Grab::Bars { land, row, .. }) = &self.tl.grab { self.landing(q, *land, *row); }
-            for i in self.tl.rows.parts_shown(from, to) { self.part(q, i); }
-            self.cuts(q, from, to);
-            let rest = RULER + if self.simple { self.tl.rows.all[video].h } else { 0. };
-            q.clip(rect(0., rest, w, (h - rest).max(0.)), 0., |q| for n in 0..self.tl.rows.all.len() {
+            for n in 0..self.tl.rows.all.len() {
                 let (y, rh) = (self.top(n), self.tl.rows.all[n].h);
-                if n == video || y + rh < rest || y > h { continue; }
+                if n == video || y + rh < RULER || y > h { continue; }
                 if let RowKind::Own(k) = self.tl.rows.all[n].kind { self.own(q, n, k, from, to); continue; }
                 self.bars(q, n, from, to);
-            });
+            }
             self.extras(q);
+            let (y, rh) = (self.top(video), self.tl.rows.all[video].h);
+            q.fill(rect(0., y - 1., w, rh + 1.), 0., t.panel_solid);
+            if !self.simple { for y in [y - 1., y + rh - 1.] { q.fill(rect(0., y, w, 1.), 0., t.stroke.fade(0.55)); } }
+            for i in self.tl.rows.parts_shown(from, to) { self.part(q, i); }
+            self.cuts(q, from, to);
             if carried && r.over { let x = self.s.x(self.s.inside(r.local().x)); q.fill(rect(x - 1., RULER, 2., h - RULER), 1., t.accent_text); q.circle(vec2(x, RULER + 5.), 5., t.accent); }
             if let Some(b) = self.tl.boxed { let b = rect((b.x as f64 - self.s.scroll) as f32, b.y - self.tl.down, b.w, b.h); q.fill(b, 4., t.accent.fade(0.14)); q.stroke(b, 4., 1., t.accent_text); }
         });
@@ -981,7 +1021,7 @@ impl Lane<'_> {
         let pic = match &item.what { What::Image(i) => Some((i.file.clone(), 0.)), What::Video(v) => Some((v.file.clone(), v.from)), _ => None };
         if let Some((f, at)) = pic && r.w > 44. {
             let s = rect(left - 2., r.y + 2., r.h - 4., r.h - 4.);
-            if let Some(i) = self.st.pictures.frame(&f, at, 64, false) { q.image(&i, s.fit(i.aspect(), false), 3., 1.); } else { q.icon(names::icon(&item), s.shrink(4.), c); }
+            if let Some(i) = self.st.pictures.frame(&f, at, 64, false) { if f.starts_with("kairos:") { q.image(&i, s.fit(i.aspect(), false), 0., 1.); } else { q.covered(&i, s, 4., 1.); } } else { q.icon(names::icon(&item), s.shrink(4.), c); }
             left = s.right() + 6.;
         } else if r.w >= 20. { q.icon(names::icon(&item), rect(left, r.center().y - 6.5, 13., 13.), c); left += 18.; }
         let name = if set { t_("editor.layer.captions") } else { names::item(&item) };
@@ -1094,5 +1134,31 @@ fn menu(ui: &mut Ui, st: &mut EditorState, tl: &mut State, r: &Response) {
         }
     });
 }
-#[allow(unused)]
-const _: (Mods, u16) = (Mods::NONE, vk::ESCAPE);
+
+// ---------------------------------------------------------------- a picture's layers
+
+/// A screenshot has no time: what lies on it in one list, the top first.
+pub fn layers(ui: &mut Ui, st: &mut EditorState) {
+    let p = st.p();
+    let quiet = ui.theme.text2;
+    ui.row(lay().h(44.).pad_xy(14., 0.).gap(7.), |ui| { ui.icon("stack", 14., quiet); ui.text(Text::new(t("editor.layers")).size(11.).semi().muted()); });
+    let mut all: Vec<Arc<Item>> = vec![];
+    for tr in &p.tracks { all.extend(p.items.iter().filter(|i| i.track == tr.id).rev().cloned()); }
+    ui.scroll(lay().grow().pad_xy(6., 0.).gap(2.), |ui| for i in &all {
+        ui.key(i.id, |ui| {
+            let (lit, over, ink, line) = (ui.theme.accent_soft, ui.theme.hover_fill, ui.theme.text, names::color(i));
+            let on = st.chosen.items.contains(&i.id);
+            let Some(track) = p.track(i.track).cloned() else { return };
+            let mut did = 0;
+            let r = ui.sensed_row(lay().h(34.).pads(8., 0., 2., 0.).gap(7.).radius(9.), Sense::DRAG | Sense::FOCUS, |ui, r| {
+                ui.under(|q| { let b = q.rect(); if on || r.hovered { q.fill(b, 9., if on { lit } else { over }); } });
+                ui.icon(names::icon(i), 14., line);
+                ui.text_in(Text::new(names::item(i)).size(13.).color(if track.hidden { quiet } else { ink }), lay().grow());
+                if ui.icon_toggle(if track.hidden { "eye-slash" } else { "eye" }, &t("editor.track.eye"), 26., track.hidden).clicked { did = 1; }
+                if ui.icon_toggle(if track.locked { "lock" } else { "lock-open" }, &t("editor.track.lock"), 26., track.locked).clicked { did = 2; }
+            });
+            match did { 1 => st.edit(|p| p.with_track(track.id, |t| t.hidden = !t.hidden)), 2 => st.edit(|p| p.with_track(track.id, |t| t.locked = !t.locked)), _ => {} }
+            if r.clicked && !track.locked { let add = ui.mods().ctrl || ui.mods().shift; st.choose(i.id, add); }
+        });
+    });
+}

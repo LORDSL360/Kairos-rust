@@ -3,6 +3,7 @@
 use crate::capture::PointerImage;
 use kairos_core::settings::CameraKey;
 use kairos_media::Gpu;
+use std::cell::RefCell;
 use std::sync::{Arc, OnceLock};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct3D::*;
@@ -48,6 +49,8 @@ struct Constants { place: [f32; 4], from: [f32; 4], how: [f32; 4], key: [f32; 4]
 pub struct Painter {
     gpu: Arc<Gpu>, size: (u32, u32), hdr: bool, white: f32, vs: ID3D11VertexShader, ps: [ID3D11PixelShader; 5], constants: ID3D11Buffer, blend: ID3D11BlendState, sampler: ID3D11SamplerState,
     raster: ID3D11RasterizerState, less: ID3D11BlendState, more: ID3D11BlendState, pointer: Option<(u32, ID3D11ShaderResourceView, u32, u32)>,
+    /// The pictures' planes as targets; a view keeps its texture, so an address stays one texture's.
+    targets: RefCell<Vec<((usize, u32), ID3D11RenderTargetView)>>,
 }
 impl Painter {
     /// For video pictures of this size; `hdr`: P010 in BT.2020 PQ, else NV12 in BT.709.
@@ -74,7 +77,7 @@ impl Painter {
             d.CreateSamplerState(&D3D11_SAMPLER_DESC { Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR, AddressU: D3D11_TEXTURE_ADDRESS_CLAMP, AddressV: D3D11_TEXTURE_ADDRESS_CLAMP, AddressW: D3D11_TEXTURE_ADDRESS_CLAMP, MaxLOD: f32::MAX, ..Default::default() }, Some(&mut sampler))?;
             let mut raster = None;
             d.CreateRasterizerState(&D3D11_RASTERIZER_DESC { FillMode: D3D11_FILL_SOLID, CullMode: D3D11_CULL_NONE, ..Default::default() }, Some(&mut raster))?;
-            Ok(Painter { gpu: gpu.clone(), size, hdr, white, vs: some(vs)?, ps: [ps(1)?, ps(2)?, ps(3)?, ps(4)?, ps(5)?], constants: some(constants)?, blend, less, more, sampler: some(sampler)?, raster: some(raster)?, pointer: None })
+            Ok(Painter { gpu: gpu.clone(), size, hdr, white, vs: some(vs)?, ps: [ps(1)?, ps(2)?, ps(3)?, ps(4)?, ps(5)?], constants: some(constants)?, blend, less, more, sampler: some(sampler)?, raster: some(raster)?, pointer: None, targets: RefCell::default() })
         }
     }
     /// `to`: left, top, width, height on the picture; `version` counts the images.
@@ -120,17 +123,25 @@ impl Painter {
         };
         self.run(&c, picture, &[(&self.ps[first], &self.blend, 0), (&self.ps[first + 1], &self.blend, 1)], views)
     }
+    fn target(&self, picture: &ID3D11Texture2D, plane: u32) -> Result<ID3D11RenderTargetView> {
+        /// Two for each texture of a pool.
+        const MOST: usize = 40;
+        let (key, mut all) = ((picture.as_raw() as usize, plane), self.targets.borrow_mut());
+        if let Some(t) = all.iter().find(|t| t.0 == key) { return Ok(t.1.clone()); }
+        let format = match (self.hdr, plane) { (true, 0) => DXGI_FORMAT_R16_UNORM, (true, _) => DXGI_FORMAT_R16G16_UNORM, (false, 0) => DXGI_FORMAT_R8_UNORM, _ => DXGI_FORMAT_R8G8_UNORM };
+        let d = D3D11_RENDER_TARGET_VIEW_DESC { Format: format, ViewDimension: D3D11_RTV_DIMENSION_TEXTURE2D, Anonymous: D3D11_RENDER_TARGET_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_RTV { MipSlice: 0 } } };
+        let mut t = None;
+        unsafe { self.gpu.device.CreateRenderTargetView(picture, Some(&d), Some(&mut t))?; }
+        let t = some(t)?;
+        if all.len() >= MOST { all.remove(0); }
+        all.push((key, t.clone()));
+        Ok(t)
+    }
     /// Draws the constants' place with each pass's shader and blending on its plane: 0 the brightness, 1 the colour.
     fn run(&self, c: &Constants, picture: &ID3D11Texture2D, passes: &[(&ID3D11PixelShader, &ID3D11BlendState, u32)], views: &[Option<ID3D11ShaderResourceView>]) -> Result<()> {
-        let formats = if self.hdr { [DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16G16_UNORM] } else { [DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM] };
         unsafe {
-            let mut targets = vec![];
-            for p in passes {
-                let d = D3D11_RENDER_TARGET_VIEW_DESC { Format: formats[p.2 as usize], ViewDimension: D3D11_RTV_DIMENSION_TEXTURE2D, Anonymous: D3D11_RENDER_TARGET_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_RTV { MipSlice: 0 } } };
-                let mut t = None;
-                self.gpu.device.CreateRenderTargetView(picture, Some(&d), Some(&mut t))?;
-                targets.push(t);
-            }
+            let mut targets: [Option<ID3D11RenderTargetView>; 2] = [None, None];
+            for p in passes { targets[p.2 as usize] = Some(self.target(picture, p.2)?); }
             let x = &self.gpu.context;
             // The encoder's thread uses the same context: the whole drawing goes as one.
             let guard: Option<ID3D11Multithread> = x.cast().ok();
@@ -144,11 +155,12 @@ impl Painter {
             x.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
             if !views.is_empty() { x.PSSetShaderResources(0, Some(views)); }
             x.RSSetState(&self.raster);
-            for (p, target) in passes.iter().zip(targets) {
+            for p in passes {
+                let Some(target) = &targets[p.2 as usize] else { continue };
                 let k = 1.0 + p.2 as f32;
                 x.RSSetViewports(Some(&[D3D11_VIEWPORT { Width: self.size.0 as f32 / k, Height: self.size.1 as f32 / k, MaxDepth: 1.0, ..Default::default() }]));
                 x.OMSetBlendState(p.1, None, u32::MAX);
-                x.OMSetRenderTargets(Some(&[target]), None);
+                x.OMSetRenderTargets(Some(&[Some(target.clone())]), None);
                 x.PSSetShader(p.0, None);
                 x.Draw(4, 0);
             }

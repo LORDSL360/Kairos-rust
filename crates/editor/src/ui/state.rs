@@ -1,18 +1,18 @@
 //! What the open editor knows: the edit and its history, what is chosen, the playhead and the player, and the commands every
 //! button, key and menu calls. The parts of the window (`viewer`, `timeline`, `library`, ...) only draw it and call it.
-use super::pictures::Pictures;
+use super::pictures::{Pictures, Waves};
 use super::{Out, captions, draw, export, inspector, library, text_edit, voice};
 use crate::export::About;
 use crate::files;
 use crate::playback::Player;
-use crate::sound::Waveforms;
 use kairos_core::edit::*;
 use kairos_core::settings::Settings;
 use kairos_core::text::t;
 use kairos_media::Gpu;
 use kairos_uikit::{Toast, Ui, Waker};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -108,11 +108,10 @@ pub struct Memory {
     /// The folder files were last added from, by kind.
     pub folders: HashMap<String, PathBuf>,
     pub recent_colors: Vec<String>,
-    pub export: export::Kept,
 }
 impl Default for Memory {
     fn default() -> Memory {
-        Memory { mode: Mode::Simple, tab: Tab::Media, library: 0., inspector: 0., timeline: 0., snap: true, volume: 1., brush: Brush::default(), folders: HashMap::new(), recent_colors: vec![], export: Default::default() }
+        Memory { mode: Mode::Simple, tab: Tab::Media, library: 0., inspector: 0., timeline: 0., snap: true, volume: 1., brush: Brush::default(), folders: HashMap::new(), recent_colors: vec![] }
     }
 }
 impl Memory {
@@ -198,19 +197,6 @@ pub enum Place {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Pick { Any, Video, Sound, Image }
 
-/// What is dragged out of the library, onto the timeline or the picture.
-#[derive(Clone, Debug)]
-pub enum Carry {
-    /// Any new item and how many seconds it lasts.
-    Item(What, f64),
-    /// Pictures and stickers: the file, its pixels and how much of the frame's width it takes.
-    Image(String, u32, u32, f64),
-    Sound(String, f64),
-    /// Goes on the cut nearest to where it is let go.
-    Transition(Transition),
-    Files(Vec<PathBuf>, Place),
-}
-
 enum Loaded { Video(Source), Sound(String, f64), Image(String, u32, u32) }
 
 pub struct EditorState {
@@ -236,7 +222,7 @@ pub struct EditorState {
     pub player: Option<Player>,
     /// Frames of files and finished stills of the edit, made on a thread of their own.
     pub pictures: Pictures,
-    pub waves: Waveforms,
+    pub waves: Waves,
     pub drafts: Drafts,
     pub outs: Vec<Out>,
     /// A picture of the window with made-up media: nothing is written, read or played.
@@ -249,11 +235,14 @@ pub struct EditorState {
     pub timeline: super::timeline::State, pub viewer: super::viewer::State,
     pub(super) draft: Option<Project>,
     clipboard: Vec<Arc<Item>>,
+    looked_up: RefCell<(u64, Vec<Id>, Vec<Arc<Item>>)>,
+    /// The version whose choice was looked through, and the one that is in a saved file (with its draft's file).
+    tidied: u64, exported: Option<(u64, Option<PathBuf>)>,
     adding: Vec<(Job<Vec<Result<Loaded, String>>>, Place, f64)>,
     picking: Option<(Job<Vec<PathBuf>>, Pick, Place)>,
     toasts: Vec<Toast>,
     /// The version the player has, the one the draft waits for, and when it is written.
-    sent: u64, waiting: u64, due: f64,
+    sent: u64, sent_tool: bool, waiting: u64, due: f64,
     saving: Option<Job<bool>>,
     kept: Memory,
 }
@@ -267,11 +256,11 @@ impl EditorState {
         if let Some(p) = &player { p.set_volume(memory.volume); }
         EditorState {
             clip: clip.into(), about, opened: history.now().clone(), history, chosen: Chosen::default(), playhead: 0., playing: false, tool: Tool::Select, typing: None, tile: None,
-            kept: memory.clone(), memory, settings, waker, pictures: Pictures::new(gpu.clone(), wake.clone()), gpu, player, waves: Waveforms::new(wake), drafts: Drafts::standard(), outs: vec![],
+            kept: memory.clone(), memory, settings, waker, pictures: Pictures::new(gpu.clone(), wake.clone()), gpu, player, waves: Waves::new(wake), drafts: Drafts::standard(), outs: vec![],
             demo: false, show_keys: false, ask_leave: false, ask_reset: false, ask_draft: false, full: false,
             library: Default::default(), inspector: Default::default(), captions: Default::default(), draw: Default::default(), text_edit: Default::default(), export: Default::default(), voice: Default::default(),
             timeline: Default::default(), viewer: Default::default(),
-            draft: None, clipboard: vec![], adding: vec![], picking: None, toasts: vec![], sent: 1, waiting: 1, due: 0., saving: None,
+            draft: None, clipboard: vec![], looked_up: Default::default(), tidied: 0, exported: None, adding: vec![], picking: None, toasts: vec![], sent: 1, sent_tool: false, waiting: 1, due: 0., saving: None,
         }
     }
 
@@ -294,18 +283,29 @@ impl EditorState {
     pub fn settle(&mut self) { self.history.settle(); }
     pub fn undo(&mut self) { if self.history.undo() { self.stepped(); } }
     pub fn redo(&mut self) { if self.history.redo() { self.stepped(); } }
-    fn stepped(&mut self) { self.typing = None; self.tidy_choice(); self.playhead = lim(self.playhead, 0., self.p().output()); }
+    fn stepped(&mut self) { super::text_edit::stop(self); self.tidy_choice(); self.playhead = lim(self.playhead, 0., self.p().output()); }
 
     /// The chosen items (or parts) changed, as part of one step per `tag`.
     pub fn change_items(&mut self, tag: &str, f: impl Fn(&mut Item)) {
         let ids = self.chosen.items.clone();
-        self.amend(tag, |p| ids.iter().fold(p.clone(), |p, id| if p.item(*id).is_some_and(|i| p.is_locked(i)) { p } else { p.changed(*id, &f) }));
+        let mine: HashSet<Id> = ids.into_iter().collect();
+        self.amend(tag, |p| { let mut n = p.clone(); for i in n.items.iter_mut().filter(|i| mine.contains(&i.id) && !p.is_locked(i)) { f(Arc::make_mut(i)); } n });
     }
     pub fn change_parts(&mut self, tag: &str, f: impl Fn(&mut Part)) { let parts = self.chosen.parts.clone(); self.amend(tag, |p| p.with_parts(&parts, f)); }
 
     // ------------------------------------------------------------ what is chosen
 
-    pub fn items(&self) -> Vec<Arc<Item>> { let p = self.history.now(); self.chosen.items.iter().filter_map(|id| p.item(*id).cloned()).collect() }
+    pub fn items(&self) -> Vec<Arc<Item>> {
+        let (p, ids) = (self.history.now(), &self.chosen.items);
+        if ids.len() < 9 { return ids.iter().filter_map(|id| p.item(*id).cloned()).collect(); }
+        // Hundreds of captions chosen, asked for many times a frame: looked up once.
+        let mut had = self.looked_up.borrow_mut();
+        if had.0 != self.history.version || had.1 != *ids {
+            let all: HashMap<Id, &Arc<Item>> = p.items.iter().map(|i| (i.id, i)).collect();
+            *had = (self.history.version, ids.clone(), ids.iter().filter_map(|i| all.get(i).map(|i| (*i).clone())).collect());
+        }
+        had.2.clone()
+    }
     /// The item, when one alone is chosen.
     pub fn one(&self) -> Option<Arc<Item>> { if let [id] = self.chosen.items[..] { self.history.now().item(id).cloned() } else { None } }
     /// The first chosen part.
@@ -361,7 +361,11 @@ impl EditorState {
     }
     fn tidy_choice(&mut self) {
         let p = self.history.now().clone();
-        self.chosen.items.retain(|i| p.item(*i).is_some());
+        if self.tidied != self.history.version {
+            self.tidied = self.history.version;
+            let all: HashSet<Id> = p.items.iter().map(|i| i.id).collect();
+            self.chosen.items.retain(|i| all.contains(i));
+        }
         self.chosen.parts.retain(|i| *i < p.parts.len());
         if self.chosen.marker.is_some_and(|m| !p.markers.contains(&m)) { self.chosen.marker = None; }
         if self.chosen.cut.is_some_and(|c| c + 1 >= p.parts.len()) { self.chosen.cut = None; }
@@ -398,7 +402,6 @@ impl EditorState {
     /// A tool for the picture; the same again puts it down.
     pub fn use_tool(&mut self, tool: Tool) {
         if self.tool == tool && tool != Tool::Select { self.tool = Tool::Select; return self.settle(); }
-        if tool == Tool::Crop && !self.is_picture() && self.p().frame.is_some() { return; }
         match tool {
             Tool::Zoom => { self.choose_playing(); self.chosen.items.clear(); }
             Tool::Select | Tool::Chroma => {}
@@ -433,12 +436,18 @@ impl EditorState {
         if let Some(p) = &self.player { p.seek(to); }
     }
     pub fn toggle_play(&mut self) { if self.playing { self.pause() } else { self.play() } }
-    pub fn play(&mut self) { if self.is_picture() { return; } self.typing = None; self.send(); if let Some(p) = &self.player { p.play(); self.playing = p.playing(); } }
+    pub fn play(&mut self) { if self.is_picture() { return; } super::text_edit::stop(self); self.send(); if let Some(p) = &self.player { p.play(); self.playing = p.playing(); } }
     pub fn pause(&mut self) { if let Some(p) = &self.player { p.pause(); self.playing = false; self.playhead = p.time(); } }
     pub fn step(&mut self, pictures: i32) { self.send(); if let Some(p) = &self.player { p.step(pictures); self.playing = false; self.playhead = p.time(); } }
     /// The player gets the newest edit.
     fn send(&mut self) {
-        if self.sent != self.history.version && let Some(p) = &self.player { p.set_project(self.history.now().clone()); self.sent = self.history.version; }
+        // Cropping and drawing a zoom's area need all of the picture.
+        let whole = matches!(self.tool, Tool::Crop | Tool::Zoom);
+        if (self.sent, self.sent_tool) != (self.history.version, whole) && let Some(p) = &self.player {
+            let shown = self.shown();
+            p.set_project(shown);
+            (self.sent, self.sent_tool) = (self.history.version, whole);
+        }
     }
 
     // ------------------------------------------------------------ commands
@@ -464,21 +473,6 @@ impl EditorState {
         if ids.is_empty() { return; }
         self.edit(|_| next);
         self.choose_items(ids);
-    }
-    /// What was carried out of the library, let go at an edit moment (a click in the library: the playhead).
-    pub fn put(&mut self, what: Carry, at: f64) {
-        let p = self.p();
-        let at = lim(at, 0., p.output());
-        match what {
-            Carry::Files(f, place) => self.add_files_at(f, place, at),
-            Carry::Sound(f, s) => { let (next, ids) = p.with_sounds(&[(f, s)], at); if !ids.is_empty() { self.edit(|_| next); self.choose_items(ids); } }
-            Carry::Image(f, w, h, wide) => { self.add(p.new_image(&f, w, h, wide, at)); }
-            Carry::Item(what, seconds) => { let (a, b) = p.new_item_time(at, seconds); self.add(Item::new(a, b, what)); }
-            Carry::Transition(kind) => match p.meetings().into_iter().min_by(|a, b| (a.at - at).abs().total_cmp(&(b.at - at).abs())) {
-                Some(m) => { self.edit(|p| p.with_transition(Some(m.part), kind)); self.choose_cut(m.part); }
-                None => self.say(Toast::new(t("editor.transition.noCuts"))),
-            },
-        }
     }
     /// Files from the PC, read in the background; what cannot be read is told.
     pub fn add_files(&mut self, paths: Vec<PathBuf>, place: Place) { self.add_files_at(paths, place, self.playhead) }
@@ -638,8 +632,16 @@ impl EditorState {
         };
         if now { self.saving = None; work(); } else { self.saving = Some(Job::run(&self.waker, work)); }
     }
-    /// The draft goes: it was saved, or thrown away.
-    pub fn drop_draft(&mut self) { self.saving = None; self.history.mark_saved(); self.drafts.delete(&self.clip); }
+    /// The edit as it is now is in a finished file. Its draft goes when the editor closes: its voice-over is still played from there.
+    pub fn was_exported(&mut self, draft: Option<PathBuf>) { self.saving = None; self.history.mark_saved(); self.exported = Some((self.history.version, draft)); }
+    pub fn is_exported(&self) -> bool { self.exported.as_ref().is_some_and(|e| e.0 == self.history.version) }
+    /// The editor closes: everything is written, or its draft goes when a finished file holds it all.
+    pub fn finish(&mut self) {
+        super::voice::stop(self);
+        super::text_edit::stop(self);
+        self.save_draft(true);
+        if !self.demo && self.is_exported() && let Some((_, Some(f))) = self.exported.take() { self.player = None; Drafts::remove(&f); }
+    }
     /// Goes on with the draft that was found.
     pub fn take_draft(&mut self) {
         let Some(mut d) = self.draft.take() else { return };
@@ -661,6 +663,7 @@ impl EditorState {
         self.pictures = Pictures::new(Some(gpu.clone()), wake.clone());
         self.player = Player::new(&gpu, self.p(), self.viewer.pixels, wake).ok();
         if let Some(p) = &self.player { p.set_volume(self.memory.volume); p.seek(self.playhead); }
+        self.sent = 0;
         self.gpu = Some(gpu);
     }
 }

@@ -4,18 +4,19 @@ mod looks;
 mod media;
 mod sound;
 mod stickers;
-mod texts;
+pub(super) mod texts;
 
 use super::state::{EditorState, Place, Tab, Tool};
 use super::{captions, text_edit};
 use kairos_core::edit::*;
 use kairos_core::text::t;
 use kairos_uikit::*;
+use kairos_uikit::{Id as Name, Image, Rect, Text};
 use std::path::{Path, PathBuf};
 
-pub use looks::{Bench, look_tiles, transition_tiles};
+pub use looks::{cut_at, look_tiles, transition_tiles};
 pub use sound::Hear;
-pub use texts::{font_picture, sample, style_picture};
+pub use texts::{font_picture, style_picture};
 
 /// What a tile of the library is, while it is dragged onto the timeline or the picture.
 #[derive(Clone, Debug, PartialEq)]
@@ -52,7 +53,7 @@ fn rail(ui: &mut Ui, st: &mut EditorState, tabs: &[Tab]) {
     let tall = each.clamp(28.0, if words { 52.0 } else { 44.0 });
     let bg = ui.theme.nav_bg;
     ui.canvas_id(id, lay().w(0.0).tall(), Sense::NONE, |_, _| {});
-    ui.col(lay().w(if words { 66.0 } else { 52.0 }).tall().pads(5.0, 8.0, 5.0, 8.0).gap(2.0).bg(bg), |ui| for &tab in tabs {
+    ui.col(lay().w(if words { 70.0 } else { 52.0 }).tall().pads(4.0, 8.0, 4.0, 8.0).gap(2.0).bg(bg), |ui| for &tab in tabs {
         let on = st.memory.tab == tab;
         let name = tab.name();
         let r = ui.key(tab, |ui| {
@@ -63,7 +64,7 @@ fn rail(ui: &mut Ui, st: &mut EditorState, tabs: &[Tab]) {
                 ui.under(|p| { let b = p.rect(); p.fill(b, 12.0, lit.fade(k)); if k < 1.0 { p.fill(b, 12.0, over.fade(over.a() as f32 / 255.0 * h * (1.0 - k) * 0.6)); } });
                 let c = quiet.mix(ink, h).mix(accent, k);
                 ui.canvas(lay().size(20.0, 20.0), Sense::NONE, |p, _| { let b = p.rect(); p.icon_as(tab.icon(), b, c, on); });
-                if words { ui.text(Text::new(name.as_str()).size(10.5).medium().color(c).center()); }
+                if words { let long = ui.measure(Text::new(name.as_str()).size(10.5).medium()).x > 61.0; ui.text(Text::new(name.as_str()).size(if long { 9.5 } else { 10.5 }).medium().color(c).center()); }
             })
         });
         ui.name(r.id, &name, Role::Choice);

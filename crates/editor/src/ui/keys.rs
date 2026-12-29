@@ -13,15 +13,12 @@ const FINE: f64 = 0.1;
 const STEP: f64 = 1.0;
 const ALT_SHIFT: Mods = Mods { ctrl: false, shift: true, alt: true };
 
-/// A text at the playhead, open for typing.
-pub fn add_text(st: &mut EditorState) { super::text_edit::add(st); }
-
 /// Every shortcut of the window. A field that is typed in keeps its plain keys (`Ui::shortcut`).
 pub fn run(ui: &mut Ui, st: &mut EditorState) {
     let clip = !st.is_picture();
     if ui.shortcut(vk::ESCAPE, Mods::NONE) {
         // One step back each time; it never leaves the editor.
-        if st.full { st.full = false; } else if st.typing.is_some() { st.typing = None; } else if st.tool == Tool::Chroma { st.tool = Tool::Select; } else if st.tile.is_some() { super::simple::close(st); }
+        if st.full { st.full = false; } else if st.typing.is_some() { super::text_edit::stop(st); } else if st.tool == Tool::Chroma { st.tool = Tool::Select; } else if st.tile.is_some() { super::simple::close(st); }
         else if st.tool != Tool::Select { st.use_tool(st.tool); } else { st.clear_choice(); }
     }
     if ui.shortcut(b'Z' as u16, Mods::CTRL) { st.undo(); }
@@ -34,11 +31,11 @@ pub fn run(ui: &mut Ui, st: &mut EditorState) {
     if ui.shortcut(b'X' as u16, Mods::CTRL) && !st.chosen.items.is_empty() { st.copy(); st.delete(false); }
     if ui.shortcut(b'V' as u16, Mods::CTRL) { st.paste(); }
     if ui.shortcut(b'D' as u16, Mods::CTRL) { st.duplicate(); }
-    if ui.shortcut(vk::RETURN, Mods::NONE) && let Some(i) = st.one().filter(|i| i.text().is_some()) { st.typing = Some(i.id); }
+    if ui.shortcut(vk::RETURN, Mods::NONE) && let Some(i) = st.one().filter(|i| i.text().is_some()) { super::text_edit::start(st, i.id); }
     if ui.shortcut(vk::DELETE, Mods::NONE) || ui.shortcut(vk::BACK, Mods::NONE) { if st.can_delete() { st.delete(false); } }
     if ui.shortcut(vk::DELETE, Mods::SHIFT) && st.can_delete() { st.delete(true); }
     if ui.shortcut(b'V' as u16, Mods::NONE) { st.use_tool(Tool::Select); }
-    if ui.shortcut(b'T' as u16, Mods::NONE) { add_text(st); }
+    if ui.shortcut(b'T' as u16, Mods::NONE) { super::text_edit::add(st, None); }
     for (key, tool, tile) in [(b'U', Tool::Shape(ShapeKind::Arrow), Tile::Shapes), (b'P', Tool::Draw, Tile::Draw), (b'B', Tool::Blur, Tile::Blur), (b'C', Tool::Crop, Tile::Crop), (b'Z', Tool::Zoom, Tile::Zoom)] {
         if ui.shortcut(key as u16, Mods::NONE) {
             if tool == Tool::Crop && clip || tool == Tool::Zoom && !clip { continue; }
@@ -88,7 +85,7 @@ pub fn run(ui: &mut Ui, st: &mut EditorState) {
 
 type Group = (&'static str, &'static [(&'static str, &'static [&'static str])]);
 const LEFT: [Group; 3] = [
-    ("keys.play", &[("keys.playPause", &["Space"]), ("keys.move", &["←", "→"]), ("keys.fine", &["Shift", "←", "→"]), ("keys.frame", &[",", "."]), ("keys.jump", &["↑", "↓"]), ("keys.ends", &["Home", "End"]), ("keys.jkl", &["J", "K", "L"]), ("editor.marker.add", &["M"]), ("editor.view.full", &["F"])]),
+    ("keys.play", &[("keys.playPause", &["Space"]), ("keys.move", &["←", "→"]), ("keys.fine", &["Shift", "←", "→"]), ("keys.frame", &[",", "."]), ("keys.jump", &["↑", "↓"]), ("keys.ends", &["Home", "End"]), ("keys.jkl", &["J", "K", "L"]), ("editor.marker.add", &["M"]), ("viewer.fullScreen", &["F"])]),
     ("keys.parts", &[("keys.split", &["S"]), ("keys.splitOr", &["Ctrl", "B"]), ("keys.cutBefore", &["Q"]), ("keys.cutAfter", &["W"]), ("keys.ripple", &["Shift", "Delete"])]),
     ("keys.tools", &[("keys.select", &["V"]), ("keys.textTool", &["T"]), ("keys.shapesTool", &["U"]), ("keys.drawTool", &["P"]), ("keys.blurTool", &["B"]), ("keys.zoomTool", &["Z"])]),
 ];
@@ -104,7 +101,7 @@ pub fn sheet(ui: &mut Ui, st: &mut EditorState) {
     let mut shut = false;
     ui.modal(&mut open, ModalOptions { width: 780., ..Default::default() }, |ui| {
         ui.row(lay().gap(10.), |ui| { ui.text(Text::new(t("editor.shortcuts")).size(17.).semi()); ui.spacer(); shut = ui.icon_button("x", &t("editor.close")).clicked; });
-        ui.scroll(lay().h((ui.size().y - 170.).min(600.)), |ui| ui.row(lay().gap(34.).align(Align::Start), |ui| for side in [&LEFT, &RIGHT] {
+        ui.scroll(lay().h((ui.size().y - 150.).min(740.)), |ui| ui.row(lay().gap(34.).align(Align::Start), |ui| for side in [&LEFT, &RIGHT] {
             ui.col(lay().grow().gap(16.), |ui| for (title, lines) in side.iter() {
                 ui.col(lay().gap(1.), |ui| {
                     ui.text_in(Text::new(t(title)).size(11.).semi().muted(), lay().pads(0., 0., 0., 5.));

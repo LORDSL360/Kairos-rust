@@ -61,3 +61,7 @@ When `from` is before 0, start at 0 with `Sound.from = -from`.
 the decoders' queue and the player are tested with a made-up reader, and `a_real_file_is_right_everywhere` waits for a real Windows:
 `ffmpeg -f lavfi -i "color=black:s=640x360:r=60:d=6,format=yuv420p,geq=lum='40+mod(N,160)':cb=128:cr=128" -c:v libx264 -g 60 -bf 2 -qp 4 grey.mp4`,
 `KAIROS_TEST_CLIP=grey.mp4 cargo test -p kairos-editor -- --ignored`.
+
+## Pictures of the window
+`KAIROS_TEST_OUT=<folder> KAIROS_DEMO=studio-ar,export cargo test -p kairos-editor ui_pictures -- --ignored` draws the window with made-up media
+(`src/ui/demo.rs`; no `KAIROS_DEMO`: all of them). `KAIROS_DEMO_PICTURE=<png>` is the clip's picture.

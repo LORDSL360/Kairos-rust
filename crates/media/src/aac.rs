@@ -80,7 +80,9 @@ fn loudest(packets: &[Vec<u8>], config: &[u8], rate: u32) -> Result<Option<i64>>
         mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0)?;
         mft.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0)?;
         pull()?;
-        Ok(at)
+        // It may have chosen another format on the way: then what was read is none.
+        let t = mft.GetOutputCurrentType(0)?;
+        Ok(at.filter(|_| t.GetGUID(&MF_MT_SUBTYPE).is_ok_and(|g| g == MFAudioFormat_PCM) && t.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS) == Ok(2)))
     }
 }
 /// Windows's encoder for these numbers, ready; whether it brings its own samples, and else the room they need.

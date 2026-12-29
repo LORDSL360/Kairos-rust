@@ -240,7 +240,7 @@ impl Meter {
             if GetProcessMemoryInfo(p, &mut m as *mut _ as _, m.cb).is_ok() && m.PrivateWorkingSetSize > 0 { l.memory = m.PrivateWorkingSetSize as u64; } else {
                 // Before Windows 10 22H2 it does not tell the private part.
                 m.cb = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
-                if GetProcessMemoryInfo(p, &mut m as *mut _ as _, m.cb).is_ok() { l.memory = (m.WorkingSetSize as u64).min(m.PrivateUsage as u64); }
+                if GetProcessMemoryInfo(p, &mut m as *mut _ as _, m.cb).is_ok() { l.memory = if m.PrivateUsage > 0 { m.WorkingSetSize.min(m.PrivateUsage) } else { m.WorkingSetSize } as u64; }
             }
             let _ = CloseHandle(p);
         }

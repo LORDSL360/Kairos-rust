@@ -5,8 +5,10 @@ use kairos_core::{info, text};
 use kairos_gaming::trophies::{Card, Theme, Tier};
 use kairos_media::images::{self, Animation};
 use kairos_media::Image;
+use std::cell::Cell;
+use std::path::PathBuf;
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -24,18 +26,20 @@ struct Slot(Mutex<isize>);
 static SAVE: Slot = Slot(Mutex::new(0));
 static TROPHY: Slot = Slot(Mutex::new(0));
 
-pub fn show(title: &str, detail: &str, icon: Icon) {
+pub fn show(title: &str, detail: &str, icon: Icon) { show_file(title, detail, icon, None); }
+/// `file`: a click on the card opens it; without one the pointer goes through the card.
+pub fn show_file(title: &str, detail: &str, icon: Icon, file: Option<PathBuf>) {
     let (title, detail) = (title.to_string(), detail.to_string());
     let hold = if icon == Icon::Tip { 7.0 } else if detail.len() > 90 { 4.0 } else { 2.2 };
     info!("toast: {title}{}{detail}", if detail.is_empty() { "" } else { " | " });
-    begin(&SAVE, true, move |c| {
+    begin(&SAVE, true, file.is_some(), move |c| {
         let picture = paint(&title, &detail, icon, text::rtl(), c.scale);
         let margin = (16.0 * c.scale) as i32;
         let (x, y) = (c.work.right - picture.w - margin, c.work.top + margin);
         let slide = 14.0 * c.scale;
         let Some(mut film) = Shown::new(picture.w, picture.h) else { return };
         film.dib.pixels().copy_from_slice(&picture.px);
-        c.play(hold + 0.53, |t, first| {
+        let clicked = c.play(hold + 0.53, |t, first| {
             let k = if t < 0.18 { 1.0 - (1.0 - t / 0.18).powi(3) } else if t < 0.18 + hold { 1.0 } else { let k = (t - 0.18 - hold) / 0.35; 1.0 - k * k * k };
             film.at = (x + if t < 0.18 { ((1.0 - k) * slide) as i32 } else { 0 }, y);
             film.alpha = (k.clamp(0.0, 1.0) * 255.0) as u8;
@@ -43,10 +47,11 @@ pub fn show(title: &str, detail: &str, icon: Icon) {
             // Nothing moves while it stands: the thread sleeps through it.
             if (0.18..0.18 + hold).contains(&t) { 0.18 + hold - t } else { 0.015 }
         });
+        if clicked && let Some(f) = &file { crate::app::open_window(&["--play", &f.to_string_lossy()]); }
     });
 }
 
-fn begin(slot: &'static Slot, hidden: bool, run: impl FnOnce(&Stage) + Send + 'static) {
+fn begin(slot: &'static Slot, hidden: bool, takes_clicks: bool, run: impl FnOnce(&Stage) + Send + 'static) {
     let stop = unsafe { CreateEventW(None, true, false, None) }.unwrap_or_default();
     let mine = stop.0 as isize;
     {
@@ -56,7 +61,7 @@ fn begin(slot: &'static Slot, hidden: bool, run: impl FnOnce(&Stage) + Send + 's
     }
     let done = std::thread::Builder::new().name("Card".into()).stack_size(256 << 10).spawn(move || {
         kairos_win::com(true);
-        if let Some(stage) = Stage::new(HANDLE(mine as _), hidden) { run(&stage); }
+        if let Some(stage) = Stage::new(HANDLE(mine as _), hidden, takes_clicks) { run(&stage); }
         unsafe { windows::Win32::System::Com::CoUninitialize(); }
         let mut s = slot.0.lock().unwrap_or_else(|e| e.into_inner());
         if *s == mine { *s = 0; }
@@ -65,12 +70,28 @@ fn begin(slot: &'static Slot, hidden: bool, run: impl FnOnce(&Stage) + Send + 's
     if done.is_err() { *slot.0.lock().unwrap_or_else(|e| e.into_inner()) = 0; }
 }
 
+thread_local! {
+    /// What the pointer did on this thread's card since it was last asked.
+    static OVER: Cell<bool> = const { Cell::new(false) };
+    static CLICKED: Cell<bool> = const { Cell::new(false) };
+}
 struct Stage { window: HWND, stop: HANDLE, whole: RECT, work: RECT, scale: f32 }
 impl Drop for Stage { fn drop(&mut self) { unsafe { let _ = DestroyWindow(self.window); } } }
 impl Stage {
     /// None: the PC is in presentation mode, or no window can be made.
-    fn new(stop: HANDLE, hidden: bool) -> Option<Stage> {
-        unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT { if m == WM_MOUSEACTIVATE { return LRESULT(3); } unsafe { DefWindowProcW(h, m, w, l) } }
+    fn new(stop: HANDLE, hidden: bool, takes_clicks: bool) -> Option<Stage> {
+        unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+            const NO_ACTIVATE: LRESULT = LRESULT(3);
+            match m {
+                WM_MOUSEACTIVATE => return NO_ACTIVATE,
+                // Only a card that takes clicks hears of the pointer at all.
+                WM_SETCURSOR => { unsafe { SetCursor(LoadCursorW(None, IDC_HAND).ok()); } return LRESULT(1); }
+                WM_MOUSEMOVE => OVER.set(true),
+                WM_LBUTTONUP => CLICKED.set(true),
+                _ => return unsafe { DefWindowProcW(h, m, w, l) },
+            }
+            LRESULT(0)
+        }
         unsafe {
             if SHQueryUserNotificationState().is_ok_and(|s| s == QUNS_PRESENTATION_MODE) { info!("card not shown: presentation mode"); return None; }
             let m = MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY);
@@ -81,24 +102,28 @@ impl Stage {
             let instance = GetModuleHandleW(None).ok()?;
             let class = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: instance.into(), lpszClassName: w!("KairosCard"), ..Default::default() };
             RegisterClassW(&class);
-            let window = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("KairosCard"), w!("Kairos"), WS_POPUP, 0, 0, 1, 1, None, None, Some(instance.into()), None).ok()?;
+            let window = CreateWindowExW(WS_EX_LAYERED | if takes_clicks { WINDOW_EX_STYLE(0) } else { WS_EX_TRANSPARENT } | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("KairosCard"), w!("Kairos"), WS_POPUP, 0, 0, 1, 1, None, None, Some(instance.into()), None).ok()?;
             if hidden { let _ = SetWindowDisplayAffinity(window, WDA_EXCLUDEFROMCAPTURE); }
             Some(Stage { window, stop, whole: i.rcMonitor, work: i.rcWork, scale: dpi as f32 / 96.0 })
         }
     }
-    /// Calls `draw` with the time since the start; it says in how many seconds it wants to be called again.
-    fn play(&self, seconds: f32, mut draw: impl FnMut(f32, bool) -> f32) {
-        let start = Instant::now();
+    /// Calls `draw` with the time since the start; it says in how many seconds it wants to be called again. The pointer over
+    /// the card holds it. True: it was clicked.
+    fn play(&self, seconds: f32, mut draw: impl FnMut(f32, bool) -> f32) -> bool {
+        const CAME: Duration = Duration::from_millis(180);
+        let mut start = Instant::now();
         let mut first = true;
         loop {
+            if OVER.take() && start.elapsed() > CAME { start = Instant::now() - CAME; }
             let t = start.elapsed().as_secs_f32();
-            if t >= seconds { return; }
+            if t >= seconds { return false; }
             let wait = draw(t, std::mem::take(&mut first)).max(0.005);
             unsafe {
-                if MsgWaitForMultipleObjects(Some(&[self.stop]), false, (wait * 1000.0) as u32, QS_ALLINPUT) == WAIT_OBJECT_0 { return; }
+                if MsgWaitForMultipleObjects(Some(&[self.stop]), false, (wait * 1000.0) as u32, QS_ALLINPUT) == WAIT_OBJECT_0 { return false; }
                 let mut m = MSG::default();
                 while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() { DispatchMessageW(&m); }
             }
+            if CLICKED.take() { return true; }
         }
     }
 }
@@ -155,7 +180,7 @@ fn paint(title: &str, detail: &str, icon: Icon, rtl: bool, s: f32) -> Canvas {
 /// A trophy's card: a moving background, the achievement's picture and its name, six seconds at the top right.
 pub fn trophy(card: Card, theme: Option<Theme>) {
     info!("trophy: {} | {} ({})", card.title, card.text, card.tier.id());
-    begin(&TROPHY, false, move |c| match theme { Some(t) => film(c, &card, &t), None => plain(c, &card) });
+    begin(&TROPHY, false, false, move |c| match theme { Some(t) => film(c, &card, &t), None => plain(c, &card) });
 }
 fn cup_colour(t: Tier) -> u32 { match t { Tier::Bronze => 0xC77B4A, Tier::Silver => 0xC3CAD3, Tier::Gold => 0xF2C14E, Tier::Platinum => 0xA9C8E8 } }
 /// Without a theme: Kairos's own pill with the tier's colour.

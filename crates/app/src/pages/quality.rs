@@ -110,10 +110,10 @@ fn presets(ui: &mut Ui, ctx: &mut Ctx, size: (u32, u32), hdr: bool) {
     ui.card(|ui| {
         ui.heading(&t("quality.preset"));
         ui.space(12.0);
-        ui.auto_grid(138.0, lay().gap(10.0), |ui| for (p, name) in [(QualityPreset::Light, "quality.light"), (QualityPreset::Balanced, "quality.balanced"), (QualityPreset::High, "quality.high"), (QualityPreset::Ultra, "quality.ultra"), (QualityPreset::Custom, "quality.custom")] {
+        ui.auto_grid(146.0, lay().gap(10.0), |ui| for (p, name) in [(QualityPreset::Light, "quality.light"), (QualityPreset::Balanced, "quality.balanced"), (QualityPreset::High, "quality.high"), (QualityPreset::Ultra, "quality.ultra"), (QualityPreset::Custom, "quality.custom")] {
             let (o, on) = (outcome(&ctx.settings, size, hdr, p), ctx.settings.video.quality == p);
-            let r = ui.key(name, |ui| ui.choice_card(on, lay().gap(3.0).tall(), |ui| {
-                ui.text(Text::new(t(name)).size(15.0).semi());
+            let r = ui.key(name, |ui| ui.choice_card(on, lay().gap(3.0).tall().pads(12.0, 12.0, 10.0, 12.0), |ui| {
+                ui.text(Text::new(t(name)).size(14.0).semi());
                 ui.space(2.0);
                 ui.text(Text::new(o.rate_words()).size(12.0).medium());
                 ui.text(Text::new(o.minute_words()).size(11.5).muted().wrap());

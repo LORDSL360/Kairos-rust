@@ -78,13 +78,15 @@ impl Project {
     /// The items moved by `delta` edit seconds, keeping their lengths.
     pub fn with_bars_moved(&self, ids: &[Id], delta: f64) -> Project { self.with_bars_moved_loose(ids, delta).settled(ids) }
     pub fn with_bars_moved_loose(&self, ids: &[Id], delta: f64) -> Project {
+        let mine: std::collections::HashSet<Id> = ids.iter().copied().collect();
+        let (out, all) = (self.output(), self.duration());
         let mut p = self.clone();
-        for item in ids.iter().filter_map(|id| self.item(*id)) {
-            if self.is_locked(item) { continue; }
+        for item in p.items.iter_mut().filter(|i| mine.contains(&i.id) && !self.is_locked(i)) {
             let length = item.length();
-            let start = if item.is_sound() { lim(item.start + delta, 0., self.output() - length) }
-                else { lim(self.to_source(lim(self.to_output(item.start) + delta, 0., self.output())).unwrap_or(item.start), 0., self.duration() - length) };
-            p = p.changed(item.id, |i| (i.start, i.end) = (start, start + length));
+            let start = if item.is_sound() { lim(item.start + delta, 0., out - length) }
+                else { lim(self.to_source(lim(self.to_output(item.start) + delta, 0., out)).unwrap_or(item.start), 0., all - length) };
+            let i = Arc::make_mut(item);
+            (i.start, i.end) = (start, start + length);
         }
         p
     }

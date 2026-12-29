@@ -36,7 +36,7 @@ pub fn pane(ui: &mut Ui, st: &mut EditorState) {
     let chip = chips(ui, st, Tab::Stickers, &words);
     let me = &mut st.library.stickers;
     let found = match &me.found { Some((f, c, v)) if *f == find && *c == chip => v.clone(), _ => { let v = Arc::new(search_in(&all, &find, chip)); me.found = Some((find.clone(), chip, v.clone())); v } };
-    ui.scroll_id(Id::new(("lib-stickers", chip)), lay().grow().pads(0.0, 2.0, 0.0, 12.0).gap(10.0), |ui| {
+    ui.scroll_id(Name::new(("lib-stickers", chip)), lay().grow().pads(0.0, 2.0, 0.0, 12.0).gap(10.0), |ui| {
         if find.is_empty() && chip == 0 {
             if crate::ui::inspector::parts::wide_button(ui, "image", &t("editor.sticker.own"), false).clicked { st.pick(Pick::Image, Place::End); }
         }

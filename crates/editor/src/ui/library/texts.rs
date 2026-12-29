@@ -2,7 +2,9 @@
 use super::*;
 use crate::render::Letters;
 use crate::ui::inspector::parts;
+use kairos_core::edit::{Font, Rect, Text, TextAlign};
 use kairos_core::text::language;
+use kairos_uikit::{Image, Text as Words};
 
 pub const STYLES: [(TextStyle, &str); 8] = [(TextStyle::Plain, "plain"), (TextStyle::Box, "box"), (TextStyle::Shadow, "shadow"), (TextStyle::Outline, "outline"), (TextStyle::Glow, "glow"), (TextStyle::Neon, "neon"),
     (TextStyle::Pill, "pill"), (TextStyle::Words, "words")];
@@ -14,7 +16,7 @@ pub fn text_picture(ui: &mut Ui, text: Text, lit: bool, w: f32, h: f32) -> Optio
     let k = ui.scale() * 1.5;
     let (pw, ph) = ((w * k).round().max(2.0) as u32, (h * k).round().max(2.0) as u32);
     let key = (&text.text, &text.font, &text.color, &text.second, text.style, (text.size * 1000.) as i32, text.align, lit, (pw, ph));
-    let key = Id::new(("letters", key));
+    let key = Name::new(("letters", key));
     ui.thumb(key.0, move || {
         thread_local! { static LETTERS: Option<Letters> = Letters::new().ok(); }
         LETTERS.with(|l| l.as_ref()?.picture(&text, lit, pw, ph).inspect_err(|e| kairos_core::warn!("a text's sample: {e}")).ok()).map(|bgra| Pixels { w: pw, h: ph, bgra })
@@ -25,14 +27,14 @@ pub fn style_picture(ui: &mut Ui, style: TextStyle, font: &str, color: &str, sec
     let words = if style == TextStyle::Words { format!("{0} {0}", sample()) } else { sample().to_string() };
     let (tall, wide) = (0.62, if style == TextStyle::Words { 0.86 } else { (1.5 * h / w).min(0.9) } as f64);
     let text = Text { text: words, rect: Rect::new((1. - wide) / 2., (1. - tall) / 2., wide, tall), size: if style == TextStyle::Words { 0.36 } else { 0.42 }, style, font: font.into(), color: color.into(), second: second.map(str::to_string), ..Text::default() };
-    text_picture(ui, text, true, w, h)
+    text_picture(ui, text, style == TextStyle::Words, w, h)
 }
 /// Words in a font at the start of a line `w` by `h`, in one colour.
 pub fn font_picture(ui: &mut Ui, font: &Font, words: &str, color: Color, w: f32, h: f32) -> Option<Image> {
     let rtl = words.chars().any(|c| matches!(c, '\u{590}'..='\u{8ff}'));
     // The start of the window's own direction, whatever the words' is.
     let align = if rtl == ui.rtl() { TextAlign::Start } else { TextAlign::End };
-    text_picture(ui, Text { text: words.into(), rect: Rect::new(0., 0., 1., 1.), size: 0.5, font: font.key.into(), color: color.hex(), align, ..Text::default() }, false, w, h)
+    text_picture(ui, Text { text: words.into(), rect: Rect::new(0., 0., 1., 1.), size: 0.4, font: font.key.into(), color: color.hex(), align, ..Text::default() }, false, w, h)
 }
 
 pub fn pane(ui: &mut Ui, st: &mut EditorState) {
@@ -58,9 +60,9 @@ pub fn pane(ui: &mut Ui, st: &mut EditorState) {
             let r = ui.key(f.key, |ui| ui.sensed_row(lay().h(42.0).radius(12.0).pad_xy(12.0, 0.0).gap(8.0), Sense::CLICK | Sense::FOCUS, |ui, r| {
                 let h = ui.fade(r.id.with("h"), r.hovered);
                 ui.under(|p| { let b = p.rect(); p.fill(b, 12.0, fill.mix(over, h)); });
-                let i = font_picture(ui, f, words, ink, 116.0, 38.0);
-                ui.canvas(lay().size(116.0, 38.0), Sense::NONE, |p, _| if let Some(i) = &i { let b = p.rect(); p.image(i, b, 0.0, 1.0); });
-                ui.text_in(Text::new(f.family).size(11.0).muted().ltr().align(TextAlign::End), lay().grow());
+                let i = font_picture(ui, f, words, ink, 136.0, 38.0);
+                ui.canvas(lay().size(136.0, 38.0), Sense::NONE, |p, _| if let Some(i) = &i { let b = p.rect(); p.image(i, b, 0.0, 1.0); });
+                ui.text_in(Words::new(f.family).size(11.0).muted().ltr().align(kairos_uikit::TextAlign::End), lay().grow());
             }));
             ui.name(r.id, f.family, Role::Button);
             if r.clicked { st.memory.brush.text_font = f.key.into(); text_edit::add(st, None); }

@@ -136,9 +136,12 @@ impl Share {
         self.cut(start, start + long);
     }
     fn cut(&mut self, start: f64, end: f64) {
+        // In tenths, as it is shown; the clip's own end stays what it is.
+        let round = |v: f64| if v >= self.seconds() - 0.05 { v } else { (v * 10.0).round() / 10.0 };
+        let (start, end) = (round(start), round(end));
         // A start dragged out past what the site takes stops there; so does an end.
         let most = self.spec().seconds;
-        let (start, end) = if end - start > most && end != self.end { (start, start + most) } else { (start, end) };
+        let (start, end) = if end - start > most && end != round(self.end) { (start, start + most) } else { (start, end) };
         self.moved = true;
         (self.start, self.end) = rules::clamp_trim(start, end, self.seconds(), most);
         self.edited();
@@ -218,7 +221,8 @@ impl Share {
         let site = self.site?;
         if self.picture || site == Site::Copy { return None; }
         let s = self.spec();
-        let name = name(site);
+        // Everywhere: the one that sets the limit.
+        let name = name(self.targets().into_iter().min_by(|a, b| self.spec_of(*a).seconds.total_cmp(&self.spec_of(*b).seconds))?);
         let time = kairos_core::text::ltr(&duration(s.seconds as u64));
         Some(if self.seconds() > s.seconds + 0.05 && !self.moved { tf("share.limit.cut", &[&name, &time]) }
             else if s.bytes == u64::MAX { tf("share.limit.time", &[&name, &time]) }

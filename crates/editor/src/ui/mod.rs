@@ -16,6 +16,8 @@ pub mod pictures;
 mod shell;
 mod simple;
 pub mod state;
+#[cfg(test)]
+mod tests;
 pub mod text_edit;
 pub mod timeline;
 mod transport;
@@ -27,7 +29,7 @@ use kairos_uikit::{Ui, Waker};
 use std::path::{Path, PathBuf};
 
 pub use shell::Editor;
-pub use state::{Brush, Carry, Chosen, EditorState, Job, Memory, Mode, Page, Pick, Place, Tab, Tile, Tool};
+pub use state::{Brush, Chosen, EditorState, Job, Memory, Mode, Page, Pick, Place, Tab, Tile, Tool};
 
 /// What the editor asks of the program around it.
 #[derive(Clone, Debug, PartialEq)]

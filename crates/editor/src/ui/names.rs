@@ -4,7 +4,7 @@ use kairos_core::text::{language, t};
 use kairos_uikit::{Color, Theme};
 use std::path::Path;
 
-pub fn effect(kind: EffectKind) -> String { t(&format!("editor.fx.{}", format!("{kind:?}").to_lowercase())) }
+pub fn effect(kind: EffectKind) -> String { if kind == EffectKind::Glow { return t("editor.effect.glow"); } t(&format!("editor.fx.{}", format!("{kind:?}").to_lowercase())) }
 pub fn look(l: Look) -> String { t(&format!("editor.look.{}", format!("{l:?}").to_lowercase())) }
 pub fn transition(k: Transition) -> String { t(match k { Transition::None => "editor.transition.none", Transition::Fade => "editor.transition.fade", Transition::FadeBlack => "editor.transition.black", Transition::Wipe => "editor.transition.wipe", Transition::Slide => "editor.transition.slide" }) }
 pub fn shape(k: ShapeKind) -> String { t(match k { ShapeKind::Arrow => "editor.layer.arrow", ShapeKind::Ellipse => "editor.layer.circle", ShapeKind::Rectangle => "editor.layer.box" }) }
@@ -62,9 +62,16 @@ pub fn track(p: &Project, track: &Track) -> String {
 pub fn own_track(p: &Project, n: usize) -> (String, &'static str) {
     let Some(s) = p.sources.first() else { return (t("editor.allSound"), "speaker-high") };
     let name = s.tracks.get(s.own_tracks().start + n).map_or("", String::as_str);
-    let low = name.to_lowercase();
-    let icon = if low.contains("mic") { "microphone" } else if low.contains("discord") { "chats-circle" } else if low.contains("game") { "game-controller" } else if low.contains("other") { "speaker-high" } else { "waveform" };
-    (if name.is_empty() { t("editor.allSound") } else { name.into() }, icon)
+    let named = |k: &str, icon| (t(k), icon);
+    match name {
+        "Game" => named("audio.game", "game-controller"),
+        "Microphone" => named("audio.mic", "microphone"),
+        "Other sounds" | "System" => named("audio.otherSounds", "speaker-high"),
+        "Discord" => (name.into(), "chats-circle"),
+        "" if s.own_tracks().len() < 2 => named("editor.allSound", "speaker-high"),
+        "" => (kairos_core::text::tf("audio.trackN", &[&(n + 1).to_string()]), "waveform"),
+        _ => (name.into(), "waveform"),
+    }
 }
 
 pub const VIDEO: Color = Color::rgb(0x84B4F6);

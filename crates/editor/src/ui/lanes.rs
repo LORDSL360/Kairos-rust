@@ -10,8 +10,8 @@ const ITEM: f32 = 30.0;
 const VIDEO: f32 = 58.0;
 const VIDEO_MOST: f32 = 84.0;
 const OWN: f32 = 30.0;
-const CHIP: f32 = 28.0;
-const PARTS: f32 = 64.0;
+const CHIP: f32 = 25.0;
+const PARTS: f32 = 60.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum RowKind { Track(Id, Family), Video, /** One of the clip's own sound tracks. */ Own(usize), /** Simple: bars of any kind, packed. */ Chips }
@@ -73,6 +73,8 @@ impl Rows {
         self.height = y + 4.;
     }
     pub fn at(&self, y: f32) -> Option<usize> { if y < 0. { None } else { self.all.iter().position(|r| y < r.y + r.h) } }
+    /// How tall Simple's timeline wants to be: its parts and three rows of chips at most, more of them scroll.
+    pub fn simple_height(&self) -> f32 { RULER + PARTS + CHIP * (self.all.len().saturating_sub(1)).min(3) as f32 + 6. }
     pub fn total(&self) -> f64 { self.starts.last().copied().unwrap_or(0.) }
     pub fn parts(&self) -> usize { self.starts.len().saturating_sub(1) }
     /// The bars of a row that show between two edit moments.

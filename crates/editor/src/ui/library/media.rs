@@ -108,7 +108,7 @@ fn listed(ui: &mut Ui, st: &mut EditorState) {
     // Read once, when the tab first shows.
     if st.library.media.clips.is_none() && st.library.media.clips_job.is_none() {
         if st.demo { st.library.media.clips = Some(Arc::new(demo())); } else {
-            let root = st.settings.output.clips();
+            let root = st.settings.clips();
             st.library.media.clips_job = Some(Job::run(&st.waker, move || read_clips(root)));
         }
     }
@@ -153,7 +153,7 @@ fn listed(ui: &mut Ui, st: &mut EditorState) {
         let game = if let Where::Game(g) = &here { e.game == *g } else { true };
         game && e.path != own && (find.is_empty() || e.name.to_lowercase().contains(&find) || e.game.to_lowercase().contains(&find))
     }).map(|x| x.0).collect());
-    ui.scroll_id(Id::new(("lib-media", format!("{here:?}"))), lay().grow().pads(0.0, 2.0, 0.0, 12.0), |ui| match (&all, &shown) {
+    ui.scroll_id(Name::new(("lib-media", format!("{here:?}"))), lay().grow().pads(0.0, 2.0, 0.0, 12.0), |ui| match (&all, &shown) {
         (Some(all), Some(shown)) if !shown.is_empty() => ui.cells(shown.len(), 104.0, 8.0, |w| w * 9.0 / 16.0 + WORDS, |ui, n| entry(ui, st, &all[shown[n]])),
         (Some(_), _) => none(ui, &t(if find.is_empty() { "editor.lib.none" } else { "picker.noResults" })),
         _ => { let c = ui.theme.accent; ui.row(lay().pad(24.0).center(), |ui| { ui.spinner(22.0, c); }); }
@@ -163,7 +163,7 @@ fn listed(ui: &mut Ui, st: &mut EditorState) {
 fn entry(ui: &mut Ui, st: &mut EditorState, e: &Entry) {
     let (path, kind) = (e.path.clone(), e.what);
     let icon = match kind { What::Video => "film-strip", What::Sound => "music-notes", What::Picture => "image" };
-    let key = Id::new(("media", &path, e.time));
+    let key = Name::new(("media", &path, e.time));
     let tall = (ui_width(ui) * 9.0 / 16.0).max(40.0);
     let r = ui.key(&path, |ui| tile(ui, &e.name, tall, false, |ui, r| {
         let quiet = ui.theme.text2;

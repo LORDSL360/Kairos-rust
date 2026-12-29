@@ -101,9 +101,11 @@ impl Page for GamingPage {
     }
 }
 
-/// A word in its colour beside a feature's name.
-fn tag(ui: &mut Ui, icon: &str, words: &str, ink: Color) {
-    ui.row(lay().fit().h(32.0).pads(10.0, 0.0, 13.0, 0.0).gap(8.0).radius(12.0).bg(ink.fade(0.13)), |ui| { ui.icon(icon, 16.0, ink); ui.text(Text::new(words).size(12.5).color(ink)); });
+/// A word in its colour beside a feature's name; in a narrow window only its icon, the words on a tooltip.
+fn tag(ui: &mut Ui, icon: &str, words: &str, tip: &str, ink: Color) {
+    let narrow = ui.size().x < 1000.0;
+    let r = ui.sensed_row(lay().fit().h(32.0).pads(10.0, 0.0, 13.0, 0.0).gap(8.0).radius(12.0).bg(ink.fade(0.13)), Sense::HOVER, |ui, _| { ui.icon(icon, 16.0, ink); if narrow { ui.space(-5.0); } else { ui.text(Text::new(words).size(12.5).color(ink)); } });
+    if narrow || !tip.is_empty() { r.tip(ui, if tip.is_empty() { words.to_string() } else if narrow { format!("{words}\n{tip}") } else { tip.to_string() }); }
 }
 
 impl GamingPage {
@@ -139,7 +141,7 @@ impl GamingPage {
     fn add_colours(&mut self, ui: &mut Ui, ctx: &mut Ctx) {
         let b = Button::new(&t("capture.coloursAdd")).icon("plus").primary().show(ui);
         let ok = ui.theme.success;
-        tag(ui, "check", &t("gaming.onlineSafe"), ok);
+        tag(ui, "check", &t("gaming.onlineSafe"), "", ok);
         if b.clicked { self.adding = !self.adding; if self.adding { send(ctx, Request::Caps); } }
         let listed = |exe: &str| ctx.settings.colours.games.iter().any(|g| g.exe.eq_ignore_ascii_case(exe));
         let mut open: Vec<(String, String)> = vec![];
@@ -173,7 +175,7 @@ impl GamingPage {
                 ui.row(lay().pads(10.0, 8.0, 8.0, 8.0).gap(14.0).radius(16.0).bg(bg), |ui| {
                     game_picture(ui, picture.as_deref(), 92.0);
                     ui.text_in(Text::new(colour_name(g)).size(14.0).semi(), lay().grow());
-                    let r = Slider::new(&mut g.level, 50..=100).step(1.0).default(75).width(240.0).show_as(&|v| format!("{v:.0}%")).show(ui);
+                    let r = Slider::new(&mut g.level, 50..=100).step(1.0).default(75).width(if ui.size().x < 1000.0 { 150.0 } else { 240.0 }).show_as(&|v| format!("{v:.0}%")).show(ui);
                     ui.name(r.id, &t("capture.coloursLevel"), Role::Slider);
                     changed |= r.settled();
                     ui.row(lay().w(44.0).justify(Justify::End), |ui| { ui.text(Text::new(format!("{}%", g.level)).medium().ltr()); });
@@ -190,8 +192,7 @@ impl GamingPage {
     fn add_filters(&mut self, ui: &mut Ui, ctx: &mut Ctx) {
         let b = Button::new(&t("capture.coloursAdd")).icon("plus").primary().busy(self.picking.busy()).show(ui);
         let warn = ui.theme.warning;
-        let r = ui.sensed_row(lay().fit(), Sense::HOVER, |ui, _| tag(ui, "warning", &t("filters.soloRestart"), warn));
-        r.tip(ui, t("filters.warn"));
+        tag(ui, "warning", &t("filters.soloRestart"), &t("filters.warn"), warn);
         if b.clicked { self.adding = !self.adding; }
         let here: Vec<&(Game, Guard)> = self.games.all.iter().filter(|g| !ctx.settings.filters.games.iter().any(|f| f.exe.eq_ignore_ascii_case(&g.0.exe.to_string_lossy()))).collect();
         let lines = here.iter().map(|(g, guard)| Line {
@@ -236,14 +237,30 @@ fn feature(ui: &mut Ui, v: View, now: &str, word: Option<(&str, Color)>, switch:
     ui.name(r.id, &t(v.title()), Role::Button);
     (r.clicked && !turned, turned)
 }
+/// The vibrance card's picture: a scene of our own, its left half dull, its right half as lively as the setting makes a screen.
+fn before_and_after() -> Pixels {
+    use kairos_gaming::filters::{Values, preview};
+    const W: usize = 168;
+    let wide = W * 16 / 9;
+    let scene = preview::sample(wide, W);
+    let dull = preview::apply(&scene, wide, W, Values { vibrance: -70, ..Default::default() });
+    let lively = preview::apply(&scene, wide, W, Values { vibrance: 100, contrast: 15, ..Default::default() });
+    // The part with the house, the hills and the sky.
+    let from = wide / 10;
+    let bgra = (0..W).flat_map(|y| (0..W).map(move |x| (x, (y * wide + from + x) * 4))).flat_map(|(x, at)| { let p = if x < W / 2 { &dull } else { &lively }; [p[at], p[at + 1], p[at + 2], 255] }).collect();
+    Pixels { w: W as u32, h: W as u32, bgra }
+}
 fn picture(ui: &mut Ui, v: View) {
-    let i = match v { View::Colours => ui.asset("gaming/vibrance.png", 160), View::Filters => ui.asset("gaming/colour-ring.png", 160), _ => None };
+    let i = match v { View::Colours => ui.thumb("vibrance", || Some(before_and_after())).0, View::Filters => ui.asset("gaming/colour-ring.png", 160), _ => None };
     let cup = if v == View::Trophies { ui.thumb("platinum", || trophies_page::last_picture(&kairos_gaming::trophies::Theme::load()?.platinum_icon?)).0 } else { None };
     let c = ui.theme.accent_text;
     ui.canvas(lay().size(56.0, 56.0), Sense::NONE, |p, _| {
         let r = p.rect();
         match v {
-            View::Colours => if let Some(i) = &i { p.covered(i, r, 14.0, 1.0); },
+            View::Colours => if let Some(i) = &i {
+                p.covered(i, r, 14.0, 1.0);
+                p.fill(rect(r.w / 2.0 - 0.75, 0.0, 1.5, r.h), 0.0, Color::WHITE.fade(0.85));
+            },
             View::Filters => if let Some(i) = &i { p.image(i, r.shrink(6.0), 0.0, 1.0); },
             View::Trophies => match &cup { Some(i) => { let q = r.fit(i.aspect(), false); p.image(i, q, 0.0, 1.0); } None => p.icon("trophy", r.shrink(12.0), c) },
             _ => {

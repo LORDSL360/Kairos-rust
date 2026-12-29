@@ -110,7 +110,7 @@ impl Here {
                 let free = self.doing.is_none();
                 // A sign-in goes on in its own window: that comes up again.
                 if busy && matches!(self.doing, Some(Doing::In(..))) { if ui.button(&t("share.showWindow")).clicked { sites::reveal(site); } return; }
-                if on && !stale { if Button::new(&t("accounts.signOut")).ghost().busy(busy).enabled(free).show(ui).clicked { act = Some((site, false)); } }
+                if on && !stale { if Button::new(&t("accounts.signOut")).kind(Kind::Outline).busy(busy).enabled(free).show(ui).clicked { act = Some((site, false)); } }
                 else if Button::new(&t("accounts.signIn")).kind(Kind::Accent).busy(busy).enabled(free).show(ui).clicked { act = Some((site, true)); }
             }));
         });

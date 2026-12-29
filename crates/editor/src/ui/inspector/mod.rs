@@ -8,13 +8,15 @@ mod text;
 use super::state::{EditorState, Mode, Page, Tile, Tool};
 use super::{captions, draw, library, names, text_edit};
 use kairos_core::edit::*;
+use kairos_core::edit::{Id, Image, Key, Rect};
 use kairos_core::text::{t, tf};
 use kairos_uikit::*;
+use kairos_uikit::{Id as Name, Rect as Area, Text};
 use parts::{Slide, choices, head, hint, small_icon, switch, wide_button};
 use std::collections::HashMap;
 use std::sync::Arc;
 
-pub use item::{colour_group, transition_group};
+pub use item::{change_key, colour_group, transition_group};
 pub use text::restyle;
 
 enum Copied { Item(Arc<Item>), Part(Box<Part>) }
@@ -43,7 +45,7 @@ pub fn show(ui: &mut Ui, st: &mut EditorState) {
         };
         let mut tab = st.inspector.tabs.get(&page).copied().unwrap_or(0).min(tabs.len().saturating_sub(1));
         if !tabs.is_empty() && let Some(n) = strip(ui, tab, &tabs) { tab = n; st.inspector.tabs.insert(page, n); }
-        ui.scroll_id(Id::new(("inspector", page, tab)), lay().grow().pads(0.0, 0.0, 0.0, 18.0).gap(4.0), |ui| ui.key((page, tab), |ui| groups(ui, st, page, tab)));
+        ui.scroll_id(Name::new(("inspector", page, tab)), lay().grow().pads(0.0, 0.0, 0.0, 18.0).gap(4.0), |ui| ui.key((page, tab), |ui| groups(ui, st, page, tab)));
     });
 }
 /// The page's tabs side by side.
@@ -238,3 +240,6 @@ pub fn sheet(ui: &mut Ui, st: &mut EditorState, tile: Tile) {
     });
 }
 fn advanced(st: &EditorState) -> bool { st.memory.mode == Mode::Advanced }
+
+#[cfg(test)]
+mod shots;

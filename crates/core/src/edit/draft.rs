@@ -70,7 +70,9 @@ impl Drafts {
         Some(p)
     }
     pub fn delete(&self, clip: &Path) { if let Some(p) = self.path(clip) { Self::remove(&p); } }
-    fn remove(path: &Path) {
+    /// The draft's own file as the clip is now: to `remove` it once the clip was replaced and leads to another.
+    pub fn file(&self, clip: &Path) -> Option<PathBuf> { self.path(clip) }
+    pub fn remove(path: &Path) {
         let _ = std::fs::remove_file(path);
         let _ = std::fs::remove_dir_all(Self::takes_of(path));
     }

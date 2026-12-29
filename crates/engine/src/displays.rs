@@ -65,7 +65,8 @@ fn targets() -> Vec<(String, Screen)> {
             let mut t = DISPLAYCONFIG_TARGET_DEVICE_NAME { header: head(DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>(), ta, ti), ..Default::default() };
             DisplayConfigGetDeviceInfo(&mut t.header);
             let mut c = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO { header: head(DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO, size_of::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>(), ta, ti), ..Default::default() };
-            let hdr = DisplayConfigGetDeviceInfo(&mut c.header) == 0 && c.Anonymous.value & 2 != 0;
+            // Enabled, and not just an SDR desktop with managed colours.
+            let hdr = DisplayConfigGetDeviceInfo(&mut c.header) == 0 && c.Anonymous.value & 2 != 0 && c.Anonymous.value & 4 == 0;
             let mut w = DISPLAYCONFIG_SDR_WHITE_LEVEL { header: head(DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, size_of::<DISPLAYCONFIG_SDR_WHITE_LEVEL>(), ta, ti), ..Default::default() };
             let white = if DisplayConfigGetDeviceInfo(&mut w.header) == 0 && w.SDRWhiteLevel > 0 { w.SDRWhiteLevel as f32 * 80.0 / 1000.0 } else { 200.0 };
             (from_wide(&s.viewGdiDeviceName), Screen { id: from_wide(&t.monitorDevicePath), name: from_wide(&t.monitorFriendlyDeviceName), hdr, white, ..Default::default() })
@@ -73,10 +74,13 @@ fn targets() -> Vec<(String, Screen)> {
     }
 }
 
+/// The screen a window is on, as `Screen::monitor`.
+pub fn on(window: isize) -> isize { unsafe { MonitorFromWindow(HWND(window as _), MONITOR_DEFAULTTONEAREST) }.0 as isize }
+
 /// The screen to record: the chosen one, else the one `window` is on, else the main one.
 pub fn pick(chosen: &str, window: Option<isize>) -> Option<Screen> {
     let mut v = all();
-    let on = window.map(|h| unsafe { MonitorFromWindow(HWND(h as _), MONITOR_DEFAULTTONEAREST) }.0 as isize);
+    let on = window.map(on);
     let i = v.iter().position(|s| !chosen.is_empty() && s.id.eq_ignore_ascii_case(chosen))
         .or_else(|| v.iter().position(|s| Some(s.monitor) == on)).or_else(|| v.iter().position(|s| s.primary)).or(if v.is_empty() { None } else { Some(0) })?;
     Some(v.swap_remove(i))

@@ -90,6 +90,15 @@ impl Pictures {
     pub fn still(&mut self, key: impl std::hash::Hash, size: (u32, u32), edit: impl FnOnce() -> (Arc<Project>, f64)) -> Option<Image> {
         self.get(Id::new(("still", size)).with(key).0, || { let (project, at) = edit(); Work::Still { project, at, size } })
     }
+    /// The files are let go of at once (one is about to be replaced); what was made stays.
+    pub fn let_go(&mut self) {
+        let gone = std::mem::replace(&mut self.shared, Arc::default());
+        lock(&gone.0).closing = true;
+        gone.1.notify_one();
+        // Its thread may be in the middle of a picture: a moment is enough.
+        let from = std::time::Instant::now();
+        while lock(&gone.0).working && from.elapsed() < Duration::from_millis(600) { std::thread::sleep(Duration::from_millis(5)); }
+    }
     /// Pictures are still being made.
     pub fn busy(&self) -> bool { let s = lock(&self.shared.0); !s.queue.is_empty() || !s.done.is_empty() }
 }
@@ -106,7 +115,7 @@ fn make(shared: &(Mutex<Shared>, Condvar), gpu: Option<Arc<Gpu>>, wake: &(dyn Fn
         let (key, work) = {
             let mut s = lock(&shared.0);
             loop {
-                if s.closing { s.working = false; drop(s); drop((files, stills)); if media { kairos_media::shutdown(); } return; }
+                if s.closing { drop(s); drop((files, stills)); lock(&shared.0).working = false; if media { kairos_media::shutdown(); } return; }
                 // The newest wish first; the frames of one file in their order, so the decoder goes on from one to the next.
                 let next = s.queue.iter().max_by(|a, b| a.1.1.cmp(&b.1.1).then_with(|| match (&a.1.0, &b.1.0) {
                     (Work::Frame { file: x, at: p, .. }, Work::Frame { file: y, at: q, .. }) => y.cmp(x).then(q.total_cmp(p)),
@@ -146,4 +155,21 @@ fn frame(files: &mut Vec<(PathBuf, u32, Option<Thumbnailer>)>, file: PathBuf, at
     let ticks = (at * SECOND as f64) as i64;
     let i = if exact { t.at(ticks) } else { t.near(ticks) }.ok()?;
     Image::from_bgra(i.width, i.height, i.pixels)
+}
+
+/// The waveforms, and in a picture of the window made-up ones.
+pub struct Waves { real: crate::sound::Waveforms, made: bool, some: std::cell::OnceCell<Arc<kairos_core::edit::dsp::Peaks>> }
+impl Waves {
+    pub fn new(wake: Arc<dyn Fn() + Send + Sync>) -> Waves { Waves { real: crate::sound::Waveforms::new(wake), made: false, some: Default::default() } }
+    /// Nothing is read any more: every sound looks alike.
+    pub fn make_up(&mut self) { self.made = true; }
+    /// None while it is being worked out (or when the file cannot be read).
+    pub fn get(&self, file: &str, stream: u32) -> Option<Arc<kairos_core::edit::dsp::Peaks>> {
+        if !self.made { return self.real.get(file, stream); }
+        Some(self.some.get_or_init(|| {
+            let mut n = 7u32;
+            let data = (0..50 * 300).map(|i| { n = n.wrapping_mul(1664525).wrapping_add(1013904223); let t = i as f32 / 50.; (255. * (0.12 + 0.5 * (t * 1.7).sin().abs() * (0.4 + (n >> 24) as f32 / 430.) + 0.3 * (t * 0.45).cos().max(0.))).min(255.) as u8 }).collect();
+            Arc::new(kairos_core::edit::dsp::Peaks::of(data))
+        }).clone())
+    }
 }

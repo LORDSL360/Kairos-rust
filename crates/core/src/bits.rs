@@ -76,7 +76,9 @@ pub fn is_annexb(d: &[u8]) -> bool { d.starts_with(&[0, 0, 1]) || d.starts_with(
 
 fn units(codec: Codec, data: &[u8]) -> Vec<(u8, &[u8])> {
     let kind = |n: &[u8]| match codec { Codec::Hevc => n[0] >> 1 & 63, _ => n[0] & 31 };
-    if is_annexb(data) { annexb(data).map(|n| (kind(n), n)).collect() } else { lengths(data).map(|n| (kind(n), n)).collect() }
+    // A sample whose first unit is 256 to 511 bytes long starts like a start code: its lengths then lead to its very end.
+    let stored = || { let mut rest = data; while let Some((n, r)) = rest.split_first_chunk::<4>() { match r.get(u32::from_be_bytes(*n) as usize..) { Some(r) => rest = r, None => return false } } rest.is_empty() };
+    if is_annexb(data) && !stored() { annexb(data).map(|n| (kind(n), n)).collect() } else { lengths(data).map(|n| (kind(n), n)).collect() }
 }
 
 /// OBUs of an AV1 temporal unit: (type, the whole OBU, its payload).

@@ -1,6 +1,6 @@
 //! The sharing panel: the clip with its cut at the start, the places and choices at the end, what happens at the foot.
 use super::emoji::{self, Emoji};
-use super::model::{self, Share, logo, name};
+use super::model::{Share, logo, name};
 use super::phone::{self, Phone};
 use super::preview::{Preview, facts};
 use super::send::{End, Now, Row};
@@ -114,8 +114,8 @@ impl Hub {
         if let Some(l) = p.phone.as_mut().and_then(Phone::link) { s.link = Some(l); }
         let was = (s.site, s.start, s.end);
         let o = ModalOptions { width: 1040.0, closes: false, pad: 0.0, deep: false };
-        ui.modal(open, o, |ui| {
-            ui.row(lay().h(58.0).pads(24.0, 10.0, 12.0, 0.0).gap(12.0).drag_window(), |ui| {
+        ui.modal(open, o, |ui| ui.col(lay(), |ui| {
+            ui.row(lay().h(64.0).pads(24.0, 8.0, 14.0, 0.0).gap(12.0).drag_window(), |ui| {
                 let c = ui.theme.accent_text;
                 ui.icon("share-fat", 21.0, c);
                 ui.text(Text::new(t(if s.picture { "share.titlePicture" } else { "share.title" })).size(18.0).semi());
@@ -123,13 +123,13 @@ impl Hub {
                 *shut |= ui.icon_button("x", &t("share.close")).clicked;
             });
             let free = !s.busy();
-            ui.scroll_id(Id::new("share body"), lay().pads(24.0, 0.0, 24.0, 6.0), |ui| ui.row(lay().gap(26.0).align(Align::Start), |ui| {
-                ui.col(lay().weight(11.0).min_w(280.0), |ui| start_side(ui, ctx, s, p, free, shut));
+            ui.scroll_id(Id::new("share body"), lay().pads(24.0, 2.0, 24.0, 6.0), |ui| ui.row(lay().gap(26.0).align(Align::Start), |ui| {
+                ui.col(lay().weight(11.0).min_w(280.0), |ui| start_side(ui, ctx, s, p, free));
                 if s.ready() { ui.col(lay().weight(10.0).min_w(260.0), |ui| ui.enabled(free, |ui| end_side(ui, ctx, s, p))); }
             }));
             ui.divider();
-            ui.row(lay().min_h(66.0).pads(24.0, 0.0, 24.0, 14.0).gap(14.0), |ui| foot(ui, ctx, s, p));
-        });
+            ui.row(lay().min_h(70.0).pad_xy(24.0, 10.0).gap(14.0), |ui| foot(ui, ctx, s, p));
+        }));
         // Another place, or a shorter cut: the picture follows.
         if (s.site, s.start, s.end) != was && was.0 != s.site && let Some(v) = &mut p.preview { v.follow(ui, s); }
         self.phone_card(ui, ctx);
@@ -155,7 +155,7 @@ fn remember(s: &Share, ctx: &mut Ctx) { if ctx.settings.share != s.prefs { ctx.s
 
 // ---------------------------------------------------------------- the clip
 
-fn start_side(ui: &mut Ui, ctx: &mut Ctx, s: &mut Share, p: &mut Panel, free: bool, _shut: &mut bool) {
+fn start_side(ui: &mut Ui, ctx: &mut Ctx, s: &mut Share, p: &mut Panel, free: bool) {
     let Some(v) = &mut p.preview else {
         // Read soon, brought down from the cloud, or not to be read at all.
         let (back, ink) = (ui.theme.tile, ui.theme.on_video.fade(0.3));
@@ -221,17 +221,17 @@ fn tile(ui: &mut Ui, chosen: bool, l: Lay, across: bool, f: impl FnOnce(&mut Ui,
     if across { ui.sensed_row(l.gap(12.0), sense, write) } else { ui.sensed_col(l.gap(8.0), sense, write) }
 }
 /// A choice of several that go together: a small pill.
-fn pill(ui: &mut Ui, on: bool, words: &str, mark: impl FnOnce(&mut Ui, Color)) -> bool {
-    let r = ui.sensed_row(lay().fit().h(32.0).pad_xy(12.0, 0.0).gap(8.0).radius(16.0).center(), Sense::CLICK | Sense::FOCUS, |ui, r| {
+fn pill(ui: &mut Ui, on: bool, words: &str, mark: impl FnOnce(&mut Ui, Color)) -> Response {
+    let r = ui.sensed_row(lay().fit().h(32.0).pad_xy(11.0, 0.0).gap(8.0).radius(16.0).center(), Sense::CLICK | Sense::FOCUS, |ui, r| {
         let (h, k) = (ui.fade(r.id.with("h"), r.hovered), ui.fade(r.id.with("on"), on));
         let th = &ui.theme;
         let (fill, line, ink) = (th.field.mix(th.card_hover, h).mix(th.accent_soft, k), Color::CLEAR.mix(th.accent_text, k), th.text2.mix(th.text, h.max(k)));
         ui.under(|p| { let b = p.rect(); p.fill(b, 16.0, fill); p.stroke(b, 16.0, 1.25, line); });
         mark(ui, ink);
-        ui.text(Text::new(words).size(12.5).medium().color(ink));
+        if !words.is_empty() { ui.text(Text::new(words).size(12.5).medium().color(ink)); }
     });
     ui.name(r.id, words, Role::Choice);
-    r.clicked
+    r
 }
 fn label(ui: &mut Ui, words: &str) { ui.text(Text::new(words).semi().muted()); }
 
@@ -244,7 +244,7 @@ fn end_side(ui: &mut Ui, ctx: &mut Ctx, s: &mut Share, p: &mut Panel) {
     let mut to = None;
     ui.grid(places.len() as u32, lay().gap(8.0), |ui| for &site in places {
         let words = name(site);
-        let r = ui.key(site.id(), |ui| tile(ui, s.site == Some(site), lay().h(84.0).pad_xy(4.0, 0.0), false, |ui, _| {
+        let r = ui.key(site.id(), |ui| tile(ui, s.site == Some(site), lay().h(84.0).pad_xy(1.0, 0.0), false, |ui, _| {
             if let Some(l) = logo(site) { logo_mark(ui, l, 38.0); }
             ui.text(Text::new(words.as_str()).size(12.0).medium().center());
         }));
@@ -293,7 +293,9 @@ fn end_side(ui: &mut Ui, ctx: &mut Ctx, s: &mut Share, p: &mut Panel) {
         if !s.picture { gif_tile(ui, ctx, s, p); }
     });
     too_long(ui, s, p);
-    words_and_sound(ui, ctx, s, p);
+    caption(ui, ctx, s, p);
+    if s.names.len() > 1 { sound(ui, s); }
+    premium(ui, ctx, s);
     ui.space(10.0);
 }
 /// Everywhere: which sites.
@@ -301,7 +303,7 @@ fn picks(ui: &mut Ui, s: &mut Share) {
     let mut hit = None;
     ui.wrap(lay().gap(6.0).align(Align::Center), |ui| for (n, site) in rules::EVERYWHERE.into_iter().enumerate() {
         let on = s.picks[n];
-        if ui.key(n, |ui| pill(ui, on, &name(site), |ui, c| { ui.canvas(lay().size(14.0, 14.0), Sense::NONE, |p, _| { let r = p.rect(); if on { p.icon("check", r, c); } else { p.ring(r.center(), 6.0, 1.5, c.fade(0.6)); } }); })) { hit = Some(n); }
+        if ui.key(n, |ui| pill(ui, on, &name(site), |ui, c| { ui.canvas(lay().size(14.0, 14.0), Sense::NONE, |p, _| { let r = p.rect(); if on { p.icon("check", r, c); } else { p.ring(r.center(), 6.0, 1.5, c.fade(0.6)); } }); })).clicked { hit = Some(n); }
     });
     if let Some(n) = hit { s.picks[n] = !s.picks[n]; s.fit(); s.edited(); }
 }
@@ -351,7 +353,7 @@ fn copy_tile(ui: &mut Ui, ctx: &mut Ctx, s: &mut Share, p: &mut Panel) {
         ui.text(Text::new(copy_words(&t("share.copy"), k, done)).medium().color(c));
     });
     ui.name(r.id, &t("share.copy"), Role::Button);
-    ui.tip(&r, t("share.copyTip"));
+    if !p.sizes { ui.tip(&r, t("share.copyTip")); }
     if r.drag_started { drag_out(ui, ctx, s, p); }
     if r.clicked {
         if k.is_some() { if let Some((_, j, _)) = &p.copy { j.cancel(); } }
@@ -422,35 +424,39 @@ fn too_long(ui: &mut Ui, s: &mut Share, p: &Panel) {
 
 // ---------------------------------------------------------------- the words, the sound
 
-fn words_and_sound(ui: &mut Ui, ctx: &mut Ctx, s: &mut Share, p: &mut Panel) {
-    if s.names.len() > 1 {
-        ui.space(16.0);
-        label(ui, &t("viewer.sound"));
-        ui.space(8.0);
-        let mut hit = None;
-        ui.wrap(lay().gap(6.0), |ui| {
-            for n in 0..s.names.len() {
-                let on = s.sound.contains(&n);
-                let icon = match s.names[n].as_str() { _ if n == 0 => "speaker-high", "Game" => "game-controller", "Microphone" => "microphone", "Discord" => "chats-circle", _ => "waveform" };
-                let words = s.track_name(n);
-                if ui.key(n, |ui| pill(ui, on, &words, |ui, c| { ui.icon(icon, 15.0, c); })) { hit = Some(n); }
-            }
-            if ui.key("none", |ui| pill(ui, s.sound.is_empty(), &t("share.noSound"), |ui, c| { ui.icon("speaker-slash", 15.0, c); })) { s.sound.clear(); s.edited(); }
-        });
-        if let Some(n) = hit { s.press_track(n); }
-    }
-    // Only where it changes something: a clip or a text longer than X takes without it.
-    let x = matches!(s.site, Some(Site::X)) || s.site == Some(Site::All) && s.picks[0];
-    let free = rules::spec(Site::X, false);
-    if x && (s.premium() || s.seconds() > free.seconds || rules::caption_fit(Site::X, false, &s.caption).is_some_and(|f| !f.fits())) {
-        ui.space(12.0);
-        let words = t("share.premium");
-        let mut on = s.premium();
-        let r = ui.row(lay().min_h(34.0).gap(12.0), |ui| { ui.text_in(Text::new(words.as_str()).semi(), lay().grow()); ui.toggle(&mut on) });
-        ui.name(r.id, &words, Role::Toggle);
-        ui.tip(&r, t("share.premiumTip"));
-        if r.changed { s.prefs.x_premium = Some(on); ctx.settings.share.x_premium = Some(on); ctx.saved(); s.fit(); s.edited(); }
-    }
+fn sound(ui: &mut Ui, s: &mut Share) {
+    ui.space(16.0);
+    label(ui, &t("viewer.sound"));
+    ui.space(8.0);
+    let mut hit = None;
+    ui.wrap(lay().gap(6.0), |ui| {
+        for n in 0..s.names.len() {
+            let on = s.sound.contains(&n);
+            let icon = match s.names[n].as_str() { _ if n == 0 => "speaker-high", "Game" => "game-controller", "Microphone" => "microphone", "Discord" => "chats-circle", _ => "waveform" };
+            let words = s.track_name(n);
+            if ui.key(n, |ui| pill(ui, on, &words, |ui, c| { ui.icon(icon, 15.0, c); })).clicked { hit = Some(n); }
+        }
+        let r = ui.key("none", |ui| pill(ui, s.sound.is_empty(), "", |ui, c| { ui.icon("speaker-slash", 15.0, c); }));
+        let words = t("share.noSound");
+        ui.name(r.id, &words, Role::Choice);
+        ui.tip(&r, words);
+        if r.clicked { s.sound.clear(); s.edited(); }
+    });
+    if let Some(n) = hit { s.press_track(n); }
+}
+/// Only where it changes something: a clip or a text longer than X takes without it.
+fn premium(ui: &mut Ui, ctx: &mut Ctx, s: &mut Share) {
+    let x = s.site == Some(Site::X) || s.site == Some(Site::All) && s.picks[0];
+    if !x || !(s.premium() || s.seconds() > rules::spec(Site::X, false).seconds || rules::caption_fit(Site::X, false, &s.caption).is_some_and(|f| !f.fits())) { return; }
+    ui.space(12.0);
+    let words = t("share.premium");
+    let mut on = s.premium();
+    let r = ui.row(lay().min_h(34.0).gap(12.0), |ui| { ui.text_in(Text::new(words.as_str()).semi(), lay().grow()); ui.toggle(&mut on) });
+    ui.name(r.id, &words, Role::Toggle);
+    ui.tip(&r, t("share.premiumTip"));
+    if r.changed { s.prefs.x_premium = Some(on); ctx.settings.share.x_premium = Some(on); ctx.saved(); s.fit(); s.edited(); }
+}
+fn caption(ui: &mut Ui, ctx: &Ctx, s: &mut Share, p: &mut Panel) {
     if !s.has_caption() { return; }
     ui.space(16.0);
     ui.row(lay().gap(10.0), |ui| {
@@ -520,12 +526,11 @@ fn foot(ui: &mut Ui, ctx: &mut Ctx, s: &mut Share, p: &mut Panel) {
 fn choosing(ui: &mut Ui, ctx: &mut Ctx, s: &mut Share, p: &mut Panel) {
     ui.col(lay().grow().gap(3.0), |ui| {
         if let Some(why) = s.trouble() { let c = ui.theme.warning; ui.row(lay().gap(8.0), |ui| { ui.icon("warning", 16.0, c); ui.text_in(Text::new(why).color(c).wrap(), lay().grow()); }); return; }
-        if let Some((plan, bytes)) = s.plan() {
-            let line = format!("{}×{} · {} {} · {}", plan.width, plan.height, plan.fps.round(), t("unit.fps"), duration(plan.seconds.round() as u64));
-            ui.text(Text::new(format!("{} · ≈ {}", ltr(&line), model::size(bytes))).size(12.5));
+        if let Some((plan, _)) = s.plan() {
+            ui.text(Text::new(format!("{}×{} · {} {}", plan.width, plan.height, plan.fps.round(), t("unit.fps"))).size(12.5).ltr());
         }
         let mut words = s.limits().unwrap_or_default();
-        if s.site.is_some_and(|x| x != Site::Streamable) && s.windows && s.targets().iter().any(|&x| !s.signed.has(x)) { if !words.is_empty() { words.push_str(" · "); } words.push_str(&t("share.signInOnce")); }
+        if s.site.is_some_and(|x| x != Site::Streamable) && s.windows && s.targets().iter().any(|&x| !s.signed.has(x)) { if !words.is_empty() { words.push_str(if words.ends_with(['.', '。']) { " " } else { " · " }); } words.push_str(&t("share.signInOnce")); }
         if !words.is_empty() { ui.text(Text::new(words).size(12.0).muted().lines(2)); }
     });
     let words = s.go_label();
