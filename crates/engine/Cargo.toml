@@ -1,0 +1,21 @@
+[package]
+name = "kairos-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+kairos-core.workspace = true
+kairos-win.workspace = true
+kairos-media.workspace = true
+kairos-voice.workspace = true
+windows.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[[bin]]
+name = "Kairos"
+path = "src/main.rs"
+
+[lints]
+workspace = true

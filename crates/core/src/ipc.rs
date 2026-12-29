@@ -1,0 +1,109 @@
+//! What the window and the engine say to each other: one line of JSON each way over a named pipe.
+//! The window connects, writes one `Request` line, reads one `Reply` line, and may go on; the engine does nothing between.
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "do", rename_all = "kebab-case")]
+pub enum Request {
+    /// Any hotkey action: save, quick, toggle, record, pauseRecord, screenshot, mark, length1..3.
+    Action { id: String },
+    Status,
+    Caps,
+    /// The settings file was saved: read it again and change only what differs.
+    Apply,
+    /// Volumes and mutes while a slider moves; nothing is saved.
+    Live { rows: Vec<LiveRow> },
+    /// Sound levels (0..1, by row id) for the Audio page, while it asks.
+    Levels,
+    /// A hotkey box has focus: keys typed there run nothing for a few seconds (asked again while it lasts).
+    Typing { on: bool },
+    Voice { op: VoiceOp },
+    TrophyTest,
+    DeleteLast,
+    Exit,
+    Restart,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum VoiceOp { Enroll, Test, Cancel, Delete, EnrollShot, DeleteShot }
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LiveRow { pub id: String, pub volume: f64, pub muted: bool }
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "is", rename_all = "kebab-case")]
+pub enum Reply {
+    Ok,
+    Error { text: String },
+    Status(Box<Status>),
+    Caps(Box<Caps>),
+    Levels { rows: Vec<(String, f32)> },
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Status {
+    pub version: String,
+    pub pid: u32,
+    /// The replay runs; `paused`: the user stopped it; `waiting_for_game`: "only while gaming" and no game.
+    pub replay: bool,
+    pub paused: bool,
+    pub waiting_for_game: bool,
+    pub replay_seconds: u32,
+    pub replay_target: u32,
+    pub replay_on_disk: bool,
+    pub recording: bool,
+    pub recording_paused: bool,
+    pub recording_seconds: f64,
+    pub recording_bytes: u64,
+    pub fps: f64,
+    pub dropped: u64,
+    pub encoder: String,
+    pub gpu: String,
+    pub width: u32,
+    pub height: u32,
+    pub game: String,
+    pub last_clip: Option<String>,
+    pub last_shot: Option<String>,
+    /// A key of the language files (or plain text) to show as the trouble now.
+    pub error: Option<String>,
+    pub clips_folder: String,
+    pub camera_on: bool,
+    pub quiet_rows: Vec<String>,
+    pub voice: VoiceStatus,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct VoiceStatus {
+    /// "", "listening", "enrolling", "testing", "no-mic", "error".
+    pub state: String,
+    pub samples: u32,
+    pub needed: u32,
+    pub has_phrase: bool,
+    pub has_shot_phrase: bool,
+    /// The last test: heard the phrase or not.
+    pub heard: Option<bool>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Caps {
+    pub monitors: Vec<Monitor>,
+    pub windows: Vec<Named>,
+    pub mics: Vec<Named>,
+    pub speakers: Vec<Named>,
+    pub cameras: Vec<Named>,
+    /// Hardware encoders that start on this PC: "h264", "hevc", "av1".
+    pub encoders: Vec<String>,
+    pub gpu: String,
+    /// Apps with sound now (exe without ".exe", shown name).
+    pub audio_apps: Vec<Named>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Named { pub id: String, pub name: String }
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Monitor { pub id: String, pub name: String, pub width: u32, pub height: u32, pub hz: u32, pub primary: bool, pub hdr: bool }

@@ -1,0 +1,18 @@
+[package]
+name = "kairos-editor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+kairos-core.workspace = true
+kairos-win.workspace = true
+kairos-media.workspace = true
+kairos-uikit.workspace = true
+kairos-captions.workspace = true
+windows.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,13 @@
+[package]
+name = "kairos-uikit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+kairos-core.workspace = true
+kairos-win.workspace = true
+windows.workspace = true
+
+[lints]
+workspace = true

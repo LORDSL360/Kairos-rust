@@ -1,0 +1,15 @@
+[package]
+name = "kairos-gaming"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+kairos-core.workspace = true
+kairos-win.workspace = true
+windows.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true
