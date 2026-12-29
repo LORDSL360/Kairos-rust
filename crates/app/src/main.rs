@@ -51,12 +51,18 @@ fn main() {
     std::process::exit(open.is_err() as i32);
 }
 
-/// Uninstall: what Kairos changed outside its own folders goes back: the ReShade looks in games, a screen's colours.
+/// Uninstall: what Kairos changed outside its own folders goes back (the ReShade looks in games, a screen's colours), and its
+/// working files go: the captions engine, the sites' sign-ins, pictures. Settings, drafts and Smart Save's phrases stay.
 fn clean_up() {
-    let (settings, _) = Settings::load(&kairos_win::locale());
-    kairos_gaming::filters::remove_all(&settings.filters);
-    if kairos_core::paths::local().join("colours-restore.txt").exists() {
+    use kairos_core::paths;
+    if paths::settings_file().exists() { kairos_gaming::filters::remove_all(&Settings::load(&kairos_win::locale()).0.filters); }
+    if paths::local().join("colours-restore.txt").exists() {
         // Starting puts back what an earlier run left; it ends with everything restored.
         drop(kairos_gaming::vibrance::Vibrance::start(|_| {}));
     }
+    for d in ["captions", "WebView", "replay", "Share", "Shaders", "Waves", "steam-icons", "steam-shots", "thumbs", "updates"] {
+        let d = paths::local().join(d);
+        if d.is_dir() && let Err(e) = std::fs::remove_dir_all(&d) { warn!("clean up: {}: {e}", d.display()); }
+    }
+    let _ = std::fs::remove_file(paths::local().join("signed-in.txt"));
 }

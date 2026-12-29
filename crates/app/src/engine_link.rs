@@ -191,6 +191,8 @@ fn run(s: &Shared, jobs: &Receiver<Job>, waker: &Waker) {
         if !look || (levels && now - looked < every as i64 * 10_000) { continue; }
         looked = now;
         let mut status = match ask(&Request::Status) { Some(Reply::Status(b)) => Some(b), _ => None };
+        // One that ran and ended was told to: by the user, or by the setup.
+        launched |= status.is_some();
         // The window alone records nothing: the recorder starts with it.
         if status.is_none() && !launched {
             launched = true;

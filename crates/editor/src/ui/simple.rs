@@ -48,7 +48,7 @@ pub fn row(ui: &mut Ui, st: &mut EditorState, words: bool) {
             let (icon, name) = look(x);
             if ui.key(x, |ui| tile(ui, icon, &t(name), st.tile == Some(x), true, false, words)).clicked { hit = Some(x); }
         }
-        if !picture { ui.space(6.); if tile(ui, "plus", &t("editor.addMedia"), st.busy_adding(), true, true, words).clicked { st.pick(Pick::Any, Place::End); } ui.space(6.); }
+        if !picture { ui.space(6.); let (long, short) = (t("editor.addMedia"), t("editor.lib.media")); let name = if words && ui.measure(kairos_uikit::Text::new(long.as_str()).size(12.)).x > 74. { short } else { long }; if tile(ui, "plus", &name, st.busy_adding(), true, true, words).clicked { st.pick(Pick::Any, Place::End); } ui.space(6.); }
         if tile(ui, "trash", &t("editor.delete"), false, st.can_delete(), false, words).clicked { st.delete(true); }
     });
     if let Some(x) = hit { press(st, x); }

@@ -18,7 +18,7 @@ it talks to Windows and your graphics card directly.
 - **Pictures stay on the graphics card.** The screen is taken once per recorded frame, converted and encoded on the card's own video encoder (NVIDIA, AMD or Intel). Nothing is copied through RAM.
 - **The replay lives on the disk,** encrypted, not in RAM (RAM is a choice).
 - **It sleeps when there is nothing to do.** With *Only record while gaming* on, everything is released when no game is in front.
-- **Nothing is injected into your game.**
+- **Recording puts nothing into your game.** Only the ReShade looks do, in the folder of a game you add yourself, and they are taken out again when you remove it or uninstall.
 
 <!-- MEASURED -->
 
@@ -43,7 +43,7 @@ Download **Kairos-Setup.exe** from the [latest release](https://github.com/LORDS
 Windows may warn about an unknown publisher, because the setup is not signed: **More info**, then **Run anyway**.
 
 Needs Windows 10 (2004) or newer, 64-bit, and a graphics card with a video encoder.
-Settings from the original Kairos are carried over on the first run, and your clips stay where they are. Quit the original first, since both use the same keys.
+On the first run your settings, starred clips and Smart Save phrases are carried over from the original Kairos, and your clips stay where they are. Quit the original first, since both use the same keys.
 
 | Key | Does |
 |---|---|
@@ -55,7 +55,7 @@ Settings from the original Kairos are carried over on the first run, and your cl
 ## Privacy
 
 No account, no telemetry. Kairos goes online only to look for an update, to post what you share, to make a Discord link you ask for, to download the captions engine after you agree,
-and to fetch a game's picture from Steam. The replay on the disk is encrypted with a key that exists only while Kairos runs.
+and to fetch a game's and an achievement's picture from Steam. The replay on the disk is encrypted with a key that exists only while Kairos runs.
 
 ## Build
 

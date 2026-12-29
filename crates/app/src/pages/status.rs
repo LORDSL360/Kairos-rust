@@ -175,18 +175,28 @@ impl Here {
             true => ["status.saveNow", "tray.recordStop", if rec_paused { "tray.resumeRecord" } else { "tray.pauseRecord" }, "status.shot"],
             false => ["status.saveNow", "status.record", "status.shot", if paused { "status.resume" } else { "status.pause" }],
         };
-        let need: f32 = words.iter().map(|w| ui.measure(Text::new(t(w)).size(14.0).semi()).x + 36.0 + 28.0).sum();
-        let icons = need + 30.0 < ui.size().x - 260.0;
+        // The row without the side bar, the gaps and the menu's button.
+        let room = ui.size().x - if ui.size().x < 900.0 { 188.0 } else { 334.0 };
+        let each = words.map(|w| ui.measure(Text::new(t(w)).size(14.0).semi()).x + 36.0 + 28.0);
+        let icons = each.iter().sum::<f32>() < room;
+        let least = each.map(|w| if icons { w } else { w - 28.0 });
+        // Then the pause gives up its words: its icon is known, and its tip says them.
+        let short = least.iter().sum::<f32>() > room;
+        let rest: f32 = least.iter().sum::<f32>() - if short { least[if recording { 2 } else { 3 }] - 44.0 } else { 0.0 };
+        // And at last every one its end: the page never grows past the window.
+        let least = least.map(|w| w * (room / rest).min(1.0));
         ui.row(lay().gap(10.0), |ui| {
-            if big_button(ui, &t("status.saveNow"), "scissors", &h.save, (keys, icons), false, Look::Primary, ready) { act = Some("save"); }
+            if big_button(ui, &t("status.saveNow"), "scissors", &h.save, (keys, icons), least[0], Look::Primary, ready) { act = Some("save"); }
             if recording {
-                if big_button(ui, &t("tray.recordStop"), "stop", &h.record, (false, icons), false, Look::Danger, on) { act = Some("record"); }
-                if big_button(ui, &t(if rec_paused { "tray.resumeRecord" } else { "tray.pauseRecord" }), if rec_paused { "record" } else { "pause" }, &h.effective_pause(), (false, icons), false, Look::Soft, on) { act = Some("pauseRecord"); }
-            } else if big_button(ui, &t("status.record"), "record", &h.record, (keys, icons), false, Look::Soft, on) { act = Some("record"); }
-            if big_button(ui, &t("status.shot"), "camera", &h.screenshot, (keys, icons), false, Look::Soft, on) { act = Some("screenshot"); }
+                if big_button(ui, &t("tray.recordStop"), "stop", &h.record, (false, icons), least[1], Look::Danger, on) { act = Some("record"); }
+                let (words, icon) = (t(words[2]), if rec_paused { "record" } else { "pause" });
+                if if short { ui.icon_button(icon, &words).clicked && on } else { big_button(ui, &words, icon, &h.effective_pause(), (false, icons), least[2], Look::Soft, on) } { act = Some("pauseRecord"); }
+            } else if big_button(ui, &t("status.record"), "record", &h.record, (keys, icons), least[1], Look::Soft, on) { act = Some("record"); }
+            if big_button(ui, &t("status.shot"), "camera", &h.screenshot, (keys, icons), least[if recording { 3 } else { 2 }], Look::Soft, on) { act = Some("screenshot"); }
             if !recording {
                 let (words, icon) = if paused { ("status.resume", "play") } else { ("status.pause", "pause") };
-                if big_button(ui, &t(words), icon, &h.toggle_buffer, (keys, icons), true, Look::Soft, on && ctx.settings.replay.enabled) { act = Some("toggle"); }
+                let on = on && ctx.settings.replay.enabled;
+                if if short { ui.icon_button(icon, &t(words)).clicked && on } else { big_button(ui, &t(words), icon, &h.toggle_buffer, (keys, icons), least[3], Look::Soft, on) } { act = Some("toggle"); }
             }
             // The other lengths to save: a menu, as each has its own key too.
             let quick = ctx.settings.replay.quick_enabled;
@@ -205,11 +215,11 @@ impl Here {
 }
 
 /// Its key stands in it where there is room, else in its tip. Whether it was pressed.
-fn big_button(ui: &mut Ui, words: &str, icon: &str, key: &str, (room, icons): (bool, bool), long: bool, kind: Look, on: bool) -> bool {
+fn big_button(ui: &mut Ui, words: &str, icon: &str, key: &str, (room, icons): (bool, bool), least: f32, kind: Look, on: bool) -> bool {
     let b = Button::new(words);
     let b = if icons { b.icon(icon) } else { b }.keys(if room { key } else { "" }).kind(kind).large().enabled(on);
-    // What has the longest words takes the room they need, the others share the rest.
-    let r = ui.key(icon, |ui| if (long || !icons) && kind != Look::Primary { b.show(ui) } else { b.grow().show(ui) });
+    // Even shares of the row, but none narrower than its words.
+    let r = ui.key(icon, |ui| ui.row(lay().grow().min_w(least), |ui| b.grow().show(ui)));
     if !room && !key.is_empty() { ui.tip(&r, ltr(key)); }
     r.clicked
 }
