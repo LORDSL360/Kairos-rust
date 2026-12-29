@@ -14,7 +14,8 @@ jobs:
       # An installer that says an older version than its release would be offered as an update for ever.
       - run: test "$GITHUB_REF_NAME" = "v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
       - run: sudo apt-get update && sudo apt-get install -y mingw-w64 nsis
-      - run: rustup target add x86_64-pc-windows-gnu
+      # The very compiler the setup was tested with.
+      - run: rustup toolchain install 1.100.1 --profile minimal --target x86_64-pc-windows-gnu && rustup default 1.100.1
       - run: tools/dist.sh
       - run: gh release create "$GITHUB_REF_NAME" dist/Kairos-Setup.exe --title "Kairos ${GITHUB_REF_NAME#v}" --notes-file .github/release-notes.md --verify-tag
         env:
