@@ -154,7 +154,9 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(200));
         for i in 1..=100 { assert!(matches!(ask(&Request::Status), Some(Reply::Error { text }) if text == i.to_string()), "{i}"); }
         // One that says nothing, and one whose line never ends: the next is still answered.
-        let open = || std::fs::OpenOptions::new().read(true).write(true).open(kairos_core::info::pipe_name(super::super::session())).unwrap();
+        // The one before may still be let go.
+        let once = || std::fs::OpenOptions::new().read(true).write(true).open(kairos_core::info::pipe_name(super::super::session()));
+        let open = || (0..100).find_map(|_| once().inspect_err(|_| std::thread::sleep(Duration::from_millis(20))).ok()).unwrap();
         let start = Instant::now();
         let silent = open();
         assert!(matches!(ask(&Request::Status), Some(Reply::Error { .. })));
