@@ -18,7 +18,12 @@ struct SmartSavePage {
 }
 
 impl Page for SmartSavePage {
-    fn opened(&mut self, ctx: &mut Ctx) { *self = Default::default(); send(ctx, Request::Caps); }
+    fn opened(&mut self, ctx: &mut Ctx) {
+        *self = Default::default();
+        send(ctx, Request::Caps);
+        #[cfg(debug_assertions)]
+        if ctx.demo && let Ok(v) = std::env::var("KAIROS_VIEW") { demo(ctx, &v); }
+    }
     fn closed(&mut self, ctx: &mut Ctx) {
         ctx.engine.look_every(1000, false);
         if status(ctx).is_some_and(|s| matches!(s.voice.state.as_str(), "enrolling" | "testing")) { send(ctx, Request::Voice { op: VoiceOp::Cancel }); }
@@ -54,6 +59,16 @@ impl Page for SmartSavePage {
         if ui.ask(&mut open, Question { title: &q.0, text: "", yes: &q.1, no: &q.2, danger: true }) { send(ctx, Request::Voice { op: if shot { VoiceOp::DeleteShot } else { VoiceOp::Delete } }); }
         if !open { self.delete = None; }
     }
+}
+
+/// A made-up state for a picture of the page.
+#[cfg(debug_assertions)]
+fn demo(ctx: &mut Ctx, state: &str) {
+    ctx.settings.voice.enabled = true;
+    let voice = VoiceStatus { state: state.into(), samples: 1, needed: 3, has_phrase: state != "enrolling", heard: Some(true), strength: Some(0.82), message: (state == "enrolling").then(|| "voice.err.different".into()), ..Default::default() };
+    let s = status(ctx).cloned().map(|s| kairos_core::ipc::Status { voice, ..s });
+    let (c, l) = (caps(ctx).cloned(), ctx.engine.load());
+    ctx.engine.pretend(s, c, l);
 }
 
 /// What Smart Save does now, and its colour.

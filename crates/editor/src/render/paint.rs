@@ -25,6 +25,10 @@ fn color(s: &str) -> [u8; 3] { parse_color(s).unwrap_or([255; 3]) }
 fn lighter(c: [u8; 3], k: f32) -> [u8; 3] { c.map(|v| (v as f32 + (255. - v as f32) * k) as u8) }
 fn at(x: f64, y: f64) -> Vector2 { Vector2 { x: x as f32, y: y as f32 } }
 
+fn round_ends() -> D2D1_STROKE_STYLE_PROPERTIES1 {
+    D2D1_STROKE_STYLE_PROPERTIES1 { startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_ROUND, dashCap: D2D1_CAP_STYLE_ROUND, lineJoin: D2D1_LINE_JOIN_ROUND, miterLimit: 10., ..Default::default() }
+}
+
 /// Something drawn: its texture and the box it fills, in pixels of the frame at the size it was drawn.
 pub struct Drawn { pub target: Target, pub x: f64, pub y: f64, pub scale: f64 }
 
@@ -58,7 +62,7 @@ impl Painter {
             let dc = device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
             dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-            let round = d2d.CreateStrokeStyle(&D2D1_STROKE_STYLE_PROPERTIES1 { startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_ROUND, dashCap: D2D1_CAP_STYLE_ROUND, lineJoin: D2D1_LINE_JOIN_ROUND, miterLimit: 10., ..Default::default() }, None)?;
+            let round = d2d.CreateStrokeStyle(&round_ends(), None)?;
             Ok(Painter { gpu: gpu.clone(), d2d, device, dc, letters: Letters::new()?, round, kept: HashMap::new(), bytes: 0, now: 0 })
         }
     }
@@ -125,7 +129,7 @@ impl Painter {
             self.dc.Clear(None);
             self.dc.SetTransform(&Matrix3x2 { m11: scale as f32, m12: 0., m21: 0., m22: scale as f32, m31: -x as f32, m32: -y as f32 });
             let made = match (&item.what, &layout) {
-                (What::Text(t), Some((l, m))) => self.text(t, l, m, &state, w, h),
+                (What::Text(t), Some((l, m))) => text(&self.d2d, &self.dc, &self.round, t, l, m, &state, w, h),
                 (What::Stroke(s), _) => self.stroke(s, w, h),
                 (What::Shape(s), _) => self.shape(s, w, h),
                 _ => Ok(()),
@@ -138,70 +142,6 @@ impl Painter {
         self.bytes += (d.target.width * d.target.height * 4) as usize;
         self.kept.insert(key, (d.clone(), self.now));
         Ok(Some(d))
-    }
-
-    unsafe fn text(&self, t: &Text, l: &IDWriteTextLayout, m: &DWRITE_TEXT_METRICS, state: &State, w: f64, h: f64) -> Result<()> {
-        unsafe {
-            let size = (t.size * h).max(1.) as f32;
-            let (left, top, bw, bh) = ((t.rect.x * w) as f32, (t.rect.y * h) as f32, (t.rect.w * w) as f32, (t.rect.h * h) as f32);
-            let origin = Vector2 { x: left + Letters::inset(t, h) as f32, y: top + (bh - m.height) / 2. };
-            let own = color(&t.color);
-            let second = t.second.as_deref().and_then(parse_color);
-            let brush = |c: D2D1_COLOR_F| self.dc.CreateSolidColorBrush(&c, None);
-            let round = match t.style { TextStyle::Box => 0.18, TextStyle::Pill => 0.5, _ => 0. };
-            if round > 0. {
-                let r = D2D_RECT_F { left, top, right: left + bw, bottom: top + bh };
-                self.dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: bh.min(bw) * round, radiusY: bh.min(bw) * round }, &brush(second.map_or(BACKING, |c| rgb(c, 0.9)))?);
-            }
-            // Places in the text as DirectWrite counts them.
-            let utf16 = |bytes: usize| t.text[..bytes].encode_utf16().count() as u32;
-            let all = utf16(t.text.len());
-            // Letters not typed yet keep their places and are not seen.
-            let hidden = brush(D2D1_COLOR_F::default())?;
-            if state.typed < t.text.len() { let from = utf16(state.typed); l.SetDrawingEffect(&hidden, DWRITE_TEXT_RANGE { startPosition: from, length: all - from })?; }
-            // One shape for each run of letters.
-            let shapes = |dx: f32| -> Result<Vec<ID2D1Geometry>> {
-                let made = std::cell::RefCell::new(vec![]);
-                let r: IDWriteTextRenderer = Shapes { d2d: self.d2d.clone(), hidden: hidden.clone().cast()?, made }.into();
-                l.Draw(None, &r, origin.x + dx, origin.y + dx)?;
-                Ok(r.cast_object::<Shapes>()?.made.take())
-            };
-            let word = t.style == TextStyle::Words;
-            let edge = second.filter(|_| !word).unwrap_or(if is_light(own) { [0; 3] } else { [255; 3] });
-            let edged = |all: &[ID2D1Geometry], c: D2D1_COLOR_F, width: f32| -> Result<()> {
-                let b = brush(c)?;
-                for g in all { self.dc.DrawGeometry(g, &b, (size * width).max(1.), &self.round); }
-                Ok(())
-            };
-            let filled = |all: &[ID2D1Geometry], c: D2D1_COLOR_F| -> Result<()> {
-                let b = brush(c)?;
-                for g in all { self.dc.FillGeometry(g, &b, None); }
-                Ok(())
-            };
-            let halo = |all: &[ID2D1Geometry], strength: f32| -> Result<()> {
-                for (width, alpha) in [(0.44, 0.10), (0.32, 0.16), (0.21, 0.24), (0.11, 0.34)] { edged(all, rgb(own, alpha * strength), width)?; }
-                Ok(())
-            };
-            match t.style {
-                TextStyle::Shadow => filled(&shapes((size * 0.07).max(1.))?, rgb(edge, 0.85))?,
-                TextStyle::Outline | TextStyle::Words => edged(&shapes(0.)?, rgb(edge, 1.), 0.14)?,
-                TextStyle::Glow => halo(&shapes(0.)?, 0.6)?,
-                TextStyle::Neon => {
-                    // A tube of light: the colour's halo round letters lit from inside.
-                    let g = shapes(0.)?;
-                    halo(&g, 1.)?;
-                    edged(&g, rgb(own, 1.), 0.05)?;
-                    return filled(&g, rgb(lighter(own, 0.6), 1.));
-                }
-                TextStyle::Plain | TextStyle::Box | TextStyle::Pill => {}
-            }
-            if let Some(word) = state.lit.clone().filter(|r| r.end <= state.typed) {
-                let from = utf16(word.start);
-                l.SetDrawingEffect(&brush(rgb(second.unwrap_or(if own == LIT { [255; 3] } else { LIT }), 1.))?, DWRITE_TEXT_RANGE { startPosition: from, length: utf16(word.end) - from })?;
-            }
-            self.dc.DrawTextLayout(origin, l, &brush(rgb(own, 1.))?, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
-            Ok(())
-        }
     }
 
     unsafe fn stroke(&self, s: &Stroke, w: f64, h: f64) -> Result<()> {
@@ -257,6 +197,72 @@ impl Painter {
     }
 }
 
+/// A text as it shows at a moment, on any target of `d2d`'s.
+#[allow(clippy::too_many_arguments)]
+unsafe fn text(d2d: &ID2D1Factory1, dc: &ID2D1RenderTarget, round_ends: &ID2D1StrokeStyle1, t: &Text, l: &IDWriteTextLayout, m: &DWRITE_TEXT_METRICS, state: &State, w: f64, h: f64) -> Result<()> {
+    unsafe {
+        let size = (t.size * h).max(1.) as f32;
+        let (left, top, bw, bh) = ((t.rect.x * w) as f32, (t.rect.y * h) as f32, (t.rect.w * w) as f32, (t.rect.h * h) as f32);
+        let origin = Vector2 { x: left + Letters::inset(t, h) as f32, y: top + (bh - m.height) / 2. };
+        let own = color(&t.color);
+        let second = t.second.as_deref().and_then(parse_color);
+        let brush = |c: D2D1_COLOR_F| dc.CreateSolidColorBrush(&c, None);
+        let round = match t.style { TextStyle::Box => 0.18, TextStyle::Pill => 0.5, _ => 0. };
+        if round > 0. {
+            let r = D2D_RECT_F { left, top, right: left + bw, bottom: top + bh };
+            dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: bh.min(bw) * round, radiusY: bh.min(bw) * round }, &brush(second.map_or(BACKING, |c| rgb(c, 0.9)))?);
+        }
+        // Places in the text as DirectWrite counts them.
+        let utf16 = |bytes: usize| t.text[..bytes].encode_utf16().count() as u32;
+        let all = utf16(t.text.len());
+        // Letters not typed yet keep their places and are not seen.
+        let hidden = brush(D2D1_COLOR_F::default())?;
+        if state.typed < t.text.len() { let from = utf16(state.typed); l.SetDrawingEffect(&hidden, DWRITE_TEXT_RANGE { startPosition: from, length: all - from })?; }
+        // One shape for each run of letters.
+        let shapes = |dx: f32| -> Result<Vec<ID2D1Geometry>> {
+            let made = std::cell::RefCell::new(vec![]);
+            let r: IDWriteTextRenderer = Shapes { d2d: d2d.clone(), hidden: hidden.clone().cast()?, made }.into();
+            l.Draw(None, &r, origin.x + dx, origin.y + dx)?;
+            Ok(r.cast_object::<Shapes>()?.made.take())
+        };
+        let word = t.style == TextStyle::Words;
+        let edge = second.filter(|_| !word).unwrap_or(if is_light(own) { [0; 3] } else { [255; 3] });
+        let edged = |all: &[ID2D1Geometry], c: D2D1_COLOR_F, width: f32| -> Result<()> {
+            let b = brush(c)?;
+            for g in all { dc.DrawGeometry(g, &b, (size * width).max(1.), round_ends); }
+            Ok(())
+        };
+        let filled = |all: &[ID2D1Geometry], c: D2D1_COLOR_F| -> Result<()> {
+            let b = brush(c)?;
+            for g in all { dc.FillGeometry(g, &b, None); }
+            Ok(())
+        };
+        let halo = |all: &[ID2D1Geometry], strength: f32| -> Result<()> {
+            for (width, alpha) in [(0.44, 0.10), (0.32, 0.16), (0.21, 0.24), (0.11, 0.34)] { edged(all, rgb(own, alpha * strength), width)?; }
+            Ok(())
+        };
+        match t.style {
+            TextStyle::Shadow => filled(&shapes((size * 0.07).max(1.))?, rgb(edge, 0.85))?,
+            TextStyle::Outline | TextStyle::Words => edged(&shapes(0.)?, rgb(edge, 1.), 0.14)?,
+            TextStyle::Glow => halo(&shapes(0.)?, 0.6)?,
+            TextStyle::Neon => {
+                // A tube of light: the colour's halo round letters lit from inside.
+                let g = shapes(0.)?;
+                halo(&g, 1.)?;
+                edged(&g, rgb(own, 1.), 0.05)?;
+                return filled(&g, rgb(lighter(own, 0.6), 1.));
+            }
+            TextStyle::Plain | TextStyle::Box | TextStyle::Pill => {}
+        }
+        if let Some(word) = state.lit.clone().filter(|r| r.end <= state.typed) {
+            let from = utf16(word.start);
+            l.SetDrawingEffect(&brush(rgb(second.unwrap_or(if own == LIT { [255; 3] } else { LIT }), 1.))?, DWRITE_TEXT_RANGE { startPosition: from, length: utf16(word.end) - from })?;
+        }
+        dc.DrawTextLayout(origin, l, &brush(rgb(own, 1.))?, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+        Ok(())
+    }
+}
+
 impl Letters {
     pub fn new() -> Result<Letters> {
         let write: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
@@ -276,6 +282,33 @@ impl Letters {
             f.SetReadingDirection(if t.rtl() { DWRITE_READING_DIRECTION_RIGHT_TO_LEFT } else { DWRITE_READING_DIRECTION_LEFT_TO_RIGHT })?;
             let text: Vec<u16> = t.text.encode_utf16().collect();
             self.write.CreateTextLayout(&text, &f, (t.rect.w * w - 2. * Self::inset(t, h)).max(1.) as f32, 100_000.)
+        }
+    }
+    /// The text as the saved clip shows it, alone on a see-through picture `w` by `h` pixels big (BGRA premultiplied): for the lists
+    /// that show a font or a style in itself. `lit`: its first word is being said. On any thread with COM.
+    pub fn picture(&self, t: &Text, lit: bool, w: u32, h: u32) -> Result<Vec<u8>> {
+        use windows::Win32::Graphics::Imaging::*;
+        use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+        unsafe {
+            let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+            let bitmap = wic.CreateBitmap(w, h, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad)?;
+            let d2d: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let round = d2d.CreateStrokeStyle(&round_ends(), None)?;
+            let to = d2d.CreateWicBitmapRenderTarget(&bitmap, &D2D1_RENDER_TARGET_PROPERTIES { pixelFormat: D2D1_PIXEL_FORMAT { format: BGRA, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 96., dpiY: 96., ..Default::default() })?;
+            let (fw, fh) = (w as f64, h as f64);
+            let l = self.layout(t, fw, fh)?;
+            let mut m = DWRITE_TEXT_METRICS::default();
+            l.GetMetrics(&mut m)?;
+            to.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            to.BeginDraw();
+            to.Clear(None);
+            let state = State { lit: if lit { t.word_ranges().first().cloned() } else { None }, typed: t.text.len() };
+            let made = text(&d2d, &to, &round, t, &l, &m, &state, fw, fh);
+            let ended = to.EndDraw(None, None);
+            made.and(ended)?;
+            let mut px = vec![0; w as usize * h as usize * 4];
+            bitmap.CopyPixels(std::ptr::null(), w * 4, &mut px)?;
+            Ok(px)
         }
     }
     /// How far from its box's sides (pixels) a text that is not centred stands.

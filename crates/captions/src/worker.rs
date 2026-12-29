@@ -241,17 +241,17 @@ mod tests {
     fn a_track_is_read_and_its_speech_found() {
         let wav = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../voice/tests/fixtures/chat_v1_1.wav")).unwrap();
         let mut stereo = wav[44..].chunks_exact(2).flat_map(|b| [i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0; 6]).collect::<Vec<f32>>().into_iter();
-        let source = Source { track: 0, role: Role::Game, label: "Game".into(), on: true };
+        let source = Source { track: 0, role: Role::Microphone, label: "Microphone".into(), on: true };
         let models = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/models");
         let mut steps = vec![];
         let mut next = |out: &mut Vec<f32>| { out.extend(stereo.by_ref().take(1920)); Ok(stereo.len() > 0) };
-        let s = take(&mut next, 5.16, Role::Game, &models, &mut |p| steps.push(p)).unwrap();
+        let s = take(&mut next, 5.16, source.role, &models, &mut |p| steps.push(p)).unwrap();
         assert!((s.samples.len() as i32 - 82_560).abs() < 1200, "{}", s.samples.len());
         assert!(steps.len() > 20 && steps.is_sorted() && *steps.last().unwrap() > 0.95);
         let mut notes = vec![];
         let p = pieces(&source, s, &mut |n| notes.push(n));
         assert!(p.len() == 1 && p[0].start < 0.5 && p[0].seconds() > 4.0, "{} {}", p[0].start, p[0].seconds());
-        assert!(p[0].source == "Game" && p[0].sound.iter().any(|v| v.unsigned_abs() > 2000));
+        assert!(p[0].source == "Microphone" && notes.is_empty() && p[0].sound.iter().any(|v| v.unsigned_abs() > 2000));
     }
     #[test]
     fn players_voice_chat_has_nothing_above_8_khz() {

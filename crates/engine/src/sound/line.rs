@@ -6,6 +6,16 @@ pub struct Line { frames: Box<[[f32; 2]]>, read: i64, loud: i64 }
 impl Line {
     /// Room for `frames` at least between the oldest unread one and the newest.
     pub fn new(frames: usize, start: i64) -> Line { Line { frames: vec![[0.0; 2]; frames.next_power_of_two()].into(), read: start, loud: i64::MIN } }
+    /// Makes room for more, with what is there.
+    pub fn grow(&mut self, frames: usize) {
+        if frames <= self.frames.len() { return; }
+        let mut l = Line::new(frames, self.read);
+        for i in self.read..self.loud.min(self.read + self.frames.len() as i64) { let (from, to) = (self.at(i), l.at(i)); l.frames[to] = self.frames[from]; }
+        l.loud = self.loud;
+        *self = l;
+    }
+    /// The oldest frame not taken yet.
+    pub fn next(&self) -> i64 { self.read }
     fn at(&self, i: i64) -> usize { i as usize & (self.frames.len() - 1) }
     pub fn add(&mut self, at: i64, count: usize, sample: impl Fn(usize) -> [f32; 2]) {
         let from = (self.read - at).max(0) as usize;
@@ -33,28 +43,39 @@ impl Line {
     }
 }
 
-/// Where one capture's packets go.
+/// Where one capture's packets go. `blind`: its times are nonsense, the moment a packet is read counts.
 #[derive(Default)]
-pub struct Place { next: Option<i64>, off: f32 }
-/// Farther off than this (50 ms) is a hole or a jump, not a clock running off.
+pub struct Place { next: Option<i64>, given: i64, off: f32, blind: bool }
+/// Farther off than this (50 ms) is a hole or a jump, not a clock running off; after a loss Windows tells of, 10 ms.
 const JUMP: i64 = 2400;
+const LOST: i64 = 480;
+/// So far off (150 ms) goes a packet without a time before it is taken for a new start.
+const LOOSE: i64 = 7200;
+/// A packet's place: where it starts, how many frames to make of its own, how many of those were given already, whether it
+/// goes on from the last one, and the hole before it.
+#[derive(Debug, PartialEq)]
+pub struct Put { pub at: i64, pub frames: usize, pub lap: usize, pub joined: bool, pub hole: i64 }
 impl Place {
-    /// `due`: the packet's place by its time stamp. Gives where it starts, how many frames to make of its `n`, and
-    /// whether it goes on from the last one.
-    pub fn put(&mut self, due: Option<i64>, n: usize) -> (i64, usize, bool) {
-        let (at, joined) = match (self.next, due) {
-            (Some(next), None) => (next, true),
-            (Some(next), Some(due)) if (due - next).abs() <= JUMP => {
-                self.off += ((due - next) as f32 - self.off) / 64.0;
+    /// `due`: its place by its time stamp; `read`: its place if it ended just now; `broken`: Windows lost some before it.
+    pub fn put(&mut self, due: Option<i64>, read: i64, n: usize, broken: bool) -> Put {
+        let due = due.filter(|_| !self.blind);
+        let far = |next: i64| match due { Some(d) => (d - next).abs() > if broken { LOST } else { JUMP }, None => (read - next).abs() > LOOSE };
+        let to = due.unwrap_or(read);
+        let (at, joined) = match self.next {
+            Some(next) if !far(next) => {
+                if let Some(d) = due { self.off += ((d - next) as f32 - self.off) / 64.0; }
                 (next, true)
             }
-            (_, due) => { self.off = 0.0; (due.unwrap_or(0), false) }
+            _ => { self.off = 0.0; (to, false) }
         };
-        let n = if n < 2 { n } else if self.off > 24.0 { n + 1 } else if self.off < -24.0 { n - 1 } else { n };
-        self.next = Some(at + n as i64);
-        (at, n, joined)
+        let frames = if n < 2 { n } else if self.off > 24.0 { n + 1 } else if self.off < -24.0 { n - 1 } else { n };
+        let last = self.next.unwrap_or(at);
+        let given = if self.next.is_some() { self.given } else { at };
+        self.next = Some(at + frames as i64);
+        self.given = given.max(at + frames as i64);
+        Put { at, frames, lap: (given - at).clamp(0, frames as i64) as usize, joined, hole: (at - last).max(0) }
     }
-    pub fn started(&self) -> bool { self.next.is_some() }
+    pub fn go_blind(&mut self) -> bool { !std::mem::replace(&mut self.blind, true) }
 }
 /// Frame `i` of `out` made from `n` frames: the same ones, or stretched by one.
 pub fn stretched(src: &[f32], n: usize, out: usize, i: usize) -> [f32; 2] {
@@ -63,6 +84,15 @@ pub fn stretched(src: &[f32], n: usize, out: usize, i: usize) -> [f32; 2] {
     let (k, f) = ((x as usize).min(n - 1), x.fract());
     let k1 = (k + 1).min(n - 1);
     [src[2 * k] * (1.0 - f) + src[2 * k1] * f, src[2 * k + 1] * (1.0 - f) + src[2 * k1 + 1] * f]
+}
+/// The same of one channel.
+pub fn stretched_mono(src: &[f32], out: usize, i: usize) -> f32 {
+    let n = src.len();
+    if n == out { return src[i]; }
+    if n < 2 { return src.first().copied().unwrap_or(0.0); }
+    let x = i as f32 * (n - 1) as f32 / (out - 1).max(1) as f32;
+    let k = (x as usize).min(n - 1);
+    src[k] + (src[(k + 1).min(n - 1)] - src[k]) * x.fract()
 }
 
 #[cfg(test)]
@@ -86,7 +116,7 @@ mod tests {
         // A device 200 ppm slow: its 480 frames take a little longer than 10 ms.
         let (mut p, mut worst, mut clock) = (Place::default(), 0f64, 0f64);
         for i in 0..60_000 {
-            let (at, n, _) = p.put(Some(clock.round() as i64), 480);
+            let Put { at, frames: n, .. } = p.put(Some(clock.round() as i64), 0, 480, false);
             if i > 10_000 { worst = worst.max((at as f64 - clock).abs()); }
             assert!((479..=481).contains(&n));
             clock += 480.096;
@@ -96,10 +126,31 @@ mod tests {
     #[test]
     fn a_hole_moves_on() {
         let mut p = Place::default();
-        assert_eq!(p.put(Some(1000), 480), (1000, 480, false));
-        assert_eq!(p.put(Some(1490), 480), (1480, 480, true));
-        assert_eq!(p.put(Some(9000), 480), (9000, 480, false));
-        assert_eq!(p.put(None, 480), (9480, 480, true));
+        let mut put = |due, read, broken| { let r = p.put(due, read, 480, broken); (r.at, r.lap, r.joined, r.hole) };
+        assert_eq!(put(Some(1000), 0, false), (1000, 0, false, 0));
+        assert_eq!(put(Some(1490), 0, false), (1480, 0, true, 0));
+        assert_eq!(put(Some(9000), 0, false), (9000, 0, false, 7040));
+        assert_eq!(put(None, 9500, false), (9480, 0, true, 0));
+        assert_eq!(put(Some(10_960), 0, true), (10_960, 0, false, 1000), "a loss that was told is a hole");
+        assert_eq!(put(None, 90_000, false), (90_000, 0, false, 78_560), "no time stamps after a long silence");
+        assert_eq!(put(Some(80_000), 0, false), (80_000, 480, false, 0), "a clock set back gives nothing twice");
+        assert_eq!(put(Some(80_480), 0, false), (80_480, 480, true, 0));
+    }
+    #[test]
+    fn a_blind_one_goes_by_the_reads() {
+        let mut p = Place::default();
+        assert!(p.go_blind() && !p.go_blind());
+        assert_eq!(p.put(Some(5), 9000, 480, false).at, 9000);
+        assert_eq!(p.put(Some(5), 9900, 480, false).at, 9480);
+    }
+    #[test]
+    fn growing_keeps_what_is_there() {
+        let mut l = Line::new(16, 10);
+        l.add(12, 14, |i| [i as f32 + 1.0, 0.0]);
+        l.grow(100);
+        let mut out = [0.0; 40];
+        assert!(l.take(&mut out));
+        assert_eq!((out[4], out[30], out[32]), (1.0, 14.0, 0.0));
     }
     #[test]
     fn stretching_keeps_the_ends() {

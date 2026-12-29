@@ -81,7 +81,7 @@ impl Here {
         self.counts = [all.len(), videos, there.len() - videos];
         let list: Vec<Item> = there.into_iter().filter(|i| match self.show { Show::All => true, Show::Videos => i.kind == Kind::Video, Show::Pictures => i.kind == Kind::Picture }).cloned().collect();
         self.bytes = list.iter().map(|i| i.size).sum();
-        self.days = library::by_day(&list, &clips::local).into_iter().map(|(d, r)| (day_words(d), r)).collect();
+        self.days = library::by_day(&list, &|s| clips::local(s * 1000)).into_iter().map(|(d, r)| (day_words(d), r)).collect();
         self.games = [(String::new(), format!("{} ({})", t("clips.all"), all.len()))].into_iter().chain(library::games(all).into_iter().map(|(g, n)| (g.clone(), format!("{g} ({n})")))).collect();
         if !self.game.is_empty() && !self.games.iter().any(|g| g.0.eq_ignore_ascii_case(&self.game)) { self.game.clear(); self.key = None; return self.work_out(ctx); }
         if !self.chosen.is_empty() { let there: HashSet<&PathBuf> = list.iter().map(|i| &i.path).collect(); self.chosen.retain(|p| there.contains(p)); }
@@ -180,7 +180,7 @@ impl Here {
                     let s = ui.canvas(lay().size(34.0, 34.0).float(Align::End, Align::Start).fade(if starred { 1.0 } else { h }), Sense::CLICK, |p, r| {
                         let c = p.rect().center();
                         p.circle(c, 12.0, veil);
-                        p.icon("star", Rect::around(c, 14.0, 14.0), if starred { gold } else if r.hovered { ink } else { ink.fade(0.8) });
+                        if starred { star(p, c, 7.5, gold); } else { p.icon("star", Rect::around(c, 15.0, 15.0), if r.hovered { ink } else { ink.fade(0.8) }); }
                     });
                     ui.name(s.id, &t("clips.keep"), Role::Toggle);
                     if s.tip(ui, t("clips.keepTip")).clicked { acts.push(Act::Star(vec![i.path.clone()], !i.starred)); }
@@ -196,7 +196,7 @@ impl Here {
                 if h > 0.01 {
                     ui.row(lay().fit().fade(h), |ui| {
                         if ui.icon_toggle("share-fat", &t("clips.share"), 30.0, false).clicked { acts.push(Act::Share(vec![i.path.clone()])); }
-                        if i.kind == Kind::Video && ui.icon_toggle("pencil-simple", &t("viewer.edit"), 30.0, false).clicked { acts.push(Act::Edit(i.path.clone())); }
+                        if ui.icon_toggle("pencil-simple", &t("viewer.edit"), 30.0, false).clicked { acts.push(Act::Edit(i.path.clone())); }
                     });
                 }
             });
@@ -342,6 +342,11 @@ impl Here {
     }
 }
 
+/// A full star.
+fn star(p: &mut Painter, c: Vec2, r: f32, colour: Color) {
+    let points: Vec<Vec2> = (0..10).map(|n| { let (s, k) = (n as f32 * std::f32::consts::PI / 5.0).sin_cos(); let r = if n % 2 == 0 { r } else { r * 0.46 }; c + vec2(s * r, -k * r) }).collect();
+    if let Some(shape) = p.polygon(&points, true) { p.path(&shape, Vec2::ZERO, 1.0, colour); p.path_stroke(&shape, Vec2::ZERO, 1.0, 1.2, colour); }
+}
 /// "Today", "Yesterday", "12 March", "3 May 2025".
 fn day_words(day: (i32, u8, u8)) -> String {
     use windows::Win32::Foundation::SYSTEMTIME;

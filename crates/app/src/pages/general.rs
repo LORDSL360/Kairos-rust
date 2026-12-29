@@ -202,7 +202,7 @@ impl GeneralPage {
                 // The Arabic one is a big file of its own: its line shows once it is here.
                 if n == 1 && self.models[1] == 0 { continue; }
                 ui.divider();
-                let about = if self.models[n] == 0 { t("general.captionsNone") } else { tf("general.captionsSize", &[&(self.models[n] >> 20).max(1).to_string()]) };
+                let about = if self.models[n] == 0 { t("general.captionsNone") } else { t("general.captionsSize").replace(&format!("{{0}} {}", t("unit.mb")), &bytes(self.models[n])) };
                 let gone = ui.setting(&t(title), &about, |ui| self.models[n] > 0 && ui.key(n, |ui| Button::new(&t("general.captionsRemove")).icon("trash").small().show(ui)).clicked);
                 if gone && !ctx.demo {
                     // Captions being made right now hold it: it stays, and the line says so.

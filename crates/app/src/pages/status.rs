@@ -121,12 +121,13 @@ impl Here {
         let c = colour(is, &c);
         let words = t(match is { Is::Unknown | Is::Starting => "status.starting", Is::Offline => "status.offline", Is::Error => "status.error", Is::Paused => "status.paused", Is::Off => "status.off", Is::Waiting => "status.waiting", Is::Active => "status.active" });
         let (held, target) = ctx.engine.status().map_or((0, 0), |s| (s.replay_seconds.min(s.replay_target), s.replay_target.max(1)));
+        let roomy = ui.size().x > 980.0 || !ctx.engine.status().is_some_and(|s| s.recording);
         ui.row(lay().gap(12.0), |ui| {
             ui.canvas(lay().size(12.0, 12.0), Sense::NONE, |p, _| { let m = p.rect().center(); p.circle(m, 6.0, c.fade(0.25)); p.circle(m, 4.0, c); });
             ui.text(Text::new(words).size(20.0).semi().color(ink));
             match is {
                 Is::Active => {
-                    ui.text(Text::new(t("status.buffer")).size(14.0).color(quiet));
+                    if roomy { ui.text(Text::new(t("status.buffer")).size(14.0).color(quiet)); }
                     ui.text(Text::new(format!("{} / {}", duration(held as u64), duration(target as u64))).size(14.0).mono().ltr().color(quiet));
                 }
                 Is::Off => { ui.text(Text::new(t("status.offHint")).size(14.0).color(quiet)); }
@@ -134,6 +135,16 @@ impl Here {
                 _ => {}
             }
             ui.spacer();
+            if let Some(s) = ctx.engine.status().filter(|s| s.recording) {
+                let red = Theme::kairos().danger;
+                let words = t(if s.recording_paused { "toast.recordPaused" } else { "status.recording" });
+                ui.row(lay().fit().gap(8.0), |ui| {
+                    ui.canvas(lay().size(12.0, 12.0), Sense::NONE, |p, _| { let m = p.rect().center(); if s.recording_paused { p.ring(m, 5.0, 2.0, red); } else { p.circle(m, 5.0, red); } });
+                    ui.text(Text::new(words).size(14.0).medium().color(ink));
+                    let time = duration(s.recording_seconds as u64);
+                    ui.text(Text::new(if roomy { format!("{time} • {}", size_words(s.recording_bytes)) } else { time }).size(14.0).mono().ltr().color(quiet));
+                });
+            }
             match is {
                 Is::Offline => if Button::new(&t("status.start")).primary().small().show(ui).clicked { ctx.engine.start(); },
                 Is::Error => if Button::new(&t("status.restart")).primary().small().show(ui).clicked { ctx.engine.send(Request::Restart); },
@@ -150,24 +161,30 @@ impl Here {
 
     fn actions(&mut self, ui: &mut Ui, ctx: &mut Ctx) {
         let s = ctx.engine.status();
-        let (on, recording, rec_paused, time, bytes) = s.map_or((false, false, false, 0.0, 0), |s| (true, s.recording, s.recording_paused, s.recording_seconds, s.recording_bytes));
+        let (on, recording, rec_paused) = s.map_or((false, false, false), |s| (true, s.recording, s.recording_paused));
         let ready = s.is_some_and(|s| s.replay);
         let paused = s.is_some_and(|s| s.paused);
         let h = ctx.settings.hotkeys.clone();
         let mut act = None;
         // The keys show where there is room for them.
         let keys = ui.size().x > 1240.0;
+        // And the icons, unless a language's words are too long for both.
+        let words = match recording {
+            true => ["status.saveNow", "tray.recordStop", if rec_paused { "tray.resumeRecord" } else { "tray.pauseRecord" }, "status.shot"],
+            false => ["status.saveNow", "status.record", "status.shot", if paused { "status.resume" } else { "status.pause" }],
+        };
+        let need: f32 = words.iter().map(|w| ui.measure(Text::new(t(w)).size(14.0).semi()).x + 36.0 + 28.0).sum();
+        let icons = need + 30.0 < ui.size().x - 260.0;
         ui.row(lay().gap(10.0), |ui| {
-            if big_button(ui, &t("status.saveNow"), "scissors", &h.save, keys, Look::Primary, ready) { act = Some("save"); }
+            if big_button(ui, &t("status.saveNow"), "scissors", &h.save, (keys, icons), false, Look::Primary, ready) { act = Some("save"); }
             if recording {
-                let words = ltr(&format!("{} • {}", duration(time as u64), size_words(bytes)));
-                if big_button(ui, &format!("{}  {}", t("status.stopRecord"), words), "stop", &h.record, false, Look::Danger, on) { act = Some("record"); }
-                if big_button(ui, &t(if rec_paused { "tray.resumeRecord" } else { "tray.pauseRecord" }), if rec_paused { "record" } else { "pause" }, &h.effective_pause(), false, Look::Soft, on) { act = Some("pauseRecord"); }
-            } else if big_button(ui, &t("status.record"), "record", &h.record, keys, Look::Soft, on) { act = Some("record"); }
-            if big_button(ui, &t("status.shot"), "camera", &h.screenshot, keys, Look::Soft, on) { act = Some("screenshot"); }
+                if big_button(ui, &t("tray.recordStop"), "stop", &h.record, (false, icons), false, Look::Danger, on) { act = Some("record"); }
+                if big_button(ui, &t(if rec_paused { "tray.resumeRecord" } else { "tray.pauseRecord" }), if rec_paused { "record" } else { "pause" }, &h.effective_pause(), (false, icons), false, Look::Soft, on) { act = Some("pauseRecord"); }
+            } else if big_button(ui, &t("status.record"), "record", &h.record, (keys, icons), false, Look::Soft, on) { act = Some("record"); }
+            if big_button(ui, &t("status.shot"), "camera", &h.screenshot, (keys, icons), false, Look::Soft, on) { act = Some("screenshot"); }
             if !recording {
                 let (words, icon) = if paused { ("status.resume", "play") } else { ("status.pause", "pause") };
-                if big_button(ui, &t(words), icon, &h.toggle_buffer, keys, Look::Soft, on && ctx.settings.replay.enabled) { act = Some("toggle"); }
+                if big_button(ui, &t(words), icon, &h.toggle_buffer, (keys, icons), true, Look::Soft, on && ctx.settings.replay.enabled) { act = Some("toggle"); }
             }
             // The other lengths to save: a menu, as each has its own key too.
             let quick = ctx.settings.replay.quick_enabled;
@@ -186,8 +203,11 @@ impl Here {
 }
 
 /// Its key stands in it where there is room, else in its tip. Whether it was pressed.
-fn big_button(ui: &mut Ui, words: &str, icon: &str, key: &str, room: bool, kind: Look, on: bool) -> bool {
-    let r = ui.key(icon, |ui| Button::new(words).icon(icon).keys(if room { key } else { "" }).kind(kind).large().grow().enabled(on).show(ui));
+fn big_button(ui: &mut Ui, words: &str, icon: &str, key: &str, (room, icons): (bool, bool), long: bool, kind: Look, on: bool) -> bool {
+    let b = Button::new(words);
+    let b = if icons { b.icon(icon) } else { b }.keys(if room { key } else { "" }).kind(kind).large().enabled(on);
+    // What has the longest words takes the room they need, the others share the rest.
+    let r = ui.key(icon, |ui| if (long || !icons) && kind != Look::Primary { b.show(ui) } else { b.grow().show(ui) });
     if !room && !key.is_empty() { ui.tip(&r, ltr(key)); }
     r.clicked
 }

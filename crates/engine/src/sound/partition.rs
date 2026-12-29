@@ -37,10 +37,10 @@ pub fn is_mixer(name: &str) -> bool {
 }
 
 /// Windows's own and game libraries: their tree holds far more than the game.
-const NEVER_LAUNCHERS: [&str; 26] = [
+const NEVER_LAUNCHERS: [&str; 27] = [
     "explorer", "svchost", "services", "wininit", "winlogon", "userinit", "sihost", "dwm", "csrss", "smss", "system", "runtimebroker", "steam",
     "steamwebhelper", "epicgameslauncher", "epicwebhelper", "galaxyclient", "galaxyclientservice", "upc", "ubisoftconnect", "eadesktop",
-    "eabackgroundservice", "origin", "xboxpcapp", "gamelaunchhelper", "playnite.desktopapp",
+    "eabackgroundservice", "origin", "xboxpcapp", "gamelaunchhelper", "playnite.desktopapp", "playnite.fullscreenapp",
 ];
 
 struct Tree<'a> { by: HashMap<u32, &'a Proc>, children: HashMap<u32, Vec<u32>>, look: &'a dyn Look }
@@ -89,6 +89,16 @@ impl<'a> Tree<'a> {
             match self.parent(pid) { Some(p) if p.name.eq_ignore_ascii_case(&self.by[&pid].name) || inside(p.pid) => pid = p.pid, _ => break }
         }
         pid
+    }
+}
+
+/// Processes and all below them, as the parents' ids say.
+pub fn under(procs: &[Proc], tops: &[u32]) -> HashSet<u32> {
+    let mut all: HashSet<u32> = tops.iter().copied().filter(|&p| p != 0).collect();
+    loop {
+        let before = all.len();
+        for p in procs { if all.contains(&p.parent) { all.insert(p.pid); } }
+        if all.len() == before { return all; }
     }
 }
 

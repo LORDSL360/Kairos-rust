@@ -17,6 +17,8 @@ pub struct Gpu {
     /// PCI vendor: 0x10DE NVIDIA, 0x1002 AMD, 0x8086 Intel.
     pub vendor: u32,
     pub name: String,
+    /// The video processor makes video colours to the number (found out once; false: the shader does it).
+    pub(crate) exact: std::sync::OnceLock<bool>,
 }
 // The device is made multithread-protected; the manager is made for sharing between threads.
 unsafe impl Send for Gpu {}
@@ -47,7 +49,7 @@ impl Gpu {
             MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
             let manager = manager.ok_or(E_FAIL)?;
             manager.ResetDevice(&device, token)?;
-            Ok(Arc::new(Gpu { device, context, manager, luid: desc.AdapterLuid, vendor: desc.VendorId, name: kairos_win::from_wide(&desc.Description).trim().to_string() }))
+            Ok(Arc::new(Gpu { device, context, manager, luid: desc.AdapterLuid, vendor: desc.VendorId, name: kairos_win::from_wide(&desc.Description).trim().to_string(), exact: Default::default() }))
         }
     }
     /// The engine's: keeps capture smooth while a game fills the card.
@@ -66,6 +68,18 @@ impl Gpu {
     /// Err: the device is gone (driver reset, card removed); make a new `Gpu`.
     pub fn check(&self) -> Result<()> { unsafe { self.device.GetDeviceRemovedReason() } }
 
+    /// The same picture in a texture of its own.
+    pub(crate) fn copy_of(&self, t: &ID3D11Texture2D) -> Result<ID3D11Texture2D> {
+        let (mut d, mut copy) = (D3D11_TEXTURE2D_DESC::default(), None);
+        unsafe {
+            t.GetDesc(&mut d);
+            self.device.CreateTexture2D(&d, None, Some(&mut copy))?;
+            let copy = copy.ok_or(E_FAIL)?;
+            self.context.CopyResource(&copy, t);
+            Ok(copy)
+        }
+    }
+
     pub(crate) fn texture(&self, width: u32, height: u32, format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, usage: D3D11_USAGE, bind: u32, cpu: u32, data: Option<(&[u8], u32)>) -> Result<ID3D11Texture2D> {
         let desc = D3D11_TEXTURE2D_DESC { Width: width, Height: height, MipLevels: 1, ArraySize: 1, Format: format, SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: usage, BindFlags: bind, CPUAccessFlags: cpu, MiscFlags: 0 };
         let init = data.map(|(d, pitch)| D3D11_SUBRESOURCE_DATA { pSysMem: d.as_ptr() as _, SysMemPitch: pitch, SysMemSlicePitch: 0 });
@@ -78,12 +92,15 @@ impl Gpu {
 unsafe fn create(adapter: Option<&IDXGIAdapter>, kind: D3D_DRIVER_TYPE) -> Result<(ID3D11Device, ID3D11DeviceContext)> {
     let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0];
     let mut last = windows::core::Error::from(E_FAIL);
-    // Without a video engine (a virtual machine, WARP) the device still converts and draws.
-    for flags in [D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_CREATE_DEVICE_BGRA_SUPPORT] {
+    // The driver's helper threads and their memory gain nothing at a handful of calls a picture. Without a video engine (a
+    // virtual machine, WARP) the device still converts and draws.
+    let (video, quiet) = (D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS);
+    for more in [video | quiet, video, D3D11_CREATE_DEVICE_FLAG(0)] {
+        let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | more;
         let (mut device, mut context) = (None, None);
         match unsafe { D3D11CreateDevice(adapter, kind, HMODULE::default(), flags, Some(&levels), D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut context)) } {
             Ok(()) => if let (Some(d), Some(c)) = (device, context) { return Ok((d, c)); },
-            Err(e) => last = e,
+            Err(e) => { kairos_core::info!("graphics device with flags 0x{:X}: {e}", flags.0); last = e; }
         }
     }
     Err(last)

@@ -19,16 +19,25 @@ pub fn snap_delta(moving: &[f64], delta: f64, marks: &[f64], tolerance: f64) -> 
 
 impl Project {
     /// Where an item's bar lies in the edit; none while all of it is cut out.
-    pub fn bar(&self, item: &Item) -> Option<(f64, f64)> {
+    pub fn bar(&self, item: &Item) -> Option<(f64, f64)> { self.bar_on(item, &self.starts()) }
+    /// Where each part starts in the edit, and the edit's end: for `bar_on`, when many bars are asked for.
+    pub fn starts(&self) -> Vec<f64> {
+        let mut at = 0.;
+        let mut all = Vec::with_capacity(self.parts.len() + 1);
+        for i in 0..self.parts.len() { all.push(at); at += self.part_seconds(i); }
+        all.push(at);
+        all
+    }
+    pub fn bar_on(&self, item: &Item, starts: &[f64]) -> Option<(f64, f64)> {
         if item.is_sound() {
-            let end = self.output();
+            let end = starts.last().copied().unwrap_or(0.);
             return (item.start < end).then_some((item.start, item.end.min(end)));
         }
         // Backwards, its end plays first; parts may be out of the source's order.
         self.parts.iter().enumerate().filter_map(|(i, k)| {
             let (a, b) = (k.start.max(item.start), k.end.min(item.end));
             if b - a <= 1e-9 { return None; }
-            let at = self.part_at_output(i);
+            let at = starts[i];
             let of = |s: f64| if k.hold > 0. { (s - k.start) / k.length() * k.hold } else if let Some(r) = self.ramp_at(i) { r.output_at(s - k.start) }
                 else if k.reversed { (k.end - s) / k.speed } else { (s - k.start) / k.speed };
             let (x, y) = (at + of(a), at + of(b));
@@ -37,10 +46,11 @@ impl Project {
     }
     /// What a dragged edge may land on: the ends, the cuts, the playhead, the shown markers and the other bars' edges.
     pub fn snap_marks(&self, moving: &[Id], playhead: f64) -> Vec<f64> {
-        let mut marks = vec![0., playhead];
-        marks.extend((1..=self.parts.len()).map(|i| self.part_at_output(i)));
+        let starts = self.starts();
+        let mut marks = vec![playhead];
+        marks.extend(&starts);
         marks.extend(self.markers.iter().filter(|m| self.part_holding(**m).is_some()).map(|m| self.to_output(*m)));
-        marks.extend(self.items.iter().filter(|i| !moving.contains(&i.id)).filter_map(|i| self.bar(i)).flat_map(|(a, b)| [a, b]));
+        marks.extend(self.items.iter().filter(|i| !moving.contains(&i.id)).filter_map(|i| self.bar_on(i, &starts)).flat_map(|(a, b)| [a, b]));
         marks
     }
     /// The nearest edge before or after the playhead (the Up and Down keys).
@@ -50,7 +60,9 @@ impl Project {
     }
 
     /// The items with this edge dragged to an edit moment, each by as much as the first of them.
-    pub fn with_bar_edges(&self, ids: &[Id], start: bool, output: f64) -> Project {
+    pub fn with_bar_edges(&self, ids: &[Id], start: bool, output: f64) -> Project { self.with_bar_edges_loose(ids, start, output).settled(ids) }
+    /// The same while they are still dragged: they may lie over another bar of their track.
+    pub fn with_bar_edges_loose(&self, ids: &[Id], start: bool, output: f64) -> Project {
         let edge = |i: &Item| { let t = if start { i.start } else { i.end }; if i.is_sound() { t } else { self.to_output(t) } };
         let Some(first) = ids.iter().find_map(|id| self.item(*id)) else { return self.clone() };
         let delta = output - edge(first);
@@ -61,10 +73,11 @@ impl Project {
             let t = if item.is_sound() { to } else { self.to_source(to).unwrap_or(if start { item.start } else { item.end }) };
             p = p.with(if start { item.starting_at(t.min(item.end - MIN_ITEM_SECONDS)) } else { item.ending_at(t.max(item.start + MIN_ITEM_SECONDS)) });
         }
-        p.settled(ids)
+        p
     }
     /// The items moved by `delta` edit seconds, keeping their lengths.
-    pub fn with_bars_moved(&self, ids: &[Id], delta: f64) -> Project {
+    pub fn with_bars_moved(&self, ids: &[Id], delta: f64) -> Project { self.with_bars_moved_loose(ids, delta).settled(ids) }
+    pub fn with_bars_moved_loose(&self, ids: &[Id], delta: f64) -> Project {
         let mut p = self.clone();
         for item in ids.iter().filter_map(|id| self.item(*id)) {
             if self.is_locked(item) { continue; }
@@ -73,7 +86,7 @@ impl Project {
                 else { lim(self.to_source(lim(self.to_output(item.start) + delta, 0., self.output())).unwrap_or(item.start), 0., self.duration() - length) };
             p = p.changed(item.id, |i| (i.start, i.end) = (start, start + length));
         }
-        p.settled(ids)
+        p
     }
     /// A part's edge dragged by `delta` edit seconds: no further than its file, nor over footage another part shows; a still
     /// lasts longer or shorter.

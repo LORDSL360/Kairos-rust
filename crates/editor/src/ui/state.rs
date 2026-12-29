@@ -198,6 +198,19 @@ pub enum Place {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Pick { Any, Video, Sound, Image }
 
+/// What is dragged out of the library, onto the timeline or the picture.
+#[derive(Clone, Debug)]
+pub enum Carry {
+    /// Any new item and how many seconds it lasts.
+    Item(What, f64),
+    /// Pictures and stickers: the file, its pixels and how much of the frame's width it takes.
+    Image(String, u32, u32, f64),
+    Sound(String, f64),
+    /// Goes on the cut nearest to where it is let go.
+    Transition(Transition),
+    Files(Vec<PathBuf>, Place),
+}
+
 enum Loaded { Video(Source), Sound(String, f64), Image(String, u32, u32) }
 
 pub struct EditorState {
@@ -451,6 +464,21 @@ impl EditorState {
         if ids.is_empty() { return; }
         self.edit(|_| next);
         self.choose_items(ids);
+    }
+    /// What was carried out of the library, let go at an edit moment (a click in the library: the playhead).
+    pub fn put(&mut self, what: Carry, at: f64) {
+        let p = self.p();
+        let at = lim(at, 0., p.output());
+        match what {
+            Carry::Files(f, place) => self.add_files_at(f, place, at),
+            Carry::Sound(f, s) => { let (next, ids) = p.with_sounds(&[(f, s)], at); if !ids.is_empty() { self.edit(|_| next); self.choose_items(ids); } }
+            Carry::Image(f, w, h, wide) => { self.add(p.new_image(&f, w, h, wide, at)); }
+            Carry::Item(what, seconds) => { let (a, b) = p.new_item_time(at, seconds); self.add(Item::new(a, b, what)); }
+            Carry::Transition(kind) => match p.meetings().into_iter().min_by(|a, b| (a.at - at).abs().total_cmp(&(b.at - at).abs())) {
+                Some(m) => { self.edit(|p| p.with_transition(Some(m.part), kind)); self.choose_cut(m.part); }
+                None => self.say(Toast::new(t("editor.transition.noCuts"))),
+            },
+        }
     }
     /// Files from the PC, read in the background; what cannot be read is told.
     pub fn add_files(&mut self, paths: Vec<PathBuf>, place: Place) { self.add_files_at(paths, place, self.playhead) }

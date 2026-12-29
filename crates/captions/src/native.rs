@@ -220,3 +220,31 @@ impl Crisp {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::worker::Speech;
+    /// With the real engine and models on a PC: KAIROS_TEST_ENGINE its folder, KAIROS_TEST_WHISPER and KAIROS_TEST_ARABIC the model files.
+    #[test]
+    #[ignore = "needs the downloaded engine (22 MB) and models (3 GB)"]
+    fn the_engine_hears() {
+        let var = |n| std::env::var_os(n).map(PathBuf::from);
+        let (Some(folder), Some(whisper)) = (var("KAIROS_TEST_ENGINE"), var("KAIROS_TEST_WHISPER")) else { panic!("KAIROS_TEST_ENGINE and KAIROS_TEST_WHISPER are not set") };
+        let arabic = var("KAIROS_TEST_ARABIC");
+        let mut e = Crisp::load(&folder, whisper, arabic).unwrap();
+        let piece = |n: &str| -> Vec<i16> {
+            let b = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../voice/tests/fixtures").join(n)).unwrap();
+            b[44..].chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect()
+        };
+        let (en, ar) = (piece("chat_v1_1.wav"), piece("pos_ar_v2_r1.wav"));
+        let chances = e.languages(&en).unwrap();
+        assert!(chances.len() > 50 && captions::dominant([(1.0, &chances)]).as_deref() == Some("en"), "{chances:?}");
+        for (p, l, a) in [(&en, "en", false), (&ar, "ar", e.has_arabic()), (&en, "en", false)] {
+            let lines = e.hear(p, l, a).unwrap();
+            eprintln!("{lines:?}");
+            assert!(!lines.is_empty() && lines.iter().all(|c| !c.text.is_empty() && !c.words.is_empty() && c.end >= c.start && c.words[0].start >= 0.0));
+        }
+        e.let_go();
+    }
+}

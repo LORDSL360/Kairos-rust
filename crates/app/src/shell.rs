@@ -183,7 +183,8 @@ impl Shell {
         ui.theme = Theme::from(&look);
         let mut s = Shell { ctx, pages: PAGES.iter().map(|p| pages::make(p.0)).collect(), page, overlays: vec![], look, started: false };
         if s.ctx.first_run { s.overlays.push(crate::welcome::open()); }
-        s.told(args);
+        // The page is the one it was made with: going there would shut the welcome.
+        s.told(Args { page: None, ..args });
         s
     }
     /// Does what a command line asks.
@@ -193,7 +194,6 @@ impl Shell {
         if !a.share.is_empty() { self.ctx.open_share(a.share); }
         if let Some(f) = a.edit { self.ctx.open_editor(f); }
     }
-    pub fn page(&self) -> PageId { self.page }
 
     fn go(&mut self, to: PageId) {
         if self.started && to == self.page { return; }

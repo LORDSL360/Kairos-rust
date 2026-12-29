@@ -195,6 +195,8 @@ impl Filters {
         let Some(x) = &mut self.gallery else { return };
         let picked = g.on.then(|| Look::of(&g.look));
         x.frame(ctx, picked, g.strength);
+        // A picture of the page shows them all.
+        if ctx.demo { while x.finding.busy() || x.big.busy() || x.tiling.busy() { std::thread::sleep(Duration::from_millis(5)); x.frame(ctx, picked, g.strength); } }
         let mut choose = None;
         ui.row(lay(), |ui| tabs(ui, &mut x.tab, Tab::of(picked), &Tab::ALL.map(|b| if b == Tab::Kairos { "Kairos".to_string() } else { t(b.label()) })));
         ui.row(lay().gap(12.0).align(Align::Start), |ui| {

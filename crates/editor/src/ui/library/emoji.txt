@@ -1,0 +1,313 @@
+2639-fe0f white frowning face
+1f600 grinning face
+1f601 grinning face with smiling eyes
+1f602 face with tears of joy
+1f603 smiling face with open mouth
+1f604 smiling face with open mouth and smiling eyes
+1f605 smiling face with open mouth and cold sweat
+1f606 smiling face with open mouth and tightly-closed eyes
+1f607 smiling face with halo
+1f608 smiling face with horns
+1f609 winking face
+1f60a smiling face with smiling eyes
+1f60b face savouring delicious food
+1f60c relieved face
+1f60d smiling face with heart-shaped eyes
+1f60e smiling face with sunglasses
+1f60f smirking face
+1f610 neutral face
+1f611 expressionless face
+1f612 unamused face
+1f613 face with cold sweat
+1f614 pensive face
+1f615 confused face
+1f616 confounded face
+1f618 face throwing a kiss
+1f61b face with stuck-out tongue
+1f61c face with stuck-out tongue and winking eye
+1f61d face with stuck-out tongue and tightly-closed eyes
+1f61e disappointed face
+1f61f worried face
+1f620 angry face
+1f621 pouting face
+1f622 crying face
+1f623 persevering face
+1f624 face with look of triumph
+1f625 disappointed but relieved face
+1f626 frowning face with open mouth
+1f627 anguished face
+1f628 fearful face
+1f629 weary face
+1f62a sleepy face
+1f62b tired face
+1f62c grimacing face
+1f62d loudly crying face
+1f62e face with open mouth
+1f62f hushed face
+1f630 face with open mouth and cold sweat
+1f631 face screaming in fear
+1f632 astonished face
+1f633 flushed face
+1f634 sleeping face
+1f635 dizzy face
+1f636 face without mouth
+1f637 face with medical mask
+1f641 slightly frowning face
+1f642 slightly smiling face
+1f643 upside-down face
+1f644 face with rolling eyes
+1f648 see-no-evil monkey
+1f649 hear-no-evil monkey
+1f64a speak-no-evil monkey
+1f64c person raising both hands in celebration
+1f64f person with folded hands
+1f910 zipper-mouth face
+1f911 money-mouth face
+1f912 face with thermometer
+1f913 nerd face
+1f914 thinking face
+1f915 face with head-bandage
+1f916 robot face
+1f917 hugging face
+1f918 sign of the horns
+1f919 call me hand
+1f91a raised back of hand
+1f91b left-facing fist
+1f91c right-facing fist
+1f91d handshake
+1f91e hand with index and middle fingers crossed
+1f91f i love you hand sign
+1f920 face with cowboy hat
+1f921 clown face
+1f922 nauseated face
+1f923 rolling on the floor laughing
+1f924 drooling face
+1f927 sneezing face
+1f928 face with one eyebrow raised
+1f929 grinning face with star eyes
+1f92a grinning face with one large and one small eye
+1f92b face with finger covering closed lips
+1f92c serious face with symbols covering mouth
+1f92d smiling face with smiling eyes and hand covering mouth
+1f92e face with open mouth vomiting
+1f92f shocked face with exploding head
+1f970 smiling face with smiling eyes and three hearts
+1f973 face with party horn and party hat
+1f974 face with uneven eyes and wavy mouth
+1f975 overheated face
+1f976 freezing face
+1f97a face with pleading eyes
+231b hourglass
+23f0 alarm clock
+2600-fe0f black sun with rays
+2615 hot beverage
+261d-fe0f white up pointing index
+2620-fe0f skull and crossbones
+265f-fe0f black chess pawn
+2694-fe0f crossed swords
+26a0-fe0f warning sign
+26a1 high voltage sign
+26aa medium white circle
+26ab medium black circle
+26bd soccer ball
+26be baseball
+26f3 flag in hole
+2705 white heavy check mark
+270a raised fist
+270b raised hand
+270c-fe0f victory hand
+270d-fe0f writing hand
+2728 sparkles
+2744-fe0f snowflake
+274c cross mark
+2763-fe0f heavy heart exclamation mark ornament
+2764-fe0f heavy black heart
+2b50 white medium star
+1f192 squared cool
+1f195 squared new
+1f199 squared up with exclamation mark
+1f308 rainbow
+1f319 crescent moon
+1f31f glowing star
+1f32d hot dog
+1f32e taco
+1f335 cactus
+1f339 rose
+1f340 four leaf clover
+1f349 watermelon
+1f352 cherries
+1f353 strawberry
+1f354 hamburger
+1f355 slice of pizza
+1f35f french fries
+1f369 doughnut
+1f36a cookie
+1f36b chocolate bar
+1f37a beer mug
+1f37f popcorn
+1f381 wrapped present
+1f382 birthday cake
+1f389 party popper
+1f38a confetti ball
+1f396-fe0f military medal
+1f3a3 fishing pole and fish
+1f3a4 microphone
+1f3a5 movie camera
+1f3a7 headphone
+1f3ac clapper board
+1f3ae video game
+1f3af direct hit
+1f3b2 game die
+1f3b3 bowling
+1f3b8 guitar
+1f3b9 musical keyboard
+1f3ba trumpet
+1f3be tennis racquet and ball
+1f3c0 basketball and hoop
+1f3c1 chequered flag
+1f3c2 snowboarder
+1f3c5 sports medal
+1f3c6 trophy
+1f3c8 american football
+1f3c9 rugby football
+1f3cb-fe0f weight lifter
+1f3ce-fe0f racing car
+1f3d0 volleyball
+1f3f0 european castle
+1f3f3-fe0f waving white flag
+1f3f4 waving black flag
+1f3f9 bow and arrow
+1f40a crocodile
+1f40c snail
+1f40d snake
+1f414 chicken
+1f417 boar
+1f419 octopus
+1f41d honeybee
+1f41e lady beetle
+1f422 turtle
+1f426 bird
+1f427 penguin
+1f428 koala
+1f42c dolphin
+1f42d mouse face
+1f42e cow face
+1f42f tiger face
+1f430 rabbit face
+1f431 cat face
+1f433 spouting whale
+1f434 horse face
+1f435 monkey face
+1f436 dog face
+1f437 pig face
+1f438 frog face
+1f439 hamster face
+1f43a wolf face
+1f43b bear face
+1f43c panda face
+1f440 eyes
+1f441-fe0f eye
+1f446 white up pointing backhand index
+1f447 white down pointing backhand index
+1f448 white left pointing backhand index
+1f449 white right pointing backhand index
+1f44a fisted hand sign
+1f44b waving hand sign
+1f44c ok hand sign
+1f44d thumbs up sign
+1f44e thumbs down sign
+1f44f clapping hands sign
+1f450 open hands sign
+1f451 crown
+1f479 japanese ogre
+1f47a japanese goblin
+1f47b ghost
+1f47d extraterrestrial alien
+1f47e alien monster
+1f47f imp
+1f480 skull
+1f485 nail polish
+1f48e gem stone
+1f493 beating heart
+1f494 broken heart
+1f495 two hearts
+1f496 sparkling heart
+1f497 growing heart
+1f498 heart with arrow
+1f499 blue heart
+1f49a green heart
+1f49b yellow heart
+1f49c purple heart
+1f49d heart with ribbon
+1f49e revolving hearts
+1f4a2 anger symbol
+1f4a3 bomb
+1f4a4 sleeping symbol
+1f4a5 collision symbol
+1f4a6 splashing sweat symbol
+1f4a8 dash symbol
+1f4a9 pile of poo
+1f4aa flexed biceps
+1f4ab dizzy symbol
+1f4ac speech balloon
+1f4ad thought balloon
+1f4af hundred points symbol
+1f4b0 money bag
+1f4f8 camera with flash
+1f514 bell
+1f51d top with upwards arrow above
+1f51e no one under eighteen symbol
+1f525 fire
+1f52a hocho
+1f52b pistol
+1f534 large red circle
+1f535 large blue circle
+1f579-fe0f joystick
+1f590-fe0f raised hand with fingers splayed
+1f596 raised hand with part between middle and ring fingers
+1f5a4 black heart
+1f5e1-fe0f dagger knife
+1f5fa-fe0f world map
+1f680 rocket
+1f681 helicopter
+1f6a9 triangular flag on post
+1f6e1-fe0f shield
+1f6f8 flying saucer
+1f6f9 skateboard
+1f7e0 large orange circle
+1f7e1 large yellow circle
+1f7e2 large green circle
+1f7e3 large purple circle
+1f90c pinched fingers
+1f90d white heart
+1f90e brown heart
+1f90f pinching hand
+1f932 palms up together
+1f933 selfie
+1f93a fencer
+1f941 drum with drumsticks
+1f947 first place medal
+1f948 second place medal
+1f949 third place medal
+1f94a boxing glove
+1f94b martial arts uniform
+1f964 cup with straw
+1f981 lion face
+1f984 unicorn face
+1f985 eagle
+1f988 shark
+1f989 owl
+1f98a fox face
+1f98b butterfly
+1f995 sauropod
+1f996 t-rex
+1f9b5 leg
+1f9be mechanical arm
+1f9d0 face with monocle
+1f9e0 brain
+1f9e1 orange heart
+1f9e8 firecracker
+1f9e9 jigsaw puzzle piece
+1f9ed compass
+1fa93 axe
+1fac0 anatomical heart

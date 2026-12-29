@@ -47,7 +47,7 @@ fn encoders(device: &str) -> (Vec<String>, String) {
 /// The programs with sound now, each once.
 fn playing() -> Vec<Named> {
     let Ok(e) = sound::devices::enumerator() else { return vec![] };
-    let (pids, _) = sound::devices::players(&e, &[]);
+    let pids = sound::devices::players(&e, &[]).all;
     let mut v: Vec<Named> = vec![];
     for (pid, _, name) in kairos_win::fore::processes() {
         if !pids.contains(&pid) || name.eq_ignore_ascii_case("Kairos") || name.eq_ignore_ascii_case("KairosStudio") || v.iter().any(|n| n.id.eq_ignore_ascii_case(&name)) { continue; }

@@ -64,6 +64,7 @@ pub struct Converter {
     shader: Option<Shader>,
     /// Sources no view can be made of go through this.
     copy: Option<ID3D11Texture2D>,
+    by_copy: bool,
 }
 
 /// Views of the last few textures: capture and decoders go round a handful. A view keeps its texture alive, so a pointer stays one texture's.
@@ -88,15 +89,19 @@ impl Converter {
         }
         let mut c = Converter {
             gpu: gpu.clone(), input: (in_w, in_h, in_format, in_colour), output: (out_w, out_h, out_format, out_colour),
-            dest: None, degrees: 0, white: 200.0, overlay: None, video: None, shader: None, copy: None,
+            dest: None, degrees: 0, white: 200.0, overlay: None, video: None, shader: None, copy: None, by_copy: false,
         };
         // Drivers differ in how they map HDR; the shader is the same everywhere.
         if in_colour.sdr() == out_colour.sdr() && (in_colour.sdr() || in_colour.yuv()) {
-            match Video::new(gpu, c.input, c.output) { Ok(v) => c.video = Some(v), Err(e) => info!("no video processor for {in_format:?} to {out_format:?}: {e}") }
+            let to_video = (in_format, in_colour, out_format, out_colour) == (DXGI_FORMAT_B8G8R8A8_UNORM, Colour::Srgb, DXGI_FORMAT_NV12, Colour::Video);
+            if to_video && !*gpu.exact.get_or_init(|| exact(gpu)) { info!("the shader converts instead of the video processor"); }
+            else { match Video::new(gpu, c.input, c.output) { Ok(v) => c.video = Some(v), Err(e) => info!("no video processor for format {} to {}: {e}", in_format.0, out_format.0) } }
         }
         if c.video.is_none() { c.shader()?; }
         Ok(c)
     }
+    /// "video processor", or "shader".
+    pub fn how(&self) -> &'static str { if self.video.is_some() { "video processor" } else { "shader" } }
     /// `src_rect`: the part to take (None: all).
     pub fn convert(&mut self, src: &ID3D11Texture2D, src_rect: Option<RECT>, dst: &ID3D11Texture2D) -> Result<()> { self.convert_slice(src, 0, src_rect, dst) }
     /// The same from one slice of a texture array (a decoder's).
@@ -112,7 +117,8 @@ impl Converter {
 
         let mut done = false;
         if let Some(v) = &mut self.video {
-            let r = v.draw(src, slice, from, dst, meet(to, full), self.degrees);
+            let r = if self.by_copy { Err(E_INVALIDARG.into()) } else { v.draw(src, slice, from, dst, meet(to, full), self.degrees) };
+            if let Err(e) = &r && !self.by_copy && self.gpu.check().is_ok() { info!("video processor: the source goes through a copy: {e}"); self.by_copy = true; }
             // A source it takes no view of (its flags): through a copy.
             let r = match r { Err(_) if self.gpu.check().is_ok() => copied(&self.gpu, &mut self.copy, src, slice).and_then(|c| v.draw(&c, 0, from, dst, meet(to, full), self.degrees)), r => r };
             match r {
@@ -174,7 +180,9 @@ fn copied(gpu: &Gpu, keep: &mut Option<ID3D11Texture2D>, src: &ID3D11Texture2D, 
         src.GetDesc(&mut d);
         if let Some(t) = keep.as_ref() { t.GetDesc(&mut k); }
         if (d.Width, d.Height, d.Format) != (k.Width, k.Height, k.Format) {
-            *keep = Some(gpu.texture(d.Width, d.Height, d.Format, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE.0 as u32, 0, None)?);
+            // The video processor reads nothing that is a shader's only.
+            let make = |bind: D3D11_BIND_FLAG| gpu.texture(d.Width, d.Height, d.Format, D3D11_USAGE_DEFAULT, bind.0 as u32, 0, None);
+            *keep = Some(make(D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET).or_else(|_| make(D3D11_BIND_SHADER_RESOURCE))?);
         }
         let to = keep.clone().ok_or(E_FAIL)?;
         // Slices are subresources: one mip each.
@@ -258,6 +266,55 @@ impl Video {
             r
         }
     }
+}
+
+/// Whether the video processor turns full range RGB into limited range BT.709 as the formula says: some drivers mix up the
+/// ranges or take another matrix. A small picture, once per device.
+fn exact(gpu: &Gpu) -> bool {
+    match video_colours(gpu) {
+        Ok(off) => { info!("video processor: colours off by {off} of 255 at most"); off <= 3 }
+        Err(e) => { info!("video processor: not usable: {e}"); false }
+    }
+}
+/// How far the video processor's colours are from the formula at worst, over eight bars.
+pub(crate) fn video_colours(gpu: &Gpu) -> Result<u8> {
+    const W: usize = 512;
+    const H: usize = 128;
+    const BAR: usize = W / 8;
+    let colours = [[255u8, 255, 255, 255], [0, 0, 255, 255], [0, 255, 0, 255], [255, 0, 0, 255], [0, 0, 0, 255], [128, 128, 128, 255], [30, 200, 90, 255], [220, 40, 170, 255]];
+    let row: Vec<u8> = (0..W).flat_map(|x| colours[x / BAR]).collect();
+    let pixels = row.repeat(H);
+    let (w, h) = (W as u32, H as u32);
+    let bind = |b: D3D11_BIND_FLAG| b.0 as u32;
+    let src = gpu.texture(w, h, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_USAGE_DEFAULT, bind(D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE), 0, Some((&pixels, w * 4)))?;
+    let dst = gpu.texture(w, h, DXGI_FORMAT_NV12, D3D11_USAGE_DEFAULT, bind(D3D11_BIND_RENDER_TARGET), 0, None)?;
+    let read = gpu.texture(w, h, DXGI_FORMAT_NV12, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ.0 as u32, None)?;
+    let all = RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 };
+    Video::new(gpu, (w, h, DXGI_FORMAT_B8G8R8A8_UNORM, Colour::Srgb), (w, h, DXGI_FORMAT_NV12, Colour::Video))?.draw(&src, 0, all, &dst, all, 0)?;
+    let mut right = vec![0; W * H * 3 / 2];
+    bgra_to_nv12(&pixels, W * 4, W, H, &mut right);
+    let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+    unsafe {
+        gpu.context.CopyResource(&read, &dst);
+        gpu.context.Map(&read, 0, D3D11_MAP_READ, 0, Some(&mut m))?;
+        let pitch = m.RowPitch as usize;
+        let got = std::slice::from_raw_parts(m.pData as *const u8, pitch * (H * 3 / 2));
+        // The bars' middles: no filter reaches there.
+        let mut off = 0;
+        for bar in 0..8 {
+            let (x, y) = (bar * BAR + BAR / 2, H / 2);
+            for (row, at) in [(y, x), (H + y / 2, x), (H + y / 2, x + 1)] { off = off.max(got[row * pitch + at].abs_diff(right[row * W + at])); }
+        }
+        gpu.context.Unmap(&read, 0);
+        Ok(off)
+    }
+}
+
+/// SDR to NV12 with the shader, whatever the video processor can do.
+pub(crate) fn by_shader(gpu: &Arc<Gpu>, src: &ID3D11Texture2D, (w, h): (u32, u32), dst: &ID3D11Texture2D) -> Result<()> {
+    let mut c = Converter::new(gpu, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, Colour::Srgb, w, h, DXGI_FORMAT_NV12, Colour::Video)?;
+    c.video = None;
+    c.convert(src, None, dst)
 }
 
 struct Look { degrees: u32, white: f32, mirror: bool, alpha: Option<f32>, clear: bool }

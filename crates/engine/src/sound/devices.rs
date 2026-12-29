@@ -53,19 +53,53 @@ pub fn find(e: &IMMDeviceEnumerator, id: &str, render: bool) -> Result<IMMDevice
     }
 }
 
-/// Who has a sound session: every process with one, and those playing on the devices in `rows` (and not on the main device too).
-pub fn players(e: &IMMDeviceEnumerator, rows: &[String]) -> (HashSet<u32>, HashSet<u32>) {
-    let (mut with_sound, mut on_rows, mut on_main) = (HashSet::new(), HashSet::new(), HashSet::new());
+/// Who has a sound session, and where.
+#[derive(Default)]
+pub struct Players {
+    /// Every process with one, playing or quiet.
+    pub all: HashSet<u32>,
+    /// On a device that is a row: playing, or only a quiet session left there.
+    pub on_rows: HashSet<u32>, pub quiet_on_rows: HashSet<u32>,
+    /// Playing on Windows's main device while that is no row; and on any other that is none.
+    pub on_main: HashSet<u32>, pub elsewhere: HashSet<u32>,
+}
+/// `rows`: the devices recorded as rows of their own.
+pub fn players(e: &IMMDeviceEnumerator, rows: &[String]) -> Players {
+    let mut p = Players::default();
     let main = unsafe { e.GetDefaultAudioEndpoint(eRender, eConsole).map(|d| id_of(&d)).unwrap_or_default() };
     for d in all(e, eRender) {
         let id = id_of(&d);
+        let row = rows.contains(&id);
         for (pid, active) in sessions(&d).unwrap_or_default() {
-            with_sound.insert(pid);
-            if rows.contains(&id) { on_rows.insert(pid); } else if active && id == main { on_main.insert(pid); }
+            p.all.insert(pid);
+            match (row, active) {
+                (true, true) => p.on_rows.insert(pid),
+                (true, false) => p.quiet_on_rows.insert(pid),
+                (false, true) => if id == main { p.on_main.insert(pid) } else { p.elsewhere.insert(pid) },
+                _ => false,
+            };
         }
     }
-    on_rows.retain(|p| !on_main.contains(p));
-    (with_sound, on_rows)
+    p
+}
+
+/// The processes heard on a device that is a row: one that plays there, and one only quiet there until it plays on another
+/// device (Windows keeps a quiet session until its app closes). One that plays there and on the main device at once keeps
+/// its own row, which hears all of it.
+#[derive(Default)]
+pub struct RowPlayers { held: HashSet<u32>, moved: HashSet<u32> }
+impl RowPlayers {
+    pub fn look(&mut self, p: &Players, any_row: bool) -> HashSet<u32> {
+        if !any_row { *self = Self::default(); return HashSet::new(); }
+        for &pid in p.elsewhere.iter().chain(&p.on_main) {
+            if !p.on_rows.contains(&pid) || p.on_main.contains(&pid) { self.held.remove(&pid); self.moved.insert(pid); }
+        }
+        for &pid in p.on_rows.difference(&p.on_main) { self.held.insert(pid); self.moved.remove(&pid); }
+        self.held.extend(p.quiet_on_rows.difference(&self.moved));
+        self.held.retain(|pid| p.on_rows.contains(pid) || p.quiet_on_rows.contains(pid));
+        self.moved.retain(|pid| p.quiet_on_rows.contains(pid) || p.elsewhere.contains(pid) || p.on_main.contains(pid));
+        self.held.clone()
+    }
 }
 fn sessions(d: &IMMDevice) -> Result<Vec<(u32, bool)>> {
     unsafe {
@@ -126,5 +160,24 @@ impl Drop for Watch {
     fn drop(&mut self) {
         self.drop_sessions();
         unsafe { let _ = self.devices.UnregisterEndpointNotificationCallback(&self.client); }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_quiet_session_left_behind_holds_nobody() {
+        let mut r = RowPlayers::default();
+        let set = |v: &[u32]| v.iter().copied().collect::<HashSet<u32>>();
+        let p = |on: &[u32], quiet: &[u32], main: &[u32], other: &[u32]| Players { all: HashSet::new(), on_rows: set(on), quiet_on_rows: set(quiet), on_main: set(main), elsewhere: set(other) };
+        assert_eq!(r.look(&p(&[1], &[], &[], &[]), true), set(&[1]));
+        assert_eq!(r.look(&p(&[], &[1], &[], &[]), true), set(&[1]), "quiet there: its sound comes back there");
+        assert_eq!(r.look(&p(&[], &[1], &[], &[1]), true), set(&[]), "it plays on another device now");
+        assert_eq!(r.look(&p(&[], &[1], &[], &[]), true), set(&[]));
+        assert_eq!(r.look(&p(&[1], &[], &[], &[]), true), set(&[1]));
+        assert_eq!(r.look(&p(&[1], &[], &[1], &[]), true), set(&[]), "on both: its own row");
+        assert_eq!(r.look(&p(&[1], &[], &[], &[1]), true), set(&[1]));
+        assert_eq!(r.look(&p(&[1], &[], &[], &[]), false), set(&[]));
     }
 }

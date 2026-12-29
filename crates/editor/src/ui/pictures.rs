@@ -5,7 +5,7 @@ use kairos_core::edit::{Project, resolve};
 use kairos_core::packet::SECOND;
 use kairos_media::{Gpu, Thumbnailer};
 use kairos_uikit::{Id, Image};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
@@ -23,6 +23,8 @@ pub struct Pictures {
     wake: Arc<dyn Fn() + Send + Sync>,
     /// None: it could not be made, and is not asked for again.
     have: HashMap<u64, (Option<Image>, u64)>,
+    /// The frames kept of each file, by their milliseconds.
+    frames: HashMap<String, BTreeMap<i64, u64>>,
     bytes: usize,
     tick: u64,
 }
@@ -32,7 +34,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> { m.lock().unwrap_or_else(|e| e.in
 fn weight(i: &Option<Image>) -> usize { i.as_ref().map_or(0, |i| (i.size().x * i.size().y) as usize * 4) }
 
 impl Pictures {
-    pub fn new(gpu: Option<Arc<Gpu>>, wake: Arc<dyn Fn() + Send + Sync>) -> Pictures { Pictures { gpu, shared: Arc::default(), wake, have: HashMap::new(), bytes: 0, tick: 0 } }
+    pub fn new(gpu: Option<Arc<Gpu>>, wake: Arc<dyn Fn() + Send + Sync>) -> Pictures { Pictures { gpu, shared: Arc::default(), wake, have: HashMap::new(), frames: HashMap::new(), bytes: 0, tick: 0 } }
     /// Takes in what was made, forgets what no frame asks for any more.
     pub fn new_frame(&mut self) {
         self.tick += 1;
@@ -47,6 +49,8 @@ impl Pictures {
             let mut old: Vec<(u64, u64)> = self.have.iter().filter(|(_, h)| h.0.is_some() && h.1 + 2 < now).map(|(k, h)| (h.1, *k)).collect();
             old.sort_unstable();
             for (_, k) in old { if self.bytes <= MOST * 3 / 4 { break; } if let Some(h) = self.have.remove(&k) { self.bytes -= weight(&h.0); } }
+            let have = &self.have;
+            self.frames.retain(|_, f| { f.retain(|_, k| have.contains_key(k)); !f.is_empty() });
         }
     }
     fn get(&mut self, key: u64, work: impl FnOnce() -> Work) -> Option<Image> {
@@ -67,6 +71,20 @@ impl Pictures {
     pub fn frame(&mut self, file: &str, at: f64, width: u32, exact: bool) -> Option<Image> {
         let at = (at.max(0.) * 1000.).round();
         self.get(Id::new((file, at as i64, width, exact)).0, || Work::Frame { file: resolve(file), at: at / 1000., width, exact })
+    }
+    /// The same, and while it is being made the nearest one there is (a strip of them never goes blank when it is zoomed).
+    pub fn frame_or_near(&mut self, file: &str, at: f64, width: u32, exact: bool) -> Option<Image> {
+        let ms = (at.max(0.) * 1000.).round() as i64;
+        if let Some(i) = self.frame(file, at, width, exact) {
+            let key = Id::new((file, ms, width, exact)).0;
+            if !self.frames.contains_key(file) { self.frames.insert(file.into(), BTreeMap::new()); }
+            self.frames.get_mut(file)?.insert(ms, key);
+            return Some(i);
+        }
+        let of = self.frames.get(file)?;
+        let (before, after) = (of.range(..=ms).next_back(), of.range(ms..).next());
+        let key = match (before, after) { (Some(b), Some(a)) => if ms - b.0 <= a.0 - ms { b.1 } else { a.1 }, (b, a) => b.or(a)?.1 };
+        self.have.get(key).and_then(|h| h.0.clone())
     }
     /// A finished still of an edit, made once for each `key` (put all it depends on in it): `edit` gives the project and the edit second.
     pub fn still(&mut self, key: impl std::hash::Hash, size: (u32, u32), edit: impl FnOnce() -> (Arc<Project>, f64)) -> Option<Image> {

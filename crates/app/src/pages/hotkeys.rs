@@ -50,17 +50,17 @@ impl Page for HotkeysPage {
             let why = |id: &str| why.iter().find(|w| w.0 == id).and_then(|w| w.1.clone());
             let quick = ctx.settings.replay.quick_enabled;
             let h = &mut ctx.settings.hotkeys;
-            let mut one = |ui: &mut Ui, id: &str, about: &str, v: &mut String| {
+            let one = |ui: &mut Ui, typing: &mut bool, id: &str, about: &str, v: &mut String| {
                 let r = row(ui, &t(&format!("hotkeys.{id}")), about, v, why(id));
-                typing |= r.focused;
+                *typing |= r.focused;
                 r.changed
             };
-            ui.notice(ToastKind::Info, &t("hotkeys.hint"));
+            ui.notice(ToastKind::Info, &t("hotkeys.how"));
             ui.card(|ui| {
                 ui.heading(&t("hotkeys.cardReplay"));
-                changed |= one(ui, "save", "", &mut h.save);
+                changed |= one(ui, &mut typing, "save", "", &mut h.save);
                 ui.divider();
-                if quick { changed |= one(ui, "quick", "", &mut h.quick); } else {
+                if quick { changed |= one(ui, &mut typing, "quick", "", &mut h.quick); } else {
                     ui.setting(&t("hotkeys.quick"), &t("hotkeys.quickOff"), |ui| if ui.link(&t("hotkeys.quickOn")).clicked { ctx.settings.replay.quick_enabled = true; changed = true; });
                 }
                 let mut gone = None;
@@ -87,17 +87,17 @@ impl Page for HotkeysPage {
                     ui.row(lay().h(46.0), |ui| if Button::new(&t("hotkeys.addLength")).icon("plus").small().show(ui).clicked { h.lengths.push(SaveLength::default()); changed = true; });
                 }
                 ui.divider();
-                changed |= one(ui, "toggle", "", &mut h.toggle_buffer);
+                changed |= one(ui, &mut typing, "toggle", "", &mut h.toggle_buffer);
                 ui.divider();
-                changed |= one(ui, "mark", &t("hotkeys.markTip"), &mut h.mark);
+                changed |= one(ui, &mut typing, "mark", &t("hotkeys.markTip"), &mut h.mark);
             });
             ui.card(|ui| {
                 ui.heading(&t("hotkeys.cardRecording"));
-                changed |= one(ui, "record", "", &mut h.record);
+                changed |= one(ui, &mut typing, "record", "", &mut h.record);
                 ui.divider();
                 // Until it gets keys of its own it follows the recording's, with Shift.
                 let mut pause = h.effective_pause();
-                if one(ui, "pauseRecord", "", &mut pause) {
+                if one(ui, &mut typing, "pauseRecord", "", &mut pause) {
                     let follows = Hotkeys { pause_record: None, ..h.clone() }.effective_pause();
                     h.pause_record = if !pause.is_empty() && pause == follows { None } else { Some(pause) };
                     changed = true;
@@ -105,7 +105,7 @@ impl Page for HotkeysPage {
             });
             ui.card(|ui| {
                 ui.heading(&t("hotkeys.cardScreenshot"));
-                changed |= one(ui, "screenshot", "", &mut h.screenshot);
+                changed |= one(ui, &mut typing, "screenshot", "", &mut h.screenshot);
             });
             ui.row(lay(), |ui| if Button::new(&t("hotkeys.reset")).icon("arrow-counter-clockwise").enabled(ctx.settings.hotkeys != Hotkeys::default()).show(ui).clicked { self.reset = true; });
         });

@@ -1,6 +1,7 @@
 //! The editor's window: what the program that shows it gives and gets.
 //! `state` is the edit and every command; the other parts draw it and call those.
 pub mod captions;
+mod cursor;
 mod dialog;
 #[cfg(debug_assertions)]
 pub mod demo;
@@ -8,7 +9,9 @@ pub mod draw;
 pub mod export;
 pub mod inspector;
 mod keys;
+mod lanes;
 pub mod library;
+pub mod names;
 pub mod pictures;
 mod shell;
 mod simple;
@@ -24,7 +27,7 @@ use kairos_uikit::{Ui, Waker};
 use std::path::{Path, PathBuf};
 
 pub use shell::Editor;
-pub use state::{Brush, Chosen, EditorState, Job, Memory, Mode, Page, Pick, Place, Tab, Tile, Tool};
+pub use state::{Brush, Carry, Chosen, EditorState, Job, Memory, Mode, Page, Pick, Place, Tab, Tile, Tool};
 
 /// What the editor asks of the program around it.
 #[derive(Clone, Debug, PartialEq)]

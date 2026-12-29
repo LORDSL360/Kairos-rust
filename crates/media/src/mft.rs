@@ -1,7 +1,7 @@
 //! Small helpers over Media Foundation's attributes, types, samples and encoder lists.
 use crate::Gpu;
 use kairos_core::packet::Codec;
-use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG};
+use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, E_NOINTERFACE};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{CoTaskMemFree, IAgileObject};
 use windows::Win32::System::Variant::*;
@@ -79,12 +79,33 @@ pub fn encoders(gpu: &Gpu, codec: Codec, software: bool) -> Vec<IMFActivate> {
         }
     };
     let mut all = unsafe { take_list(list, n) };
-    if found.is_err() || software { return all; }
+    if let Err(e) = &found { kairos_core::warn!("encoder: the list for {codec:?} failed: {e}"); }
+    if software { return all; }
+    if all.is_empty() {
+        // A driver that does not name its adapter: the whole PC's list, the card's own maker only.
+        let (mut list, mut n) = (std::ptr::null_mut(), 0);
+        all = unsafe {
+            let _ = MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER, None, Some(&output), &mut list, &mut n);
+            take_list(list, n)
+        };
+        all.retain(|a| vendor(a) == Some(gpu.vendor));
+    }
     // Drivers name their maker ("VEN_10DE"): another card's encoder cannot read this one's textures.
     let rank = |a: &IMFActivate| match vendor(a) { Some(v) if v == gpu.vendor => 0, None => 1, Some(_) => 2 };
     all.retain(|a| rank(a) < 2);
     all.sort_by_key(rank);
     all
+}
+/// Every hardware encoder or decoder and every program one Windows knows for `codec`, by name: for the self-test's report.
+pub fn known(codec: Codec, decoders: bool) -> Vec<String> {
+    let kind = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: subtype(codec) };
+    let flags = MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER;
+    let (mut list, mut n) = (std::ptr::null_mut(), 0);
+    let all = unsafe {
+        let _ = if decoders { MFTEnumEx(MFT_CATEGORY_VIDEO_DECODER, flags, Some(&kind), None, &mut list, &mut n) } else { MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, flags, None, Some(&kind), &mut list, &mut n) };
+        take_list(list, n)
+    };
+    all.iter().map(|a| text(a, &MFT_FRIENDLY_NAME_Attribute).unwrap_or_else(|| "nameless".into()) + &vendor(a).map(|v| format!(" ({v:04X})")).unwrap_or_default()).collect()
 }
 /// Takes over a list Media Foundation allocated.
 pub unsafe fn take_list(list: *mut Option<IMFActivate>, n: u32) -> Vec<IMFActivate> {
@@ -130,23 +151,35 @@ pub fn number(v: &VARIANT) -> Option<u64> {
     }
 }
 
+/// An error's number, for a line in the log.
+pub fn code(e: &windows::core::Error) -> String { format!("0x{:08X}", e.code().0) }
+/// Says which call failed, and how.
+pub fn told<T>(call: &str, r: Result<T>) -> Result<T> { r.inspect_err(|e| kairos_core::info!("encoder: {call} failed: {e}")) }
+
 /// Encoder properties. Which exist differs by maker, so each is a wish; what was refused is kept for one log line.
-pub struct Props { api: Option<ICodecAPI>, pub refused: Vec<&'static str> }
+pub struct Props { api: Option<ICodecAPI>, refused: Vec<Refused> }
+struct Refused { name: &'static str, key: GUID, value: VARIANT, why: windows::core::Error }
 impl Props {
     pub fn of(mft: &IMFTransform) -> Props { Props { api: mft.cast().ok(), refused: vec![] } }
     pub fn set(&mut self, name: &'static str, key: &GUID, value: impl Into<VARIANT>) -> bool {
         let value = value.into();
-        let done = self.api.as_ref().is_some_and(|a| unsafe { a.SetValue(key, &value).is_ok() });
-        if !done && !self.refused.contains(&name) { self.refused.push(name); }
-        done
+        self.refused.retain(|r| r.name != name);
+        let done = match &self.api { Some(a) => unsafe { a.SetValue(key, &value) }, None => Err(E_NOINTERFACE.into()) };
+        done.map_err(|why| self.refused.push(Refused { name, key: *key, value, why })).is_ok()
     }
+    /// Asks once more for what was refused: some encoders know a property only once their types are set.
+    pub fn again(&mut self) { for r in std::mem::take(&mut self.refused) { self.set(r.name, &r.key, r.value); } }
+    pub fn takes(&self, name: &str) -> bool { self.api.is_some() && self.refused.iter().all(|r| r.name != name) }
+    /// "GOPSize (0x80004001)": what it does not take.
+    pub fn refused(&self) -> Vec<String> { self.refused.iter().map(|r| format!("{} ({})", r.name, code(&r.why))).collect() }
     /// What a property is now, when the encoder says.
     pub fn get(&self, key: &GUID) -> Option<u32> { unsafe { self.api.as_ref()?.GetValue(key).ok() }.and_then(|v| number(&v)).map(|v| v.min(u32::MAX as u64) as u32) }
     /// The highest value a property takes, when the encoder says.
     pub fn highest(&self, key: &GUID) -> Option<u64> {
         let (mut low, mut high, mut step) = (VARIANT::default(), VARIANT::default(), VARIANT::default());
         unsafe { self.api.as_ref()?.GetParameterRange(key, &mut low, &mut high, &mut step).ok()?; }
-        number(&high).filter(|&v| v > 0)
+        // A QP may come as three packed into one number, all the same.
+        number(&high).map(|v| if v > u32::MAX as u64 { v & 0xFFFF } else { v }).filter(|&v| v > 0)
     }
 }
 
@@ -182,26 +215,33 @@ pub fn memory_sample(size: usize, fill: impl FnOnce(&mut [u8])) -> Result<IMFSam
         Ok(s)
     }
 }
-/// One ProcessOutput. None: it wants more input. `size`: room to give when the transform brings no samples of its own.
+/// One ProcessOutput as it is. `size`: room to give when the transform brings no samples of its own.
+pub fn output_once(mft: &IMFTransform, provides: bool, size: u32) -> Result<Option<IMFSample>> {
+    let own = if provides { None } else {
+        let s = unsafe { MFCreateSample()? };
+        unsafe { s.AddBuffer(&MFCreateMemoryBuffer(size.max(1))?)?; }
+        Some(s)
+    };
+    let mut out = [MFT_OUTPUT_DATA_BUFFER { dwStreamID: 0, pSample: std::mem::ManuallyDrop::new(own), dwStatus: 0, pEvents: std::mem::ManuallyDrop::new(None) }];
+    let mut status = 0;
+    let done = unsafe { mft.ProcessOutput(0, &mut out, &mut status) };
+    let [out] = out;
+    let sample = std::mem::ManuallyDrop::into_inner(out.pSample);
+    drop(std::mem::ManuallyDrop::into_inner(out.pEvents));
+    match done {
+        Ok(()) => Ok(sample),
+        Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+/// The output type became more exact (sequence header, level): takes what the transform offers now.
+pub fn accept_change(mft: &IMFTransform) -> Result<()> { unsafe { mft.SetOutputType(0, &mft.GetOutputAvailableType(0, 0)?, 0) } }
+/// The next output of a synchronous transform. None: it wants more input.
 pub fn output(mft: &IMFTransform, provides: bool, size: u32) -> Result<Option<IMFSample>> {
     for _ in 0..4 {
-        let own = if provides { None } else {
-            let s = unsafe { MFCreateSample()? };
-            unsafe { s.AddBuffer(&MFCreateMemoryBuffer(size.max(1))?)?; }
-            Some(s)
-        };
-        let mut out = [MFT_OUTPUT_DATA_BUFFER { dwStreamID: 0, pSample: std::mem::ManuallyDrop::new(own), dwStatus: 0, pEvents: std::mem::ManuallyDrop::new(None) }];
-        let mut status = 0;
-        let done = unsafe { mft.ProcessOutput(0, &mut out, &mut status) };
-        let [out] = out;
-        let sample = std::mem::ManuallyDrop::into_inner(out.pSample);
-        drop(std::mem::ManuallyDrop::into_inner(out.pEvents));
-        match done {
-            Ok(()) => return Ok(sample),
-            Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(None),
-            // The output type became more exact (sequence header, level): take what it offers now.
-            Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => unsafe { mft.SetOutputType(0, &mft.GetOutputAvailableType(0, 0)?, 0)?; },
-            Err(e) => return Err(e),
+        match output_once(mft, provides, size) {
+            Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => accept_change(mft)?,
+            r => return r,
         }
     }
     Err(MF_E_TRANSFORM_STREAM_CHANGE.into())

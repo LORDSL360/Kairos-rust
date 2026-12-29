@@ -84,7 +84,7 @@ pub fn game_picture(ui: &mut Ui, picture: Option<&Path>, w: f32) {
     let l = lay().size(w, (w * 43.0 / 92.0).round());
     match picture {
         Some(p) => { let p = p.to_path_buf(); Thumb::new(("game picture", &p)).lay(l).radius(8.0).icon("game-controller").show(ui, move || decode(&p, 230).ok()); }
-        None => { let (bg, c) = (ui.theme.box_fill, ui.theme.text2); ui.canvas(l, Sense::NONE, |p, _| { let r = p.rect(); p.fill(r, 8.0, bg); p.icon("game-controller", Rect::around(r.center(), 20.0, 20.0), c); }); }
+        None => { let (bg, c) = (ui.theme.hover_fill, ui.theme.text2); ui.canvas(l, Sense::NONE, |p, _| { let r = p.rect(); p.fill(r, 8.0, bg); p.icon("game-controller", Rect::around(r.center(), 20.0, 20.0), c); }); }
     }
 }
 
@@ -134,9 +134,6 @@ pub fn choose<T: PartialEq + Clone>(ui: &mut Ui, title: &str, about: &str, v: &m
     ui.key(title, |ui| ui.setting(title, about, |ui| Dropdown::new(v, items).width(width).show(ui).changed))
 }
 pub fn percent(v: f64) -> String { ltr(&format!("{:.0}%", v)) }
-/// A device's name without what its driver adds, whole on one line inside Arabic words.
-pub fn device_name(name: &str) -> String { ltr(name) }
-pub fn seconds_words(s: u32) -> String { if s < 60 { tf("unit.seconds", &[&s.to_string()]) } else { ltr(&kairos_core::text::duration(s as u64)) } }
 
 /// One line of a list that opens from a button: a program's own icon (by its name) or an icon of ours, and its words.
 pub struct Line { pub exe: String, pub icon: &'static str, pub label: String, pub about: String, pub picture: Option<PathBuf>, pub on: bool }

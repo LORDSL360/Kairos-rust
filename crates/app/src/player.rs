@@ -406,7 +406,7 @@ impl Player {
         let Some((a, b)) = self.trim else { return };
         let ink = ui.theme.on_video;
         let at = |k: f64| clock((k * long as f64) as Ticks);
-        ui.row(lay().h(40.0).gap(10.0), |ui| {
+        ui.ltr(|ui| ui.row(lay().h(40.0).gap(10.0), |ui| {
             let on = self.playing();
             if ui.icon_toggle(if on { "pause" } else { "play" }, &t(if on { "viewer.pause" } else { "viewer.play" }), 40.0, false).clicked {
                 // Plays the part that stays.
@@ -419,7 +419,7 @@ impl Player {
             ui.spacer();
             if ui.button(&t("clips.cancel")).clicked { self.trim = None; }
             if Button::new(&t("viewer.trimSave")).icon("scissors").primary().busy(self.trimming.busy()).enabled(a > 0.0 || b < 1.0).show(ui).clicked { self.save_trim(ctx); }
-        });
+        }));
     }
 }
 
@@ -467,7 +467,7 @@ impl Overlay for Player {
         let r = ui.sensed_col(lay().fill().bg(back), Sense::MOVE, |ui, _| {
             // The bars' own colours are for a dark ground, whatever the theme.
             let own = ui.theme.clone();
-            ui.theme = Theme { text: own.on_video, text2: own.on_video.fade(0.8), accent_text: own.on_video_accent, hover_fill: own.on_video.fade(0.1), ghost_hover: own.on_video.fade(0.18), press_fill: own.on_video.fade(0.08), icon_hover: own.on_video.fade(0.14), stroke_strong: own.on_video.fade(0.3), ..own.clone() };
+            ui.theme = Theme { text: own.on_video, text2: own.on_video.fade(0.8), accent_text: own.on_video_accent, hover_fill: own.on_video.fade(0.1), ghost_hover: own.on_video.fade(0.18), press_fill: own.on_video.fade(0.08), icon_hover: own.on_video.fade(0.14), accent_chosen: own.on_video.fade(0.2), warning: Theme::kairos().warning, stroke_strong: own.on_video.fade(0.3), ..own.clone() };
             let awake = !full || !self.playing() || ui.time() - self.moved < 2.2 || self.speed_open || self.sound_open || self.more_open || self.dragging.is_some() || !ctx.front;
             if full {
                 let k = ui.anim(Id::new("player-bars"), awake as u8 as f32, 220.0);

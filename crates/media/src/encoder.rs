@@ -1,8 +1,8 @@
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
-use crate::mft::{self, Free, HELD, Hold, Props};
+use crate::mft::{self, Free, HELD, Hold, Props, told};
 use crate::{Gpu, Picture};
 use kairos_core::bits;
 use kairos_core::packet::{Codec, Packet, SECOND, Ticks, TrackInfo, TrackKind};
@@ -113,6 +113,8 @@ struct State {
     ended: Option<Result<()>>,
     /// The thread has let go of the encoder.
     gone: bool,
+    /// The lowest and highest QP the encoder says it used, when it does.
+    used: Option<(u32, u32)>,
     alive: Instant,
 }
 
@@ -131,6 +133,8 @@ struct Core {
     /// One feeder at a time: the thread, or `submit` where WAKE does not work.
     feeding: Mutex<()>,
     key: AtomicBool,
+    /// How many properties it was said to refuse.
+    refused: AtomicUsize,
     readback: Mutex<Vec<ID3D11Texture2D>>,
 }
 // Media Foundation transforms and event generators are free-threaded.
@@ -155,11 +159,11 @@ impl VideoEncoder {
             kairos_win::com(true);
             let opened = match make() { Ok(o) => o, Err(e) => { let _ = ready.send(Err(e)); return; } };
             let Opened { mft, events, props, activate, name, provides, out_size, b_frames, notes, qp } = opened;
-            let hardware = events.is_some();
+            let (hardware, refused) = (events.is_some(), props.refused().len());
             let core = Arc::new(Core {
                 gpu, mft, events, props: Mutex::new(Free(props)), provides, out_size, qp,
-                state: Mutex::new(State { queue: VecDeque::with_capacity(WAITING), credits: 0, sent: VecDeque::with_capacity(16), fed: false, draining: false, drain_sent: false, stop: false, wakes: false, grid: Grid::new(config.fps), rate: None, qp: None, kbps: None, ended: None, gone: false, alive: Instant::now() }),
-                changed: Condvar::new(), feeding: Mutex::new(()), key: AtomicBool::new(false), readback: Mutex::default(), config,
+                state: Mutex::new(State { queue: VecDeque::with_capacity(WAITING), credits: 0, sent: VecDeque::with_capacity(16), fed: false, draining: false, drain_sent: false, stop: false, wakes: false, grid: Grid::new(config.fps), rate: None, qp: None, kbps: None, ended: None, gone: false, used: None, alive: Instant::now() }),
+                changed: Condvar::new(), feeding: Mutex::new(()), key: AtomicBool::new(false), refused: AtomicUsize::new(refused), readback: Mutex::default(), config,
             });
             let mut sink = Sink::new(core.clone(), t, on_packet, b_frames);
             if let Err(e) = sink.header() { if let Some(a) = activate { unsafe { let _ = a.ShutdownObject(); } } let _ = ready.send(Err(e)); return; }
@@ -199,6 +203,9 @@ impl VideoEncoder {
     pub fn b_frames(&self) -> u32 { self.b_frames }
     /// What was asked for and is done otherwise, or not known to be done.
     pub fn notes(&self) -> Vec<String> { self.notes.clone() }
+
+    /// The lowest and highest QP used so far, on the encoder's own scale; None: it does not say.
+    pub fn qp_used(&self) -> Option<(u32, u32)> { lock(&self.core.state).used }
 
     /// Never waits for the encoder. Ok(false): it is full, the picture was skipped. Err: it has failed, start another.
     /// Every picture gets its place on the exact grid of the frame rate, which starts at the first `pts`: one more within the same
@@ -322,11 +329,21 @@ impl Core {
         unsafe { let _ = events.QueueEvent(MEExtendedType.0 as u32, &WAKE, S_OK, std::ptr::null()); }
         loop {
             let event = unsafe { events.GetEvent(MF_EVENT_FLAG_NONE)? };
-            unsafe { event.GetStatus()?.ok()?; }
-            match MF_EVENT_TYPE(unsafe { event.GetType()? } as i32) {
+            let kind = MF_EVENT_TYPE(unsafe { event.GetType()? } as i32);
+            unsafe { event.GetStatus()?.ok().inspect_err(|e| warn!("encoder: its event {} says {e}", kind.0))?; }
+            match kind {
                 METransformNeedInput => { let mut s = lock(&self.state); s.credits += 1; s.alive = Instant::now(); }
                 METransformHaveOutput => {
-                    if let Some(sample) = mft::output(&self.mft, self.provides, self.out_size)? { sink.take(&sample)?; }
+                    match mft::output_once(&self.mft, self.provides, self.out_size) {
+                        Ok(Some(sample)) => sink.take(&sample)?,
+                        Ok(None) => {}
+                        // Another HaveOutput comes for the same picture once its new type is taken.
+                        Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                            told("the output's new type", mft::accept_change(&self.mft))?;
+                            if !sink.ready { sink.header()?; }
+                        }
+                        Err(e) => return told("ProcessOutput", Err(e)),
+                    }
                     continue;
                 }
                 METransformDrainComplete => return Ok(()),
@@ -355,7 +372,8 @@ impl Core {
                     if j.times > 1 {
                         // Stays in line for its other places.
                         let Source::Card(p) = &j.source else { return Err(E_INVALIDARG.into()) };
-                        let now = Job { source: Source::Card(p.clone()), slot: j.slot, times: 1 };
+                        // A copy: NVENC maps a texture once at a time.
+                        let now = Job { source: Source::Card(self.gpu.copy_of(p).map_or_else(|_| p.clone(), Picture::Raw)), slot: j.slot, times: 1 };
                         (j.slot, j.times) = (j.slot + 1, j.times - 1);
                         (Some(now), false)
                     } else { (s.queue.pop_front(), false) }
@@ -365,7 +383,7 @@ impl Core {
             let Some(job) = job else { return Ok(()) };
             self.before_picture();
             let Source::Card(picture) = &job.source else { return Err(E_INVALIDARG.into()) };
-            let sample = card_sample(picture)?;
+            let sample = told("a sample round the texture", card_sample(picture))?;
             match self.give(&sample, job.slot) {
                 // It asked for more than it takes: this one first when it asks again.
                 Err(e) if e.code() == MF_E_NOTACCEPTING => { let mut s = lock(&self.state); s.credits = 0; s.queue.push_front(job); return Ok(()); }
@@ -383,13 +401,16 @@ impl Core {
         // Noted first: its packet may come on another thread before ProcessInput returns.
         { let mut s = lock(&self.state); s.fed = true; s.sent.push_back(pts); }
         let r = unsafe { self.mft.ProcessInput(0, sample, 0) };
-        if r.is_err() { lock(&self.state).sent.pop_back(); }
+        if let Err(e) = &r {
+            lock(&self.state).sent.pop_back();
+            if e.code() != MF_E_NOTACCEPTING { warn!("encoder: ProcessInput failed: {e}"); }
+        }
         r
     }
     fn drain(&self) -> Result<()> {
         unsafe {
-            self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0)?;
-            self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0)
+            let _ = told("END_OF_STREAM", self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0));
+            told("DRAIN", self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0))
         }
     }
     /// What was asked for since the last picture.
@@ -406,6 +427,8 @@ impl Core {
         if let (Some(qp), Some((_, highest))) = (qp, self.qp) { set_qp(&mut p.0, qp, highest, self.config.codec); }
         if let Some(kbps) = kbps { p.0.set("MeanBitRate", &CODECAPI_AVEncCommonMeanBitRate, bps(kbps)); }
         if key { p.0.set("ForceKeyFrame", &CODECAPI_AVEncVideoForceKeyFrame, 1u32); }
+        let refused = p.0.refused().len();
+        if refused > self.refused.swap(refused, Relaxed) { warn!("encoder: while running it does not take {}", p.0.refused().join(", ")); }
     }
 
     /// The CPU's encoder: one picture in, all packets out, asleep while nothing waits.
@@ -504,13 +527,13 @@ fn card_sample(picture: &Picture) -> Result<IMFSample> {
 }
 
 /// Turns the encoder's samples into packets, on its thread.
-struct Sink { core: Arc<Core>, track: TrackHandle, on_packet: Box<dyn FnMut(Packet) + Send>, ready: bool, clock: Clock, meter: Meter, usual: Ticks }
+struct Sink { core: Arc<Core>, track: TrackHandle, on_packet: Box<dyn FnMut(Packet) + Send>, ready: bool, clock: Clock, meter: Meter, usual: Ticks, capped: bool }
 impl Sink {
     fn new(core: Arc<Core>, track: TrackHandle, on_packet: Box<dyn FnMut(Packet) + Send>, b_frames: u32) -> Sink {
         let c = &core.config;
         let usual = SECOND * c.fps.1.max(1) as i64 / c.fps.0.max(1) as i64;
         let meter = Meter::new(c.rate);
-        Sink { track, on_packet, ready: false, clock: Clock { last: None, late: b_frames.min(2) as i64 * usual }, meter, usual, core }
+        Sink { track, on_packet, ready: false, clock: Clock { last: None, late: b_frames.min(2) as i64 * usual }, meter, usual, capped: false, core }
     }
     /// The decoder's configuration, when the encoder knows it before the first picture.
     fn header(&mut self) -> Result<()> {
@@ -535,9 +558,11 @@ impl Sink {
             (sample.GetSampleTime()?, sample.GetSampleDuration().unwrap_or(0), sample.GetUINT64(&MFSampleExtension_DecodeTimestamp).ok().map(|v| v as i64),
              sample.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) != 0, sample.ConvertToContiguousBuffer()?)
         };
+        let qp = unsafe { sample.GetUINT64(&MFSampleExtension_VideoEncodeQP) }.ok().map(|q| (q & 0xFFFF) as u32);
         let went_in = {
             let mut s = lock(&self.core.state);
             s.alive = Instant::now();
+            if let Some(q) = qp { s.used = Some(s.used.map_or((q, q), |u| (u.0.min(q), u.1.max(q)))); }
             s.sent.pop_front()
         };
         let (key, data) = mft::with_bytes(&buffer, |raw| {
@@ -545,6 +570,8 @@ impl Sink {
             if key && !self.ready { self.configure(raw)?; }
             Ok::<_, Error>((key, if raw.is_empty() { vec![] } else { bits::to_sample(codec, raw) }))
         })??;
+        // Some keep their header in the output type, and only from the first picture on.
+        if key && !self.ready { self.header()?; }
         // Without its header nothing can be played; the first key picture brings it.
         if data.is_empty() || !self.ready { return Ok(()); }
         let duration = if duration > 0 { duration } else { self.usual };
@@ -552,6 +579,7 @@ impl Sink {
         if let Some(rate) = lock(&self.core.state).rate { self.meter.set(rate); }
         match self.meter.add(dts, data.len()) {
             Some(Turn::Coarser { cq, extra }) => if let Some((_, highest)) = self.core.qp {
+                if !std::mem::replace(&mut self.capped, true) { info!("encoder: a scene needs more than the limit of {} kbps at quality {cq}: coarser until it calms down", self.core.config.rate.max_kbps()); }
                 lock(&self.core.state).qp = Some((scaled_qp(codec, cq, highest) + (extra * highest).div_ceil(51)).min(highest));
             },
             Some(Turn::Mean(kbps)) => lock(&self.core.state).kbps = Some(kbps),
@@ -682,17 +710,22 @@ fn controls(rate: RateMode) -> &'static [(eAVEncCommonRateControlMode, &'static 
     }
 }
 
-/// The best encoder there is for the config, set up and started.
+/// The best encoder there is for the config, set up and started. Every way to ask for the same thing is tried in turn; the log
+/// has each refusal with its call and number.
 fn open(gpu: &Gpu, c: &EncoderConfig) -> Result<Opened> {
     if c.width == 0 || c.height == 0 || c.width % 2 != 0 || c.height % 2 != 0 || c.fps.0 == 0 || c.fps.1 == 0 || c.codec == Codec::Aac || c.rate.max_kbps() == 0 || (c.hdr && (c.codec == Codec::H264 || c.software)) {
+        warn!("encoder: cannot be asked for: {c:?}");
         return Err(E_INVALIDARG.into());
     }
     let mut last = Error::from(MF_E_TOPO_CODEC_NOT_FOUND);
-    for activate in mft::encoders(gpu, c.codec, c.software) {
-        let friendly = mft::text(&activate, &MFT_FRIENDLY_NAME_Attribute).unwrap_or_default();
+    let mut list = mft::encoders(gpu, c.codec, c.software);
+    if list.is_empty() { warn!("encoder: {} has none for {:?}", if c.software { "Windows" } else { gpu.name.as_str() }, c.codec); }
+    for n in 0..list.len() {
         for (i, &(control, how)) in controls(c.rate).iter().enumerate() {
             for b in [c.b_frames, 0].into_iter().take(if c.b_frames > 0 { 2 } else { 1 }) {
-                let made = unsafe { activate.ActivateObject::<IMFTransform>() }.and_then(|m| prepare(gpu, c, m, control, b));
+                let Some(activate) = list.get(n).cloned() else { break };
+                let friendly = mft::text(&activate, &MFT_FRIENDLY_NAME_Attribute).unwrap_or_default();
+                let made = told("ActivateObject", unsafe { activate.ActivateObject::<IMFTransform>() }).and_then(|m| prepare(gpu, c, m, control, b));
                 match made {
                     Ok(mut o) => {
                         o.name = mft::encoder_name(mft::vendor(&activate), &friendly, c.software);
@@ -704,10 +737,11 @@ fn open(gpu: &Gpu, c: &EncoderConfig) -> Result<Opened> {
                         return Ok(o);
                     }
                     Err(e) => {
-                        info!("encoder: {friendly} {:?} not with {how}, {b} B: {e}", c.codec);
+                        warn!("encoder: {friendly} {:?} {}x{} not with {how}, {b} B: {e}", c.codec, c.width, c.height);
                         last = e;
-                        // The next try needs a new one.
+                        // An activation that was shut down may not give a second encoder: the next try has a new one.
                         unsafe { let _ = activate.ShutdownObject(); }
+                        list = mft::encoders(gpu, c.codec, c.software);
                     }
                 }
             }
@@ -717,30 +751,29 @@ fn open(gpu: &Gpu, c: &EncoderConfig) -> Result<Opened> {
     Err(last)
 }
 
+/// The highest QP the encoder takes. AV1's is 0 to 63 in Media Foundation unless it says otherwise.
+fn highest_qp(p: &Props, codec: Codec) -> Option<u32> {
+    p.highest(&CODECAPI_AVEncVideoEncodeQP).map(|v| v.min(if codec == Codec::Av1 { 255 } else { 51 }) as u32)
+}
+fn worst_qp(codec: Codec) -> u32 { if codec == Codec::Av1 { 63 } else { 51 } }
+
 fn prepare(gpu: &Gpu, c: &EncoderConfig, mft: IMFTransform, control: eAVEncCommonRateControlMode, b_frames: u32) -> Result<Opened> {
     let hardware = !c.software;
     unsafe {
         if hardware {
-            mft.GetAttributes()?.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)?;
-            mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, gpu.manager.as_raw() as usize)?;
+            told("ASYNC_UNLOCK", mft.GetAttributes().and_then(|a| a.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)))?;
+            told("SET_D3D_MANAGER", mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, gpu.manager.as_raw() as usize))?;
         }
         let mut p = Props::of(&mft);
-        let mut qp = None;
         let mut notes = vec![];
-        let refused = || Error::from(MF_E_TRANSFORM_PROPERTY_VALUE_INCOMPATIBLE);
-        if !p.set("RateControlMode", &CODECAPI_AVEncCommonRateControlMode, control.0 as u32) { return Err(refused()); }
+        p.set("RateControlMode", &CODECAPI_AVEncCommonRateControlMode, control.0 as u32);
         p.set("QualityVsSpeed", &CODECAPI_AVEncCommonQualityVsSpeed, [15u32, 50, 85][c.speed.min(2) as usize]);
+        let mut highest = highest_qp(&p, c.codec);
         match c.rate {
             RateMode::Quality { cq, max_kbps } => {
                 p.set("MaxBitRate", &CODECAPI_AVEncCommonMaxBitRate, bps(max_kbps));
-                let highest = p.highest(&CODECAPI_AVEncVideoEncodeQP).map_or(if c.codec == Codec::Av1 { 255 } else { 51 }, |v| v.min(255) as u32);
-                let own = scaled_qp(c.codec, cq, highest);
-                if set_qp(&mut p, own, highest, c.codec) { qp = Some((own, highest)); }
-                else {
-                    let worst = if c.codec == Codec::Av1 { 63 } else { 51 };
-                    if !p.set("Quality", &CODECAPI_AVEncCommonQuality, (100 - cq.min(worst) * 100 / worst).max(1)) { return Err(refused()); }
-                    notes.push("quality set in percent, without the bitrate cap".into());
-                }
+                let h = highest.unwrap_or(worst_qp(c.codec));
+                set_qp(&mut p, scaled_qp(c.codec, cq, h), h, c.codec);
             }
             RateMode::Bitrate { kbps } => {
                 // The mean is in the output type as well, for encoders without the property.
@@ -750,7 +783,7 @@ fn prepare(gpu: &Gpu, c: &EncoderConfig, mft: IMFTransform, control: eAVEncCommo
             }
         }
         p.set("GOPSize", &CODECAPI_AVEncMPVGOPSize, c.gop_frames.max(1));
-        let b_frames = if p.set("BPictureCount", &CODECAPI_AVEncMPVDefaultBPictureCount, b_frames) { b_frames } else { 0 };
+        p.set("BPictureCount", &CODECAPI_AVEncMPVDefaultBPictureCount, b_frames);
         p.set("LowLatency", &CODECAPI_AVLowLatencyMode, false);
         if c.codec == Codec::H264 { p.set("CABAC", &CODECAPI_AVEncH264CABACEnable, true); }
         if c.software {
@@ -758,42 +791,109 @@ fn prepare(gpu: &Gpu, c: &EncoderConfig, mft: IMFTransform, control: eAVEncCommo
             p.set("NumWorkerThreads", &CODECAPI_AVEncNumWorkerThreads, (cores / 2).clamp(1, 8));
         }
 
-        let output = mft::video_type(&mft::subtype(c.codec), c.width, c.height, c.fps, c.hdr)?;
+        set_types(&mft, c, &mut notes)?;
+        // What it knows only with its types set is asked for again; and then the promise is held against it.
+        p.again();
+        if !p.takes("RateControlMode") { return told("the rate control mode", Err(MF_E_TRANSFORM_PROPERTY_VALUE_INCOMPATIBLE.into())); }
+        let mut qp = None;
+        if let RateMode::Quality { cq, .. } = c.rate {
+            let now = highest_qp(&p, c.codec).or(highest);
+            let h = now.unwrap_or(worst_qp(c.codec));
+            let own = scaled_qp(c.codec, cq, h);
+            if now != highest { highest = now; set_qp(&mut p, own, h, c.codec); }
+            if p.takes("EncodeQP") || p.takes("EncodeFrameTypeQP") {
+                info!("encoder: QP {own}, its scale ends at {}", highest.map_or(format!("{h} (assumed)"), |h| h.to_string()));
+                qp = Some((own, h));
+            } else {
+                let worst = worst_qp(c.codec);
+                if !p.set("Quality", &CODECAPI_AVEncCommonQuality, (100 - cq.min(worst) * 100 / worst).max(1)) {
+                    return told("a quality", Err(MF_E_TRANSFORM_PROPERTY_VALUE_INCOMPATIBLE.into()));
+                }
+                notes.push("quality set in percent, without the bitrate cap".into());
+            }
+        }
+        let b_frames = if p.takes("BPictureCount") { b_frames } else { 0 };
+        verify(c, &mft, &p, &mut notes)?;
+        if let Some(got) = p.get(&CODECAPI_AVEncCommonRateControlMode) && got != control.0 as u32 { notes.push(format!("says its rate control is {got} instead of {}", control.0)); }
+        if let (Some((own, _)), Some(got)) = (qp, p.get(&CODECAPI_AVEncVideoEncodeQP)) && got & 0xFFFF != own { notes.push(format!("says its QP is {} instead of {own}", got & 0xFFFF)); }
+        let refused = p.refused();
+        if !refused.is_empty() { notes.push(format!("does not take {}", refused.join(", "))); }
+        let info = told("GetOutputStreamInfo", mft.GetOutputStreamInfo(0))?;
+        let provides = info.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0) as u32 != 0;
+        let events = if hardware { Some(told("its events", mft.cast::<IMFMediaEventGenerator>())?) } else { None };
+        told("BEGIN_STREAMING", mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0))?;
+        told("START_OF_STREAM", mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0))?;
+        Ok(Opened { mft, events, props: p, activate: None, name: String::new(), provides, out_size: info.cbSize.max(c.width * c.height * 3 / 2), b_frames, notes, qp })
+    }
+}
+
+/// How the types are written, in the order they are tried. All have the size, rate, codec and bitrate; the later ones leave out what only
+/// describes the pictures (the file says it too), or start from what the encoder offers.
+const WAYS: [(&str, bool, bool, bool); 4] = [("in full", true, true, false), ("without a profile", true, false, false), ("without colours", false, true, false), ("as offered", false, false, true)];
+
+fn set_types(mft: &IMFTransform, c: &EncoderConfig, notes: &mut Vec<String>) -> Result<()> {
+    let mut last = Error::from(MF_E_INVALIDMEDIATYPE);
+    for (i, (how, colours, profile, offered)) in WAYS.into_iter().enumerate() {
+        // Without its profile a 10 bit stream could come out as another.
+        if c.hdr && !profile { continue; }
+        match set_types_so(mft, c, colours, profile, offered) {
+            Ok(()) => { if i > 0 { notes.push(format!("types set {how}")); } return Ok(()); }
+            Err(e) => { info!("encoder: types {how}: {e}"); last = e; }
+        }
+        unsafe { let _ = mft.SetInputType(0, None, 0); let _ = mft.SetOutputType(0, None, 0); }
+    }
+    Err(last)
+}
+fn set_types_so(mft: &IMFTransform, c: &EncoderConfig, colours: bool, profile: bool, offered: bool) -> Result<()> {
+    let pictures = if c.hdr { MFVideoFormat_P010 } else { MFVideoFormat_NV12 };
+    unsafe {
+        let base = |subtype: &GUID, list: &dyn Fn(u32) -> Result<IMFMediaType>| -> Result<IMFMediaType> {
+            let full = mft::video_type(subtype, c.width, c.height, c.fps, c.hdr)?;
+            if !colours { for key in [&MF_MT_VIDEO_PRIMARIES, &MF_MT_TRANSFER_FUNCTION, &MF_MT_YUV_MATRIX, &MF_MT_VIDEO_NOMINAL_RANGE] { full.DeleteItem(key)?; } }
+            if !offered { return Ok(full); }
+            for i in 0..64 {
+                let t = list(i)?;
+                if t.GetGUID(&MF_MT_SUBTYPE).ok() != Some(*subtype) { continue; }
+                t.SetUINT64(&MF_MT_FRAME_SIZE, mft::pair(c.width, c.height))?;
+                t.SetUINT64(&MF_MT_FRAME_RATE, mft::pair(c.fps.0, c.fps.1))?;
+                t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+                return Ok(t);
+            }
+            Err(MF_E_INVALIDMEDIATYPE.into())
+        };
+        let output = told("the output types it offers", base(&mft::subtype(c.codec), &|i| mft.GetOutputAvailableType(0, i)))?;
         output.SetUINT32(&MF_MT_AVG_BITRATE, bps(c.rate.max_kbps()))?;
         output.SetUINT32(&MF_MT_MAX_KEYFRAME_SPACING, c.gop_frames.max(1))?;
-        let profile = match (c.codec, c.hdr) {
-            (Codec::H264, _) => eAVEncH264VProfile_High.0,
-            (Codec::Hevc, false) => eAVEncH265VProfile_Main_420_8.0,
-            (Codec::Hevc, true) => eAVEncH265VProfile_Main_420_10.0,
-            (_, false) => eAVEncAV1VProfile_Main_420_8.0,
-            (_, true) => eAVEncAV1VProfile_Main_420_10.0,
+        if profile {
+            let profile = match (c.codec, c.hdr) {
+                (Codec::H264, _) => eAVEncH264VProfile_High.0,
+                (Codec::Hevc, false) => eAVEncH265VProfile_Main_420_8.0,
+                (Codec::Hevc, true) => eAVEncH265VProfile_Main_420_10.0,
+                (_, false) => eAVEncAV1VProfile_Main_420_8.0,
+                (_, true) => eAVEncAV1VProfile_Main_420_10.0,
+            };
+            output.SetUINT32(&MF_MT_VIDEO_PROFILE, profile as u32)?;
+        }
+        // Encoders want the output first; one that does not says so.
+        let first = match mft.SetOutputType(0, &output, 0) {
+            Err(e) if e.code() == MF_E_TRANSFORM_TYPE_NOT_SET => false,
+            r => { told("SetOutputType", r)?; true }
         };
-        output.SetUINT32(&MF_MT_VIDEO_PROFILE, profile as u32)?;
-        let input = mft::video_type(if c.hdr { &MFVideoFormat_P010 } else { &MFVideoFormat_NV12 }, c.width, c.height, c.fps, c.hdr)?;
-        if !hardware {
+        let input = told("the input types it offers", base(&pictures, &|i| mft.GetInputAvailableType(0, i)))?;
+        if c.software {
             input.SetUINT32(&MF_MT_DEFAULT_STRIDE, c.width)?;
             input.SetUINT32(&MF_MT_SAMPLE_SIZE, c.width * c.height * 3 / 2)?;
         }
-        // Encoders want the output first; one that does not says so.
-        match mft.SetOutputType(0, &output, 0) {
-            Err(e) if e.code() == MF_E_TRANSFORM_TYPE_NOT_SET => { mft.SetInputType(0, &input, 0)?; mft.SetOutputType(0, &output, 0)?; }
-            r => { r?; mft.SetInputType(0, &input, 0)?; }
-        }
-        verify(c, &mft, &p, &mut notes)?;
-        if !p.refused.is_empty() { notes.push(format!("does not take {}", p.refused.join(", "))); }
-        let info = mft.GetOutputStreamInfo(0)?;
-        let provides = info.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0) as u32 != 0;
-        let events = if hardware { Some(mft.cast::<IMFMediaEventGenerator>()?) } else { None };
-        mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
-        mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
-        Ok(Opened { mft, events, props: p, activate: None, name: String::new(), provides, out_size: info.cbSize.max(c.width * c.height * 3 / 2), b_frames, notes, qp })
+        told("SetInputType", mft.SetInputType(0, &input, 0))?;
+        if !first { told("SetOutputType after the input's", mft.SetOutputType(0, &output, 0))?; }
+        Ok(())
     }
 }
 /// What the encoder says it will do, against what was asked for: another size, rate or codec is a failure.
 fn verify(c: &EncoderConfig, mft: &IMFTransform, p: &Props, notes: &mut Vec<String>) -> Result<()> {
-    let wrong = |what: String| { info!("encoder: it would record {what}"); Err(MF_E_INVALIDMEDIATYPE.into()) };
+    let wrong = |what: String| { warn!("encoder: it would record {what}"); Err(MF_E_INVALIDMEDIATYPE.into()) };
     unsafe {
-        for (side, t) in [("in", mft.GetInputCurrentType(0)?), ("out", mft.GetOutputCurrentType(0)?)] {
+        for (side, t) in [("in", told("GetInputCurrentType", mft.GetInputCurrentType(0))?), ("out", told("GetOutputCurrentType", mft.GetOutputCurrentType(0))?)] {
             let size = mft::unpair(t.GetUINT64(&MF_MT_FRAME_SIZE)?);
             if size != (c.width, c.height) { return wrong(format!("{}x{} ({side})", size.0, size.1)); }
             let fps = t.GetUINT64(&MF_MT_FRAME_RATE).map(mft::unpair).unwrap_or(c.fps);

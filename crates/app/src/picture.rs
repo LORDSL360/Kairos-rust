@@ -49,7 +49,7 @@ impl Overlay for Viewer {
         }
         let own = ui.theme.clone();
         let (back, ink) = (own.player, own.on_video);
-        ui.theme = Theme { text: ink, text2: ink.fade(0.8), accent_text: own.on_video_accent, hover_fill: ink.fade(0.1), ghost_hover: ink.fade(0.18), press_fill: ink.fade(0.08), icon_hover: ink.fade(0.14), ..own.clone() };
+        ui.theme = Theme { text: ink, text2: ink.fade(0.8), accent_text: own.on_video_accent, hover_fill: ink.fade(0.1), ghost_hover: ink.fade(0.18), press_fill: ink.fade(0.08), icon_hover: ink.fade(0.14), accent_chosen: ink.fade(0.2), ..own.clone() };
         ui.stack(lay().fill().bg(back), |ui| {
             // Decoded once for a big screen, on the thumbnails' thread.
             let (path, time) = (self.path.clone(), self.item.as_ref().map_or(0, |i| i.time));

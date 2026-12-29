@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::sync::OnceLock;
 use crate::mft::{self, Free};
 use kairos_core::bits;
 use kairos_core::packet::{Codec, Packet, SECOND, Ticks, TrackInfo, TrackKind};
@@ -9,8 +10,114 @@ use windows::core::Result;
 
 /// Samples in one AAC frame.
 const BLOCK: usize = 1024;
-/// What a decoder gives out before an AAC-LC stream's first sample: each block is whole only with the next one's overlap.
-pub(crate) const PRIMING: i64 = 1024;
+/// What a decoder gives out before the first sample that went into this Windows's encoder. An AAC-LC block is whole only with
+/// the next one's overlap (1024 frames), and an encoder may look further ahead: measured once, on a click sent through both.
+fn priming() -> i64 {
+    static FRAMES: OnceLock<i64> = OnceLock::new();
+    *FRAMES.get_or_init(|| match measure() {
+        Ok(Some(n)) => { kairos_core::info!("AAC: the encoder's delay is {n} frames"); n }
+        other => { kairos_core::warn!("AAC: the encoder's delay could not be measured ({other:?}): 1024 frames"); 1024 }
+    })
+}
+fn measure() -> Result<Option<i64>> {
+    const RATE: u32 = 48_000;
+    const CLICK: i64 = 6 * BLOCK as i64 + 300;
+    let (encoder, provides, size) = encoder(RATE, 2, 192)?;
+    let sound: Vec<i16> = (0..16 * BLOCK as i64).flat_map(|i| { let v = ((-((i - CLICK) as f64 / 6.0).powi(2)).exp() * 24_000.0) as i16; [v, v] }).collect();
+    let mut packets = vec![];
+    let mut pull = || -> Result<()> { while let Some(s) = mft::output(&encoder, provides, size)? { packets.push(mft::with_bytes(&unsafe { s.ConvertToContiguousBuffer()? }, |b| b.to_vec())?); } Ok(()) };
+    for (i, b) in sound.chunks_exact(BLOCK * 2).enumerate() {
+        unsafe { encoder.ProcessInput(0, &timed(b, ticks((i * BLOCK) as i64, RATE), RATE)?, 0)?; }
+        pull()?;
+    }
+    unsafe { encoder.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0)?; encoder.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0)?; }
+    pull()?;
+    Ok(loudest(&packets, &bits::aac_config(RATE, 2), RATE)?.map(|at| ((at - CLICK) as f64 / 64.0).round() as i64 * 64).filter(|n| (0..=4096).contains(n)))
+}
+/// Where the loudest frame of a stream is, by the times of the packets it comes out of.
+fn loudest(packets: &[Vec<u8>], config: &[u8], rate: u32) -> Result<Option<i64>> {
+    unsafe {
+        let mft: IMFTransform = CoCreateInstance(&CMSAACDecMFT, None, CLSCTX_INPROC_SERVER)?;
+        let t = MFCreateMediaType()?;
+        t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+        t.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_AAC)?;
+        t.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+        t.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, rate)?;
+        t.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)?;
+        t.SetUINT32(&MF_MT_AAC_PAYLOAD_TYPE, 0)?;
+        t.SetUINT32(&MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, 0x29)?;
+        // HEAACWAVEINFO behind its WAVEFORMATEX: raw frames, the profile, no more; then the stream's own config.
+        let user = [&[0, 0, 0x29, 0, 0, 0, 0, 0, 0, 0, 0, 0], config].concat();
+        t.SetBlob(&MF_MT_USER_DATA, &user)?;
+        mft.SetInputType(0, &t, 0)?;
+        let mut pcm = None;
+        for i in 0..16 {
+            let Ok(t) = mft.GetOutputAvailableType(0, i) else { break };
+            if t.GetGUID(&MF_MT_SUBTYPE)? == MFAudioFormat_PCM && t.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS).unwrap_or(0) == 2 { pcm = Some(t); break; }
+        }
+        let Some(pcm) = pcm else { return Ok(None) };
+        mft.SetOutputType(0, &pcm, 0)?;
+        let info = mft.GetOutputStreamInfo(0)?;
+        let provides = info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 != 0;
+        let (mut most, mut at) = (1000, None);
+        let mut pull = || -> Result<()> {
+            while let Some(s) = mft::output(&mft, provides, info.cbSize.max(1 << 16))? {
+                let start = (s.GetSampleTime()? as i128 * rate as i128 + SECOND as i128 / 2) / SECOND as i128;
+                mft::with_bytes(&s.ConvertToContiguousBuffer()?, |b| for (i, f) in b.chunks_exact(4).enumerate() {
+                    let v = i16::from_le_bytes([f[0], f[1]]) as i32;
+                    if v > most { (most, at) = (v, Some(start as i64 + i as i64)); }
+                })?;
+            }
+            Ok(())
+        };
+        for (i, p) in packets.iter().enumerate() {
+            let s = mft::memory_sample(p.len(), |b| b.copy_from_slice(p))?;
+            s.SetSampleTime(ticks((i * BLOCK) as i64, rate))?;
+            s.SetSampleDuration(ticks(BLOCK as i64, rate))?;
+            mft.ProcessInput(0, &s, 0)?;
+            pull()?;
+        }
+        mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0)?;
+        mft.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0)?;
+        pull()?;
+        Ok(at)
+    }
+}
+/// Windows's encoder for these numbers, ready; whether it brings its own samples, and else the room they need.
+fn encoder(rate: u32, channels: u16, kbps: u32) -> Result<(Free<IMFTransform>, bool, u32)> {
+    unsafe {
+        let mft: IMFTransform = CoCreateInstance(&AACMFTEncoder, None, CLSCTX_INPROC_SERVER)?;
+        let sound = |subtype| -> Result<IMFMediaType> {
+            let t = MFCreateMediaType()?;
+            t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+            t.SetGUID(&MF_MT_SUBTYPE, subtype)?;
+            t.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+            t.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, rate)?;
+            t.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, channels as u32)?;
+            Ok(t)
+        };
+        let output = sound(&MFAudioFormat_AAC)?;
+        output.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, kbps * 125)?;
+        // Raw frames, AAC-LC level 2.
+        output.SetUINT32(&MF_MT_AAC_PAYLOAD_TYPE, 0)?;
+        output.SetUINT32(&MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, 0x29)?;
+        let input = sound(&MFAudioFormat_PCM)?;
+        input.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, channels as u32 * 2)?;
+        input.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, rate * channels as u32 * 2)?;
+        mft.SetInputType(0, &input, 0)?;
+        mft.SetOutputType(0, &output, 0)?;
+        let info = mft.GetOutputStreamInfo(0)?;
+        mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
+        mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
+        Ok((Free(mft), info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 != 0, info.cbSize.max(8192)))
+    }
+}
+/// One block for the encoder.
+fn timed(samples: &[i16], at: Ticks, rate: u32) -> Result<IMFSample> {
+    let s = mft::memory_sample(samples.len() * 2, |b| for (o, v) in b.chunks_exact_mut(2).zip(samples) { o.copy_from_slice(&v.to_le_bytes()); })?;
+    unsafe { s.SetSampleTime(at)?; s.SetSampleDuration(ticks(BLOCK as i64, rate))?; }
+    Ok(s)
+}
 
 /// AAC-LC through Windows's own encoder, on the caller's thread.
 pub struct AacEncoder {
@@ -28,6 +135,9 @@ pub struct AacEncoder {
     frames: i64,
     /// Times of the blocks inside the encoder.
     inside: VecDeque<Ticks>,
+    /// Where the next block after them would be: the last packets hold the end of the one before.
+    tail: Ticks,
+    priming: Ticks,
     /// How far the callers' times run ahead of the samples, smoothed: a sound card's clock is not Windows's.
     ahead: f64,
 }
@@ -36,36 +146,11 @@ impl AacEncoder {
     pub fn new(rate: u32, channels: u16, kbps: u32, track: u16) -> Result<AacEncoder> {
         if !matches!(rate, 44100 | 48000) || !matches!(channels, 1 | 2) { return Err(E_INVALIDARG.into()); }
         let kbps = [96u32, 128, 160, 192].into_iter().min_by_key(|k| k.abs_diff(kbps)).unwrap_or(160);
-        unsafe {
-            let mft: IMFTransform = CoCreateInstance(&AACMFTEncoder, None, CLSCTX_INPROC_SERVER)?;
-            let sound = |subtype| -> Result<IMFMediaType> {
-                let t = MFCreateMediaType()?;
-                t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
-                t.SetGUID(&MF_MT_SUBTYPE, subtype)?;
-                t.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
-                t.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, rate)?;
-                t.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, channels as u32)?;
-                Ok(t)
-            };
-            let output = sound(&MFAudioFormat_AAC)?;
-            output.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, kbps * 125)?;
-            // Raw frames, AAC-LC level 2.
-            output.SetUINT32(&MF_MT_AAC_PAYLOAD_TYPE, 0)?;
-            output.SetUINT32(&MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, 0x29)?;
-            let input = sound(&MFAudioFormat_PCM)?;
-            input.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, channels as u32 * 2)?;
-            input.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, rate * channels as u32 * 2)?;
-            mft.SetInputType(0, &input, 0)?;
-            mft.SetOutputType(0, &output, 0)?;
-            let info = mft.GetOutputStreamInfo(0)?;
-            mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
-            mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
-            let provides = info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 != 0;
-            Ok(AacEncoder {
-                mft: Free(mft), out_size: info.cbSize.max(8192), provides, rate, channels: channels as usize, kbps, track,
-                waiting: Vec::with_capacity(BLOCK * 2), base: None, frames: 0, inside: VecDeque::new(), ahead: 0.0,
-            })
-        }
+        let (mft, provides, out_size) = encoder(rate, channels, kbps)?;
+        Ok(AacEncoder {
+            mft, out_size, provides, rate, channels: channels as usize, kbps, track, priming: ticks(priming(), rate),
+            waiting: Vec::with_capacity(BLOCK * channels as usize), base: None, frames: 0, inside: VecDeque::new(), tail: 0, ahead: 0.0,
+        })
     }
     /// `pts` of the first sample. A hole is filled with silence and an overlap is cut, so the track keeps the clock; a
     /// slow drift is taken out a sample at a time, unheard.
@@ -132,13 +217,8 @@ impl AacEncoder {
     /// The full block in `waiting`, that ends at frame `end`.
     fn block(&mut self, end: i64, out: &mut dyn FnMut(Packet)) -> Result<()> {
         let start = self.base.unwrap_or(0) + ticks(end - BLOCK as i64, self.rate);
-        let waiting = &self.waiting;
-        let sample = mft::memory_sample(waiting.len() * 2, |b| for (o, v) in b.chunks_exact_mut(2).zip(waiting) { o.copy_from_slice(&v.to_le_bytes()); })?;
-        unsafe {
-            sample.SetSampleTime(start)?;
-            sample.SetSampleDuration(ticks(BLOCK as i64, self.rate))?;
-            self.mft.ProcessInput(0, &sample, 0)?;
-        }
+        let sample = timed(&self.waiting, start, self.rate)?;
+        unsafe { self.mft.ProcessInput(0, &sample, 0)?; }
         self.waiting.clear();
         self.inside.push_back(start);
         self.pull(out)
@@ -147,8 +227,9 @@ impl AacEncoder {
         let length = ticks(BLOCK as i64, self.rate);
         while let Some(sample) = mft::output(&self.mft, self.provides, self.out_size)? {
             // The encoder's own times would do too, but drift by rounding; a block in is a frame out.
-            let last = unsafe { sample.GetSampleTime().unwrap_or(0) };
-            let start = self.inside.pop_front().unwrap_or(last) - ticks(PRIMING, self.rate);
+            let start = self.inside.pop_front().unwrap_or(self.tail);
+            self.tail = start + length;
+            let start = start - self.priming;
             let buffer = unsafe { sample.ConvertToContiguousBuffer()? };
             let data = mft::with_bytes(&buffer, |b| b.to_vec())?;
             if data.is_empty() { continue; }

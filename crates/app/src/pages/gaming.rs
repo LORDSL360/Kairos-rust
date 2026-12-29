@@ -47,6 +47,17 @@ struct GamingPage {
 }
 
 impl GamingPage {
+    /// Made-up games for a picture of the page KAIROS_VIEW names.
+    fn demo(&mut self, ctx: &mut Ctx) {
+        (self.colours, self.steam) = (Some(true), true);
+        let v = std::env::var("KAIROS_VIEW").unwrap_or_default();
+        if v.is_empty() { return; }
+        ctx.settings.colours.games = [("Hollow Knight Silksong", "Hollow Knight: Silksong", 82), ("VALORANT-Win64-Shipping", "VALORANT", 65)].map(|g| GameColour { exe: g.0.into(), label: g.1.into(), level: g.2, ..Default::default() }).into();
+        let game = |exe: &str, label: &str, on| FilteredGame { exe: exe.into(), label: label.into(), confirmed: on, on, look: "film".into(), ..Default::default() };
+        ctx.settings.filters.games = vec![game(r"C:\Games\Silksong\Silksong.exe", "Hollow Knight: Silksong", true), game(r"C:\Games\eldenring\eldenring.exe", "ELDEN RING", false), FilteredGame { confirmed: true, ..game(r"C:\Games\taken\Hades2.exe", "Hades II", false) }];
+        ctx.settings.trophies.on = true;
+        self.go(ctx, match v.as_str() { "colours" => View::Colours, "filters" => View::Filters, "trophies" => View::Trophies, "steam" => View::Steam, _ => View::Hub });
+    }
     fn go(&mut self, ctx: &mut Ctx, to: View) {
         if self.view == View::Steam && to != View::Steam { self.achievements = Default::default(); }
         self.view = to;
@@ -59,7 +70,7 @@ impl Page for GamingPage {
     fn opened(&mut self, ctx: &mut Ctx) {
         let colours = self.colours;
         *self = GamingPage { colours, ..Default::default() };
-        if ctx.demo { (self.colours, self.steam) = (Some(true), true); if let Ok(v) = std::env::var("KAIROS_VIEW") { let v = match v.as_str() { "colours" => View::Colours, "filters" => View::Filters, "trophies" => View::Trophies, "steam" => View::Steam, _ => View::Hub }; self.go(ctx, v); } return; }
+        if ctx.demo { self.demo(ctx); return; }
         self.steam = steam::folder().is_some();
         if colours.is_none() { self.colours_look = Task::run(&ctx.waker, vibrance::supported); }
     }

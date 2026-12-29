@@ -185,7 +185,8 @@ impl AudioPage {
                         self.meter(ui, ctx, id);
                         ui.space(4.0);
                         ui.setting(&t("audio.volume"), "", |ui| ui.row(lay().w(300.0).gap(10.0), |ui| changed |= self.volume(ui, &mut volume)));
-                        changed |= choose(ui, &t("audio.device"), "", &mut device, &devices(all, &device.clone(), true), 300.0);
+                        let items = devices(all, &device, true);
+                        changed |= choose(ui, &t("audio.device"), "", &mut device, &items, 300.0);
                         if mic { changed |= ui.setting_toggle(&t("audio.noise"), &t("audio.noiseTip"), &mut ctx.settings.audio.noise_suppression).changed; }
                     });
                 }

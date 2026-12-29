@@ -23,6 +23,7 @@ mod shot;
 mod sound;
 mod store;
 mod toast;
+mod trail;
 mod tray;
 mod video;
 

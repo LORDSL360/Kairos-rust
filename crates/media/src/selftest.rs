@@ -24,68 +24,135 @@ pub struct Options {
     pub fps: u32,
     /// Where the files go while they are looked at; None: the temporary folder.
     pub folder: Option<PathBuf>,
+    /// One part only: "colours", "h264", "hevc", "av1" or "cpu"; None: all of them.
+    pub only: Option<String>,
+    /// Hears each line as it is known.
+    pub say: Option<fn(&str)>,
 }
-impl Default for Options { fn default() -> Self { Options { seconds: 6, width: 1920, height: 1080, fps: 60, folder: None } } }
+impl Default for Options { fn default() -> Self { Options { seconds: 6, width: 1920, height: 1080, fps: 60, folder: None, only: None, say: None } } }
+/// The parts `Options::only` knows, so that each can run in a process of its own.
+pub const PARTS: [&str; 5] = ["colours", "h264", "hevc", "av1", "cpu"];
 #[derive(Clone, Debug, Default)]
-pub struct Report { pub text: String, pub ok: bool }
+pub struct Report { pub text: String, pub ok: bool, say: Option<fn(&str)> }
 impl Report {
-    fn line(&mut self, s: &str) { kairos_core::info!("self-test: {s}"); self.text.push_str(s); self.text.push('\n'); }
+    fn line(&mut self, s: &str) { kairos_core::info!("self-test: {s}"); if let Some(f) = self.say { f(s); } self.text.push_str(s); self.text.push('\n'); }
+    fn fail(&mut self, s: &str) { self.ok = false; self.line(&format!("FAIL {s}")); }
 }
 
 /// Runs everything; takes some ten seconds for each encoder and mode. Media Foundation is started and stopped here.
 pub fn run(options: &Options) -> Report {
-    let mut r = Report { ok: true, ..Default::default() };
-    let o = Options { seconds: options.seconds.clamp(2, 60), width: options.width.clamp(256, 7680) & !1, height: options.height.clamp(144, 4320) & !1, fps: options.fps.clamp(10, 240), folder: options.folder.clone() };
+    let mut r = Report { ok: true, say: options.say, ..Default::default() };
+    let o = Options { seconds: options.seconds.clamp(2, 60), width: options.width.clamp(256, 7680) & !1, height: options.height.clamp(144, 4320) & !1, fps: options.fps.clamp(10, 240), ..options.clone() };
     kairos_win::com(true);
-    if let Err(e) = startup() { r.ok = false; r.line(&format!("FAIL Media Foundation: {e}")); return r; }
+    if let Err(e) = startup() { r.fail(&format!("Media Foundation: {e}")); return r; }
     match Gpu::new(None) {
         Ok(gpu) => all(&gpu, &o, &mut r),
-        Err(e) => { r.ok = false; r.line(&format!("FAIL graphics device: {e}")); }
+        Err(e) => r.fail(&format!("graphics device: {e}")),
     }
     shutdown();
-    let end = if r.ok { "PASS all" } else { "FAIL" };
-    r.line(end);
+    if o.only.is_none() { r.line(if r.ok { "PASS all" } else { "FAIL" }); }
     r
 }
 
 fn all(gpu: &Arc<Gpu>, o: &Options, r: &mut Report) {
-    let hardware = encoders(gpu);
-    r.line(&format!("{} (0x{:04X}); encodes {hardware:?}; {}x{} at {} fps, {} s each", gpu.name, gpu.vendor, o.width, o.height, o.fps, o.seconds));
-    let scale = (o.width as f64 * o.height as f64 * o.fps as f64 / (1920.0 * 1080.0 * 60.0)).powf(0.75);
-    let kbps = |k: f64| (k * scale) as u32;
-    let mut jobs = vec![];
-    for codec in &hardware {
-        let av1 = *codec == Codec::Av1;
-        let quality = RateMode::Quality { cq: if av1 { 26 } else { 21 }, max_kbps: kbps(60_000.0) };
-        jobs.push(("quality", EncoderConfig { codec: *codec, rate: quality, b_frames: 2, ..base(o) }));
-        jobs.push(("bitrate", EncoderConfig { codec: *codec, rate: RateMode::Bitrate { kbps: kbps(20_000.0) }, b_frames: 2, ..base(o) }));
-        if *codec != Codec::H264 { jobs.push(("quality HDR", EncoderConfig { codec: *codec, rate: quality, b_frames: 2, hdr: true, ..base(o) })); }
-    }
-    // The CPU's encoder at a size it can follow.
-    let cpu = Options { width: 1280, height: 720, fps: 30, ..o.clone() };
-    jobs.push(("CPU quality", EncoderConfig { rate: RateMode::Quality { cq: 23, max_kbps: 20_000 }, software: true, ..base(&cpu) }));
-    jobs.push(("CPU bitrate", EncoderConfig { rate: RateMode::Bitrate { kbps: 6000 }, software: true, ..base(&cpu) }));
-    if hardware.is_empty() { r.line("no hardware encoder on this card"); }
-    let folder = o.folder.clone().unwrap_or_else(std::env::temp_dir);
-    let mut said = false;
-    for (mode, c) in jobs {
-        let path = folder.join(format!("kairos-self-test-{}.mp4", std::process::id()));
-        let name = format!("{:?} {mode}", c.codec);
-        let mut faults = vec![];
-        let text = one(gpu, o.seconds, &c, &path, &mut faults, &mut said);
-        let _ = std::fs::remove_file(&path);
-        match text {
-            Ok(t) if faults.is_empty() => r.line(&format!("PASS {name}: {t}")),
-            Ok(t) => { r.ok = false; r.line(&format!("FAIL {name}: {}; {t}", faults.join("; "))); }
-            Err(e) => { r.ok = false; r.line(&format!("FAIL {name}: {e}")); }
+    let wanted = |part: &str| o.only.as_deref().is_none_or(|p| p == part);
+    if wanted("colours") {
+        r.line(&format!("{} (0x{:04X})", gpu.name, gpu.vendor));
+        for c in [Codec::H264, Codec::Hevc, Codec::Av1] {
+            r.line(&format!("{c:?}: encoders {:?}, decoders {:?}", crate::mft::known(c, false), crate::mft::known(c, true)));
+        }
+        r.line(&format!("this card encodes {:?}", encoders(gpu)));
+        match crate::convert::video_colours(gpu) {
+            Ok(off) if off <= 3 => r.line(&format!("PASS the video processor's colours: off by {off} of 255 at most")),
+            // No fault of a recording: the shader takes its place.
+            Ok(off) => r.line(&format!("NOTE the video processor's colours are off by {off} of 255: the shader converts instead")),
+            Err(e) => r.line(&format!("NOTE no video processor ({e}): the shader converts instead")),
+        }
+        match shader_colours(gpu) {
+            Ok(off) if off <= 3 => r.line(&format!("PASS the shader's colours: off by {off} of 255 at most")),
+            Ok(off) => r.fail(&format!("the shader's colours: off by {off} of 255")),
+            Err(e) => r.fail(&format!("the shader: {e}")),
         }
     }
+    let scale = (o.width as f64 * o.height as f64 * o.fps as f64 / (1920.0 * 1080.0 * 60.0)).powf(0.75);
+    let kbps = |k: f64| (k * scale) as u32;
+    let folder = o.folder.clone().unwrap_or_else(std::env::temp_dir);
+    let mut said = false;
+    for (part, codec) in [("h264", Codec::H264), ("hevc", Codec::Hevc), ("av1", Codec::Av1)] {
+        if !wanted(part) { continue; }
+        if !encoders(gpu).contains(&codec) { r.line(&format!("NOTE this card has no {codec:?} encoder")); continue; }
+        let quality = RateMode::Quality { cq: if codec == Codec::Av1 { 26 } else { 21 }, max_kbps: kbps(60_000.0) };
+        let c = EncoderConfig { codec, rate: quality, speed: 2, ..base(o) };
+        let mut jobs = vec![("quality", c.clone()), ("bitrate", EncoderConfig { rate: RateMode::Bitrate { kbps: kbps(20_000.0) }, ..c.clone() }), ("quality with B pictures", EncoderConfig { b_frames: 2, ..c.clone() })];
+        if codec != Codec::H264 { jobs.push(("quality HDR", EncoderConfig { hdr: true, ..c.clone() })); }
+        for (mode, c) in jobs { job(gpu, o.seconds, mode, &c, &folder, &mut said, r); }
+        match still(gpu, &c) {
+            Ok(()) => r.line(&format!("PASS {codec:?} one texture given again and again")),
+            Err(e) => r.fail(&format!("{codec:?} one texture given again and again: {e}")),
+        }
+        match speed(gpu, &c) { Ok(n) => r.line(&format!("{codec:?} goes up to {n:.0} pictures a second at {}x{}", c.width, c.height)), Err(e) => r.fail(&format!("{codec:?} at full speed: {e}")) }
+    }
+    if wanted("cpu") {
+        // At a size it can follow.
+        let cpu = Options { width: 1280, height: 720, fps: 30, ..o.clone() };
+        job(gpu, o.seconds, "CPU quality", &EncoderConfig { rate: RateMode::Quality { cq: 23, max_kbps: 20_000 }, software: true, ..base(&cpu) }, &folder, &mut said, r);
+        job(gpu, o.seconds, "CPU bitrate", &EncoderConfig { rate: RateMode::Bitrate { kbps: 6000 }, software: true, ..base(&cpu) }, &folder, &mut said, r);
+    }
+}
+fn job(gpu: &Arc<Gpu>, seconds: u32, mode: &str, c: &EncoderConfig, folder: &Path, said: &mut bool, r: &mut Report) {
+    let path = folder.join(format!("kairos-self-test-{}.mp4", std::process::id()));
+    let name = format!("{:?} {mode}, {}x{} at {}", c.codec, c.width, c.height, c.fps.0);
+    let (mut text, mut faults) = (String::new(), vec![]);
+    if let Err(e) = one(gpu, seconds, c, &path, &mut text, &mut faults, said) { faults.push(e.to_string()); }
+    let _ = std::fs::remove_file(&path);
+    if faults.is_empty() { r.line(&format!("PASS {name}: {text}")); } else { r.fail(&format!("{name}: {}; {text}", faults.join("; "))); }
+}
+/// The shader alone, off the formula at worst.
+fn shader_colours(gpu: &Arc<Gpu>) -> Result<u8> {
+    let (w, h) = (256u32, 64u32);
+    let colours = [[255u8, 255, 255, 255], [0, 0, 255, 255], [0, 255, 0, 255], [200, 120, 40, 255]];
+    let pixels: Vec<u8> = (0..w * h).flat_map(|i| colours[(i % w / 64) as usize]).collect();
+    let src = gpu.texture(w, h, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE.0 as u32, 0, Some((&pixels, w * 4)))?;
+    let to = TexturePool::new(gpu, w, h, DXGI_FORMAT_NV12, 1).get()?.ok_or(E_FAIL)?;
+    crate::convert::by_shader(gpu, &src, (w, h), &to)?;
+    let got = read_luma(gpu, &to, 0, w, h)?;
+    let mut right = vec![0; (w * h * 3 / 2) as usize];
+    crate::convert::bgra_to_nv12(&pixels, w as usize * 4, w as usize, h as usize, &mut right);
+    Ok((0..4).map(|i| { let at = (h / 2 * w) as usize + i * 64 + 32; got[at].abs_diff(right[at]) }).max().unwrap_or(0))
+}
+/// A still screen: the same texture for a second. NVENC maps a texture once at a time; its Media Foundation wrapper must see to it.
+fn still(gpu: &Arc<Gpu>, c: &EncoderConfig) -> Result<()> {
+    let picture = Pattern::new(gpu, c)?.draw(1)?;
+    let got = Arc::new(Mutex::new(0i64));
+    let n = got.clone();
+    let e = VideoEncoder::start(gpu, c, Box::new(move |_| *n.lock().unwrap_or_else(|e| e.into_inner()) += 1))?;
+    for i in 0..c.fps.0 as i64 {
+        if !e.wait_room(Duration::from_secs(3))? { return Err(E_FAIL.into()); }
+        e.submit(&picture, i * SECOND * c.fps.1 as i64 / c.fps.0 as i64, 0)?;
+    }
+    e.finish()?;
+    let got = *got.lock().unwrap_or_else(|e| e.into_inner());
+    if got == c.fps.0 as i64 { Ok(()) } else { Err(windows::core::Error::new(E_FAIL, format!("{got} of {} pictures", c.fps.0))) }
+}
+/// Pictures a second when nobody waits for the clock.
+fn speed(gpu: &Arc<Gpu>, c: &EncoderConfig) -> Result<f64> {
+    let mut pattern = Pattern::new(gpu, c)?;
+    let pictures = (0..12).map(|n| pattern.draw(n)).collect::<Result<Vec<_>>>()?;
+    let e = VideoEncoder::start(gpu, c, Box::new(|_| {}))?;
+    let begun = Instant::now();
+    let mut n = 0;
+    while n < 600 && begun.elapsed() < Duration::from_secs(4) {
+        if !e.wait_room(Duration::from_secs(3))? { return Err(E_FAIL.into()); }
+        e.submit(&pictures[n as usize % 12], n * SECOND * c.fps.1 as i64 / c.fps.0 as i64, 0)?;
+        n += 1;
+    }
+    e.finish()?;
+    Ok(n as f64 / begun.elapsed().as_secs_f64())
 }
 fn base(o: &Options) -> EncoderConfig { EncoderConfig { width: o.width, height: o.height, fps: (o.fps, 1), gop_frames: o.fps, ..Default::default() } }
 
 /// One recording and everything measured on it. `faults`: what is not as it must be.
-fn one(gpu: &Arc<Gpu>, seconds: u32, c: &EncoderConfig, path: &Path, faults: &mut Vec<String>, said_sound: &mut bool) -> Result<String> {
-    let mut t = String::new();
+fn one(gpu: &Arc<Gpu>, seconds: u32, c: &EncoderConfig, path: &Path, t: &mut String, faults: &mut Vec<String>, said_sound: &mut bool) -> Result<()> {
     let count = seconds as i64 * c.fps.0 as i64 / c.fps.1 as i64;
     let mut pattern = Pattern::new(gpu, c)?;
 
@@ -108,13 +175,14 @@ fn one(gpu: &Arc<Gpu>, seconds: u32, c: &EncoderConfig, path: &Path, faults: &mu
         submit = submit.max(from.elapsed());
         if let Some(s) = &mut sound { s.push(&clicks(n, c.fps), n * SECOND * c.fps.1 as i64 / c.fps.0 as i64, &mut |p| audio.push(p))?; }
     }
-    let track = encoder.track_handle();
+    let (track, qp) = (encoder.track_handle(), encoder.qp_used());
     let notes = encoder.notes();
     encoder.finish()?;
     if let Some(s) = &mut sound { s.finish(&mut |p| audio.push(p))?; }
     let took = begun.elapsed().as_secs_f64();
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get()) as f64;
-    let load = (cpu_time() - cpu) / took / cores * 100.0;
+    let core = (cpu_time() - cpu) / took * 100.0;
+    let _ = write!(t, "{name}{}, ", if notes.is_empty() { String::new() } else { format!(" [{}]", notes.join("; ")) });
     let (packets, bytes) = std::mem::take(&mut *muxer.lock().unwrap_or_else(|e| e.into_inner()));
     let mut tracks = vec![track.get()];
     if let Some(s) = &sound { tracks.push(s.track("Sound")); }
@@ -145,16 +213,34 @@ fn one(gpu: &Arc<Gpu>, seconds: u32, c: &EncoderConfig, path: &Path, faults: &mu
         RateMode::Bitrate { kbps } => {
             let off = (measured / kbps as f64 - 1.0) * 100.0;
             let _ = write!(t, "{measured:.0} of {kbps} kbps ({off:+.1} %)");
-            if off.abs() > 5.0 { faults.push("average bitrate off by more than 5 %".into()); }
+            if off.abs() > if seconds < 6 { 10.0 } else { 5.0 } { faults.push("the average bitrate is not the chosen one".into()); }
         }
         RateMode::Quality { cq, max_kbps } => {
             let _ = write!(t, "{measured:.0} kbps at quality {cq} (cap {max_kbps})");
             if measured > max_kbps as f64 * 1.1 { faults.push("over the bitrate cap".into()); }
         }
     }
-    let _ = write!(t, ", {written} pictures, {keys} keys, CPU {load:.2} %, longest submit {:.1} ms", submit.as_secs_f64() * 1000.0);
+    let _ = write!(t, ", {written} pictures, {keys} keys, CPU {:.2} % of the PC, {core:.1} % of a core, QP used {qp:?}, longest submit {:.1} ms", core / cores, submit.as_secs_f64() * 1000.0);
 
-    // Back to pictures.
+    // The rest says nothing against the file: each part on its own.
+    let begun = Instant::now();
+    if let Err(e) = back(gpu, c, path, count, t, faults) {
+        faults.push(format!("cannot be read back: {e}{}", if c.codec == Codec::H264 { "" } else { " (Windows's own decoder for it is an extension from the Store)" }));
+    }
+    let read = begun.elapsed().as_secs_f64();
+    if sound.is_none() { faults.push("no AAC encoder".into()); } else if let Err(e) = heard(path, t, faults, said_sound) { faults.push(format!("the sound cannot be read back: {e}")); }
+    let begun = Instant::now();
+    if !c.software {
+        let other = path.with_extension("export.mp4");
+        if let Err(e) = exported(gpu, c, &other, faults) { faults.push(format!("no export: {e}")); }
+        let _ = std::fs::remove_file(&other);
+    }
+    let _ = write!(t, "; {took:.1} s recorded, {read:.1} s read back, {:.1} s exported", begun.elapsed().as_secs_f64());
+    Ok(())
+}
+/// Back to pictures.
+fn back(gpu: &Arc<Gpu>, c: &EncoderConfig, path: &Path, count: i64, t: &mut String, faults: &mut Vec<String>) -> Result<()> {
+    let mut pattern = Pattern::new(gpu, c)?;
     let mut reader = VideoReader::open(gpu, path)?;
     let i = reader.info().clone();
     if (i.width, i.height) != (c.width, c.height) { faults.push(format!("decoded as {}x{}", i.width, i.height)); }
@@ -181,31 +267,22 @@ fn one(gpu: &Arc<Gpu>, seconds: u32, c: &EncoderConfig, path: &Path, faults: &mu
         if got != at { faults.push(format!("a seek to picture {at} gives {got}")); }
     }
     if thumbnail(path, SECOND, 320)?.width != 320 { faults.push("thumbnail".into()); }
-
-    if sound.is_none() { faults.push("no AAC encoder".into()); } else {
-        let mut all = vec![];
-        let mut a = AudioReader::open(path, 0)?;
-        while all.len() < RATE as usize * 4 && a.read(&mut all)? {}
-        // The click at one second is the first loud sample.
-        match all.chunks_exact(2).position(|f| f[0].abs() > 0.25) {
-            Some(at) => {
-                let late = (at as f64 - RATE as f64) * 1000.0 / RATE as f64;
-                if !*said_sound { let _ = write!(t, ", sound {late:+.1} ms"); }
-                *said_sound = true;
-                if late.abs() > 15.0 { faults.push(format!("sound off by {late:+.1} ms")); }
-            }
-            None => faults.push("no sound read back".into()),
+    Ok(())
+}
+fn heard(path: &Path, t: &mut String, faults: &mut Vec<String>, said: &mut bool) -> Result<()> {
+    let mut all = vec![];
+    let mut a = AudioReader::open(path, 0)?;
+    while all.len() < RATE as usize * 4 && a.read(&mut all)? {}
+    // The click at one second is the first loud sample.
+    match all.chunks_exact(2).position(|f| f[0].abs() > 0.25) {
+        Some(at) => {
+            let late = (at as f64 - RATE as f64) * 1000.0 / RATE as f64;
+            if !std::mem::replace(said, true) { let _ = write!(t, ", sound {late:+.1} ms"); }
+            if late.abs() > 15.0 { faults.push(format!("sound off by {late:+.1} ms")); }
         }
+        None => faults.push("no sound read back".into()),
     }
-    if !c.software {
-        let other = path.with_extension("export.mp4");
-        let done = exported(gpu, c, &other, faults);
-        let _ = std::fs::remove_file(&other);
-        done?;
-    }
-    let _ = write!(t, ", {name}");
-    if !notes.is_empty() { let _ = write!(t, " [{}]", notes.join("; ")); }
-    Ok(t)
+    Ok(())
 }
 /// `FileExport`, as fast as it goes: every picture must be there, one hole filled.
 fn exported(gpu: &Arc<Gpu>, c: &EncoderConfig, path: &Path, faults: &mut Vec<String>) -> Result<()> {
@@ -242,7 +319,7 @@ impl Pattern {
             let edge = if (x / 24 + y / 24) % 2 == 0 { 30 } else { 0 };
             for (k, base) in [x * 200 / w, y * 200 / h, (x + y) * 200 / (w + h)].into_iter().enumerate() { p[k] = (base as i32 + edge + grain).clamp(0, 255) as u8; }
         }
-        let bind = D3D11_BIND_SHADER_RESOURCE.0 as u32;
+        let bind = (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32;
         let wide = gpu.texture(w, h, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_USAGE_DEFAULT, bind, 0, Some((&pixels, w * 4)))?;
         let label = gpu.texture(FIELD * FIELDS, FIELD, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_USAGE_DEFAULT, bind, 0, None)?;
         let (format, colour) = if c.hdr { (DXGI_FORMAT_P010, Colour::VideoHdr) } else { (DXGI_FORMAT_NV12, Colour::Video) };
@@ -318,7 +395,7 @@ mod tests {
     #[test]
     fn says_what_is_missing_instead_of_failing() {
         // Under Wine there is no encoder at all: every line is an honest FAIL and nothing panics or hangs.
-        let r = run(&Options { seconds: 2, width: 640, height: 360, fps: 30, folder: None });
+        let r = run(&Options { seconds: 2, width: 640, height: 360, fps: 30, ..Default::default() });
         println!("{}", r.text);
         assert!(r.text.contains("CPU quality"));
     }

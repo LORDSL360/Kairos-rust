@@ -300,7 +300,7 @@ fn is_hdd(drive: &str) -> Option<bool> {
         let ask = STORAGE_PROPERTY_QUERY { PropertyId: StorageDeviceSeekPenaltyProperty, QueryType: PropertyStandardQuery, ..Default::default() };
         let (mut answer, mut got) = (DEVICE_SEEK_PENALTY_DESCRIPTOR::default(), 0);
         DeviceIoControl(h.0, IOCTL_STORAGE_QUERY_PROPERTY, Some(&ask as *const _ as _), size_of_val(&ask) as u32, Some(&mut answer as *mut _ as _), size_of_val(&answer) as u32, Some(&mut got), None).ok()?;
-        Some(answer.IncursSeekPenalty)
+        Some(answer.IncursSeekPenalty != 0)
     }
 }
 /// The PC's memory and what of it is free.
