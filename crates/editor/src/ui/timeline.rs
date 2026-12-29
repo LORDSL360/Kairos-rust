@@ -143,7 +143,7 @@ fn heads(ui: &mut Ui, st: &mut EditorState, tl: &mut State) {
                 let row = &tl.rows.all[n];
                 let y = tl.top(n, size.y);
                 if y + row.h < 0. || y > size.y { continue; }
-                if n == tl.rows.video { let c = q.theme().panel_solid; q.fill(rect(0., y - 1., size.x - 1., row.h + 1.), 0., c); }
+                if n == tl.rows.video && y != row.y - tl.down { let c = card(q.theme()); q.fill(rect(0., y - 1., size.x - 1., row.h + 1.), 0., c); }
                 let over = r.hovered && r.local().y >= y && r.local().y < y + row.h;
                 if let Some(f) = head(q, st, tl, &p, n, rect(0., y, size.x - 1., row.h), over, r) { field = Some(f); }
             });
@@ -209,6 +209,8 @@ fn head(q: &mut Painter, st: &EditorState, tl: &State, p: &Project, n: usize, b:
     if let Some(Grab::Track { from, to, .. }) = tl.grab && to == n && from != to { q.fill(rect(b.x, if to > from { b.bottom() - 2. } else { b.y }, b.w, 2.5), 1., t.accent_text); }
     naming.then(|| rect(42. + indent, b.y + 1., b.w - 44. - 2. * SWITCH - 12., b.h - 2.))
 }
+/// The card's own colour as it stands over the window, for what must cover what scrolls under it.
+fn card(t: &kairos_uikit::Theme) -> Color { t.panel.over(t.bg_end.map_or(t.bg, |e| t.bg.mix(e, 0.85))) }
 fn t_(k: &str) -> String { t(k) }
 
 fn head_pressed(ui: &mut Ui, st: &mut EditorState, tl: &mut State, r: &Response) {
@@ -740,7 +742,7 @@ impl Lane<'_> {
             }
             self.extras(q);
             let (y, rh) = (self.top(video), self.tl.rows.all[video].h);
-            q.fill(rect(0., y - 1., w, rh + 1.), 0., t.panel_solid);
+            if self.simple || y != RULER + self.tl.rows.all[video].y - self.tl.down { q.fill(rect(0., y - 1., w, rh + 1.), 0., card(&t)); }
             if !self.simple { for y in [y - 1., y + rh - 1.] { q.fill(rect(0., y, w, 1.), 0., t.stroke.fade(0.55)); } }
             for i in self.tl.rows.parts_shown(from, to) { self.part(q, i); }
             self.cuts(q, from, to);
@@ -938,7 +940,7 @@ impl Lane<'_> {
                 let level = self.p.piece_level(track, mid) * self.p.sound.levels.heard(track) * k.levels.heard(track);
                 let chosen = matches!(self.st.chosen.track, Some((n, at)) if n == track && at.is_none_or(|a| self.p.track_piece(track, a) == self.p.track_piece(track, mid)));
                 q.fill(piece, 5., names::fill(&t, names::SOUND));
-                if level > 0. { if let Some(peaks) = self.st.waves.get(&src.file, stream) { self.wave(q, &peaks, (src.file.clone(), stream, i as u64, k.start.to_bits(), k.end.to_bits(), k.speed.to_bits(), w[0].to_bits()), piece.x, piece.right(), top + h / 2., (h / 2. - 1.) * level.min(1.3) as f32, names::SOUND.fade(0.85), |s, x| s.source_in(i, x) - begin); } }
+                if level > 0. { if let Some(peaks) = self.st.waves.get(&src.file, stream) { self.wave(q, &peaks, (src.file.clone(), stream, i as u64, k.start.to_bits(), k.end.to_bits(), k.speed.to_bits(), w[0].to_bits()), piece.x, piece.right(), top + h / 2., (h / 2. - 1.) * level.min(1.3) as f32, (if t.light { names::SOUND.mix(Color::BLACK, 0.35) } else { names::SOUND }).fade(0.85), |s, x| s.source_in(i, x) - begin); } }
                 else { stripes(q, piece, 5., t.bg.opaque().fade(0.5)); }
                 q.stroke(piece, 5., if chosen { 2. } else { 1. }, if chosen { t.accent_text } else { names::SOUND.fade(0.4) });
             }
@@ -1022,7 +1024,7 @@ impl Lane<'_> {
             let s = rect(left - 2., r.y + 2., r.h - 4., r.h - 4.);
             if let Some(i) = self.st.pictures.frame(&f, at, 64, false) { if f.starts_with("kairos:") { q.image(&i, s.fit(i.aspect(), false), 0., 1.); } else { q.covered(&i, s, 4., 1.); } } else { q.icon(names::icon(&item), s.shrink(4.), c); }
             left = s.right() + 6.;
-        } else if r.w >= 20. { q.icon(names::icon(&item), rect(left, r.center().y - 6.5, 13., 13.), c); left += 18.; }
+        } else if r.w >= 20. { q.icon(names::icon(&item), rect(left, r.center().y - 6.5, 13., 13.), if t.light { t.text } else { c }); left += 18.; }
         let name = if set { t_("editor.layer.captions") } else { names::item(&item) };
         let room = rect(left, r.y, end - left, r.h);
         let words = Text::new(name).size(12.).semi().color(t.text);
@@ -1034,7 +1036,7 @@ impl Lane<'_> {
             let start = self.s.t(r.x);
             let key = (f, stream, begin.to_bits(), item.id, r.w.to_bits());
             let voice = matches!(&item.what, What::Sound(s) if s.kind == SoundKind::Voice);
-            self.wave(q, &peaks, key, told.max(r.x), r.right() - grip, r.center().y, (r.h / 2. - 2.) * level.min(1.3) as f32, c.fade(if voice { 0.9 } else { 0.7 }), |s, x| begin + s.s.t(x) - start);
+            self.wave(q, &peaks, key, told.max(r.x), r.right() - grip, r.center().y, (r.h / 2. - 2.) * level.min(1.3) as f32, (if t.light { c.mix(Color::BLACK, 0.35) } else { c }).fade(if voice { 0.9 } else { 0.7 }), |s, x| begin + s.s.t(x) - start);
         }
         if let Some((rise, fall)) = Self::fades(&item) {
             let k = self.s.per_second;
@@ -1087,10 +1089,16 @@ fn stripes(q: &mut Painter, r: Rect, radius: f32, c: Color) {
 
 fn menu(ui: &mut Ui, st: &mut EditorState, tl: &mut State, r: &Response) {
     let Some((spot, time)) = tl.menu else { return };
+    // Cutting and freezing happen at the playhead; when it is somewhere else, where the menu was opened.
+    let here = |st: &mut EditorState| {
+        let p = st.p();
+        let span = match spot { Spot::Part(i) | Spot::PartEdge(i, _) if i < p.parts.len() => { let s = p.starts(); Some((s[i], s[i + 1])) } Spot::Bar(id, _) => p.item(id).and_then(|i| p.bar(i)), _ => None };
+        if span.is_some_and(|(a, b)| st.playhead <= a || st.playhead >= b) { st.seek(time); }
+    };
     ui.context_menu(r, |m| match spot {
         Spot::Bar(..) | Spot::Key(_) | Spot::Fade(_) => {
             let one = st.one();
-            if m.item_keys("scissors", &t("editor.split"), "S", true) { st.split(); }
+            if m.item_keys("scissors", &t("editor.split"), "S", true) { here(st); st.split(); }
             if m.item_keys("copy", &t("editor.menu.copy"), "Ctrl+C", true) { st.copy(); }
             if m.item_keys("copy", &t("keys.duplicate"), "Ctrl+D", true) { st.duplicate(); }
             if let Some(i) = &one && !i.is_sound() && st.memory.mode == Mode::Advanced {
@@ -1105,8 +1113,8 @@ fn menu(ui: &mut Ui, st: &mut EditorState, tl: &mut State, r: &Response) {
         }
         Spot::Part(i) | Spot::PartEdge(i, _) => {
             let p = st.p();
-            if m.item_keys("scissors", &t("editor.split"), "S", true) { st.split(); }
-            if m.item("snowflake", &t("editor.part.freeze")) { st.freeze(); }
+            if m.item_keys("scissors", &t("editor.split"), "S", true) { here(st); st.split(); }
+            if m.item("snowflake", &t("editor.part.freeze")) { here(st); st.freeze(); }
             if m.item("rewind", &t("editor.part.reverse")) { st.reverse(); }
             if let Some(k) = p.parts.get(i) && !p.sources.iter().all(|s| s.tracks.is_empty()) {
                 let parts = st.chosen.parts.clone();

@@ -108,6 +108,7 @@ mod tests {
             ("vertical", "en", 1560., 900., |st| { st.set_mode(Mode::Advanced); st.playhead = 2.4; st.set_frame(Some(FrameKind::Fill)); st.viewer.safe = true; st.history.push(st.p().keep_last(100.)); }),
             ("zoom", "ar", 1320., 742., |st| { st.playhead = 2.4; super::super::simple::press(st, Tile::Zoom); st.change_parts("z", |k| k.zoom = Some(Rect::new(0.3, 0.3, 0.45, 0.45))); }),
             ("tracks", "ar", 1560., 900., |st| { st.set_mode(Mode::Advanced); st.playhead = 9.4; st.timeline.show_tracks(); st.choose_track(1, None); }),
+            ("menu", "en", 1560., 900., |st| { st.set_mode(Mode::Advanced); st.playhead = 2.4; }),
             ("full", "en", 1320., 742., |st| { st.playhead = 4.6; st.full = true; }),
             ("studio", "de", 1280., 720., |st| { st.set_mode(Mode::Advanced); st.playhead = 2.4; let i = st.p().items[5].id; st.choose(i, false); }),
             ("simple", "ru", 1040., 620., |st| { st.playhead = 2.4; st.tile = Some(Tile::Sound); }),
@@ -126,6 +127,7 @@ mod tests {
             set(p.0.state());
             s.ui.language_changed();
             rest(&mut s, &mut p);
+            if *name == "menu" { let at = p.0.state().timeline.place(Err(1)).center(); s.right_click(&mut p, at); rest(&mut s, &mut p); }
             s.png(out.join(format!("{name}-{lang}.png"))).unwrap();
             eprintln!("{name}-{lang}: cut {:?}", s.cut_words());
         }

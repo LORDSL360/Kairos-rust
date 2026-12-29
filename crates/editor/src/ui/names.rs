@@ -83,7 +83,7 @@ pub fn color(i: &Item) -> Color {
     match &i.what { What::Shape(_) => Color::rgb(0xB79CF2), What::Stroke(_) => Color::rgb(0xF2B56B), _ => family_color(i.family()) }
 }
 /// A bar's fill: its colour mixed into the panel.
-pub fn fill(t: &Theme, c: Color) -> Color { t.hero.opaque().mix(c, 0.34) }
+pub fn fill(t: &Theme, c: Color) -> Color { if t.light { Color::WHITE.mix(c, 0.5) } else { t.hero.opaque().mix(c, 0.34) } }
 
 /// "0:02.5", "1:02:03".
 pub fn clock(seconds: f64, tenths: bool) -> String {

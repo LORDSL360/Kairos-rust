@@ -298,3 +298,86 @@ fn a_picture_has_layers_and_no_time() {
     h.s.settle(&mut h.p);
     assert!(h.s.find("Crop").is_some());
 }
+#[test]
+fn a_player_moves_the_playhead_and_its_picture_shows() {
+    let mut h = Hand::demo();
+    let Ok(gpu) = kairos_media::Gpu::new(None) else { return };
+    let w = h.s.ui.waker();
+    let st = h.st();
+    st.player = crate::playback::Player::new(&gpu, st.p(), (640, 360), std::sync::Arc::new(move || w.wake())).ok();
+    st.gpu = Some(gpu);
+    assert!(h.st().player.is_some());
+    let run = |h: &mut Hand, ms: u64| { let from = std::time::Instant::now(); while from.elapsed().as_millis() < ms as u128 { h.s.frame(&mut h.p, 16.); std::thread::sleep(std::time::Duration::from_millis(10)); } };
+    run(&mut h, 800);
+    h.key(vk::SPACE, Mods::NONE);
+    run(&mut h, 1500);
+    assert!(h.st().playing && h.st().playhead > 0.2, "{}", h.st().playhead);
+    assert!(h.st().viewer.shows(), "the player's picture could not be opened by the window");
+    if let Some(f) = std::env::var_os("KAIROS_TEST_OUT") { h.s.png(std::path::Path::new(&f).join("playing.png")).unwrap(); }
+    h.key(vk::SPACE, Mods::NONE);
+    let at = h.st().playhead;
+    run(&mut h, 200);
+    assert!(!h.st().playing);
+    near(h.st().playhead, at, 0.1);
+    // An edit while it stands reaches the player: a seek past the new end stops there.
+    h.st().edit(|p| p.without_parts(&[1, 2], true).unwrap());
+    h.key(vk::END, Mods::NONE);
+    near(h.st().playhead, 7.2, 1e-6);
+}
+#[test]
+fn an_edit_is_kept_and_offered_again() {
+    use super::Host;
+    let folder = std::env::temp_dir().join(format!("kairos-editor-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("shot.png");
+    kairos_media::startup().unwrap();
+    kairos_media::save_png(&file, &kairos_media::Image { width: 320, height: 180, pixels: vec![200; 320 * 180 * 4] }).unwrap();
+    kairos_core::text::set_language("en");
+    let open = |file: &std::path::Path| {
+        let mut s = Stage::new(1320., 742., 1., Theme::kairos()).unwrap();
+        s.ui.language_changed();
+        let e = super::Editor::open(file, Host { waker: s.ui.waker(), settings: Default::default() });
+        let mut p = Page { e, outs: vec![], frames: 0 };
+        for _ in 0..300 { s.frame(&mut p, 16.); if s.find("Crop").is_some() || s.find("Transitions").is_some() || s.find("Stickers").is_some() { break; } std::thread::sleep(std::time::Duration::from_millis(20)); }
+        Hand { s, p }
+    };
+    let mut h = open(&file);
+    assert!(h.st().is_picture() && !h.st().ask_draft);
+    let i = h.st().p().new_image("kairos:sticker/fire", 160, 160, 0.2, 0.);
+    h.st().add(i);
+    // A quiet second later it is on the disk, though nobody asked.
+    for _ in 0..90 { h.s.frame(&mut h.p, 16.); }
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    assert_eq!(Drafts::standard().load(&file, 0.).map(|d| d.items.len()), Some(1));
+    drop(h);
+    let mut h = open(&file);
+    assert!(h.st().ask_draft && h.st().p().items.is_empty());
+    let yes = h.s.find("Continue").unwrap().center();
+    h.click(yes);
+    assert_eq!(h.st().p().items.len(), 1);
+    // Saved as a picture of its own: the draft goes with the editor.
+    super::export::open(h.st());
+    h.s.settle(&mut h.p);
+    let save = h.s.find("Save").unwrap().center();
+    h.click(save);
+    for _ in 0..400 { h.s.frame(&mut h.p, 16.); if !h.st().export.busy() { break; } std::thread::sleep(std::time::Duration::from_millis(20)); }
+    let made = h.p.outs.iter().find_map(|o| if let Out::Saved(f) = o { Some(f.clone()) } else { None });
+    let made = made.expect("a file was made");
+    let i = kairos_media::load_image(&made).unwrap();
+    assert_eq!((i.width, i.height), (320, 180));
+    drop(h);
+    assert!(Drafts::standard().load(&file, 0.).is_none());
+    let _ = std::fs::remove_dir_all(folder);
+}
+#[test]
+fn an_open_menu_has_the_keys_first() {
+    let mut h = Hand::demo();
+    let at = h.part(1).center();
+    h.s.right_click(&mut h.p, at);
+    assert_eq!(h.st().chosen.parts, [1]);
+    assert!(h.s.find("Freeze").is_some());
+    h.key(vk::ESCAPE, Mods::NONE);
+    assert_eq!(h.st().chosen.parts, [1], "Esc closed the menu and nothing else");
+    h.key(vk::ESCAPE, Mods::NONE);
+    assert!(h.st().chosen.parts.is_empty());
+}

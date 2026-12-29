@@ -5,6 +5,9 @@ use crate::ui::state::{Mode, Page, Tab, Tool, View};
 use crate::ui::{draw, inspector, text_edit};
 use kairos_core::settings::Settings;
 
+/// Wine's DirectWrite falls over when several threads make fonts at once: one window at a time.
+static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 struct Window { st: EditorState, part: fn(&mut Ui, &mut EditorState) }
 impl App for Window { fn frame(&mut self, ui: &mut Ui) { ui.col(lay().fill(), |ui| (self.part)(ui, &mut self.st)); } }
 fn window(part: fn(&mut Ui, &mut EditorState)) -> (Stage, Window) {
@@ -27,6 +30,7 @@ fn shown(st: &EditorState) -> Vec<Arc<Item>> { let mut v: Vec<_> = st.p().items.
 
 #[test]
 fn a_run_becomes_captions_on_two_rows_and_voices_turn_off_and_on() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let (_s, mut w) = window(|_, _| {});
     let st = &mut w.st;
     let lines = vec![said(1., 3., "okay push left", "Game"), said(2., 4., "he is one shot", "Microphone"), said(6., 7., "get back here", CHARACTERS), said(8., 9.5, "nice one", "Microphone")];
@@ -66,6 +70,7 @@ fn a_run_becomes_captions_on_two_rows_and_voices_turn_off_and_on() {
 
 #[test]
 fn lines_are_read_split_joined_and_replaced_in_the_list() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     kairos_core::text::set_language("en");
     let (mut s, mut w) = window(pane);
     finish(&mut w.st, run(vec![said(1., 5., "push left now friends", "Game"), said(6., 8., "nice left", "Microphone")], false, &["Game", "Microphone"]));
@@ -117,6 +122,7 @@ fn viewer(ui: &mut Ui, st: &mut EditorState) {
 }
 #[test]
 fn a_text_is_typed_on_the_picture_in_one_step() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     kairos_core::text::set_language("ar");
     let (mut s, mut w) = window(viewer);
     text_edit::add(&mut w.st, Some(TextStyle::Box));
@@ -143,6 +149,7 @@ fn a_text_is_typed_on_the_picture_in_one_step() {
 
 #[test]
 fn lines_shapes_and_the_rubber() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let (mut s, mut w) = window(viewer);
     w.st.use_tool(Tool::Draw);
     s.settle(&mut w);

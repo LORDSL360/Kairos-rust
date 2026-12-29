@@ -62,7 +62,8 @@ impl View for Editor {
                 st.tick(ui);
                 library::tick(ui, st);
                 transport::tick(st);
-                if front && !covered(st) { keys::run(ui, st); }
+                let ours = front && !covered(st);
+                if ours { keys::first(ui, st); }
                 if st.full != self.was_full { self.was_full = st.full; ui.command(Cmd::Fullscreen(st.full)); }
                 if st.full {
                     if ui.window().hwnd != 0 { let p = pointer(ui); if p != self.at { (self.at, self.moved) = (p, ui.time()); } }
@@ -74,6 +75,7 @@ impl View for Editor {
                     });
                 }
                 over(ui, st);
+                if ours { keys::run(ui, st); }
                 st.end_frame(ui);
                 outs.append(&mut st.outs);
             }
@@ -118,7 +120,7 @@ impl Drop for Editor {
 fn pointer(ui: &mut Ui) -> kairos_uikit::Vec2 { let id = Id::new("editor-pointer"); ui.respond(id, Sense::MOVE).pointer }
 
 /// A question or a card is open: the keys are its own.
-fn covered(st: &EditorState) -> bool { st.show_keys || st.ask_leave || st.ask_reset || st.export.open() }
+fn covered(st: &EditorState) -> bool { st.show_keys || st.ask_leave || st.ask_reset || st.export.open() || st.captions.open }
 
 fn leave(st: &mut EditorState) {
     if st.export.busy() { return; }

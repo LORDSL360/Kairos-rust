@@ -39,6 +39,8 @@ pub struct State {
     /// Held while they are on the screen (and the one before, which the card may still be reading).
     held: [Option<crate::playback::Shown>; 2],
     still: Option<kairos_uikit::Image>,
+    /// The window's card cannot open the player's textures.
+    copies: bool,
     grab: Option<Grab>,
     guides: (Option<f32>, Option<f32>),
     last: Rect,
@@ -50,8 +52,10 @@ pub struct State {
 }
 
 impl State {
-    /// Everything of the player's is let go of (its last picture stays as it is no longer: the file is being replaced).
-    pub fn let_go(&mut self) { self.held = [None, None]; self.opened.clear(); }
+    #[cfg(test)]
+    pub(super) fn shows(&self) -> bool { self.held[0].as_ref().is_some_and(|s| self.still.is_some() || self.opened.iter().any(|o| o.0 == Arc::as_ptr(&s.target) as usize)) }
+    /// Everything of the player's is let go of.
+    pub fn let_go(&mut self) { self.held = [None, None]; self.opened.clear(); self.still = None; }
 }
 impl EditorState {
     /// The edit as the picture shows it now: while it is cropped, or a zoom's area is drawn, all of the picture.
@@ -159,18 +163,26 @@ fn newest(ui: &mut Ui, st: &mut EditorState, v: &mut State, shown: &Arc<Project>
         if px.0 > 0 && let Some(i) = st.pictures.still(("viewer", version, (at * 1000.) as i64, st.tool == Tool::Crop, st.tool == Tool::Zoom), px, || (shown.clone(), at)) { v.still = Some(i); }
         return;
     }
-    if v.epoch != ui.device_epoch() { v.opened.clear(); v.epoch = ui.device_epoch(); }
+    if v.epoch != ui.device_epoch() { v.opened.clear(); v.copies = false; v.held = [None, None]; v.epoch = ui.device_epoch(); }
     let Some(s) = st.player.as_ref().and_then(|p| p.shown()) else { return };
     let key = Arc::as_ptr(&s.target) as usize;
     if v.held[0].as_ref().is_some_and(|h| h.serial == s.serial) { return; }
-    if !v.opened.iter().any(|o| o.0 == key) {
+    if !v.copies && !v.opened.iter().any(|o| o.0 == key) {
         let mut x: Option<ID3D11Texture2D> = None;
         let made = s.target.handle().and_then(|h| match ui.d3d() { Some(d) => unsafe { d.OpenSharedResource(h, &mut x) }, None => Ok(()) });
-        if let Err(e) = made { kairos_core::warn!("the preview's texture: {e}"); return; }
-        let Some(x) = x else { return };
-        // The player keeps four at most; what it let go of is let go here, too.
-        if v.opened.len() >= 6 { v.opened.remove(0); }
-        v.opened.push((key, x));
+        match (made, x) {
+            (Ok(()), Some(x)) => {
+                // The player keeps four at most; what it let go of is let go here, too.
+                if v.opened.len() >= 6 { v.opened.remove(0); }
+                v.opened.push((key, x));
+            }
+            // The window is drawn by another graphics card than the player's: its pictures come through memory.
+            (e, _) => { kairos_core::warn!("the preview's pictures are copied: {e:?}"); v.copies = true; }
+        }
+    }
+    if v.copies {
+        let Some(px) = st.gpu.as_ref().and_then(|g| s.target.pixels(g).ok()) else { return };
+        v.still = kairos_uikit::Image::from_bgra(s.target.width, s.target.height, px);
     }
     v.held.swap(0, 1);
     v.held[0] = Some(s);
