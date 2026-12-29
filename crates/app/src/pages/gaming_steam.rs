@@ -32,7 +32,7 @@ impl Row {
 
 impl Achievements {
     pub fn opened(&mut self, ctx: &mut Ctx) {
-        if ctx.demo { self.demo(); return; }
+        if ctx.demo() { self.demo(); return; }
         self.looking = Task::run(&ctx.waker, steam::games);
         self.open = steam::is_open();
     }
@@ -64,7 +64,7 @@ impl Achievements {
         for l in said { self.hear(l); }
         if let Some((running, open)) = self.look.take() { (self.running, self.open) = (running, open); }
         // Whether the game and Steam run: looked at now and then, off the window's thread.
-        if ctx.demo { return; }
+        if ctx.demo() { return; }
         let left = self.looked + 4.0 - ui.time();
         if left <= 0.0 && !self.look.busy() {
             self.looked = ui.time();
@@ -88,7 +88,7 @@ impl Achievements {
         }
     }
     fn change(&mut self, ctx: &Ctx, api: Option<String>, on: bool) {
-        if ctx.demo { return; }
+        if ctx.demo() { return; }
         let Some(app) = self.game.as_ref().map(|g| g.app) else { return };
         self.note = None;
         let (said, wake) = (self.said.clone(), ctx.waker.clone());
@@ -163,7 +163,7 @@ impl Achievements {
             let shown: Vec<usize> = (0..self.rows.len()).filter(|&i| { let r = &self.rows[i]; (self.show == Show::All || r.on() == (self.show == Show::Unlocked)) && r.matches(&search) }).collect();
             if shown.is_empty() { ui.row(lay().h(70.0).center(), |ui| { ui.text(Text::new(t("picker.noResults")).muted()); }); }
             let app = self.game.as_ref().map_or(0, |g| g.app);
-            let (rows, open, demo) = (&mut self.rows, self.open, ctx.demo);
+            let (rows, open, demo) = (&mut self.rows, self.open, ctx.demo());
             ui.rows(shown.len(), 70.0, 6.0, |ui, n| { let r = &mut rows[shown[n]]; if let Some(on) = achievement(ui, r, app, open, demo) { turn = Some((Some(r.a.api.clone()), on)); } });
         });
         let on = self.ask == Some(true);

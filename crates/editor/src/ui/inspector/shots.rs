@@ -16,6 +16,8 @@ fn rest(s: &mut Stage, w: &mut Window) {
 }
 fn item(st: &EditorState, f: fn(&What) -> bool) -> Id { st.p().items.iter().find(|i| f(&i.what)).map_or(0, |i| i.id) }
 
+fn simple(st: &mut EditorState, tile: Tile) { st.set_mode(Mode::Simple); crate::ui::simple::press(st, tile); }
+
 type Set = fn(&mut EditorState);
 type Act = fn(&mut Stage, &mut Window);
 const NOTHING: Act = |_, _| {};
@@ -60,6 +62,13 @@ const SHOTS: &[(&str, f32, Set, Act)] = &[
         rest(s, w);
     }),
     ("fonts", 900., |st| { let i = item(st, |w| matches!(w, What::Text(x) if x.group.is_none())); st.choose(i, false); }, |s, w| { if let Some(r) = s.find("Segoe UI") { s.click(w, r.center()); } rest(s, w); }),
+    ("s-speed", 742., |st| simple(st, Tile::Speed), NOTHING),
+    ("s-text", 742., |st| { simple(st, Tile::Frame); let i = item(st, |w| matches!(w, What::Text(x) if x.group.is_none())); st.choose(i, false); }, NOTHING),
+    ("s-captions", 742., |st| { st.edit(|p| p.without(&p.items.iter().filter(|i| i.text().is_some_and(|x| x.group.is_some())).map(|i| i.id).collect::<Vec<_>>())); simple(st, Tile::Captions); st.captions.open = false; }, NOTHING),
+    ("s-frame", 742., |st| { simple(st, Tile::Frame); st.edit(|p| p.reframed(|q| q.frame = Some(Frame::vertical(FrameKind::Fill)))); }, NOTHING),
+    ("s-sound", 742., |st| simple(st, Tile::Sound), NOTHING),
+    ("s-colours", 742., |st| simple(st, Tile::Colours), NOTHING),
+    ("s-crop", 742., |st| { let s = Source { seconds: 0., still: true, ..st.p().sources[0].clone() }; st.history = History::new(Project::new(vec![s])); st.playhead = 0.; simple(st, Tile::Crop); st.edit(|p| p.reframed(|q| q.crop = Some(Rect::new(0.2, 0.1, 0.45, 0.8)))); }, NOTHING),
     ("drawing", 900., |st| { st.memory.tab = Tab::Draw; st.playhead = 10.; st.use_tool(Tool::Draw); }, |s, w| {
         let a = vec2(640., 260.);
         s.point(w, a); s.press(w);
@@ -90,4 +99,36 @@ fn panels() {
         s.png(out.join(format!("{name}-{lang}.png"))).unwrap();
         eprintln!("{name}-{lang}: cut {:?}", s.cut_words());
     } }
+}
+
+/// A sticker pressed comes to the playhead; dragged onto the picture it lies where it was let go; an effect goes onto the timeline.
+#[test]
+fn tiles_are_pressed_and_dragged_onto_the_edit() {
+    let _ = kairos_media::startup();
+    let out = std::env::temp_dir();
+    let mut s = Stage::new(1400., 900., 1.0, Theme::kairos()).unwrap();
+    let mut w = Window(editor(&out, project(&out, false), s.ui.waker()));
+    { let st = w.0.state(); st.set_mode(Mode::Advanced); st.playhead = 2.4; st.memory.tab = Tab::Stickers; }
+    s.ui.language_changed();
+    s.settle(&mut w);
+    let grin = s.find(&names::file("kairos:sticker/grin")).expect("the first sticker shows");
+    let before = w.0.state().p().items.len();
+    s.click(&mut w, grin.center());
+    let i = w.0.state().one().expect("it is chosen");
+    assert_eq!((w.0.state().p().items.len(), i.start), (before + 1, 2.4));
+    // The picture is in the window's middle, whatever the panes' widths.
+    s.drag(&mut w, grin.center(), vec2(600., 250.));
+    let j = w.0.state().one().expect("the dropped one is chosen");
+    assert_ne!(j.id, i.id);
+    assert_ne!(j.bounds().unwrap().middle(), i.bounds().unwrap().middle(), "it lies where it was let go");
+
+    w.0.state().memory.tab = Tab::Effects;
+    s.settle(&mut w);
+    let fx = s.find(&names::effect(EffectKind::Vhs)).expect("the effects show");
+    s.drag(&mut w, fx.center(), vec2(900., 760.));
+    let e = w.0.state().one().expect("the effect is chosen");
+    assert!(matches!(&e.what, What::Effect(e) if e.kind == EffectKind::Vhs) && e.start > 5., "{:?}", e.start);
+    // Its strength on its slider's page, and back in one step.
+    w.0.state().undo();
+    assert_eq!(w.0.state().p().items.len(), before + 2);
 }

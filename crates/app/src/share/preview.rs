@@ -263,7 +263,7 @@ impl Preview {
         let playing = p.playing();
         let (tex, next) = p.picture();
         if playing {
-            if let Some(ms) = next { if ms <= 8.0 { ui.repaint(); } else { ui.repaint_after(ms as u32); } }
+            if let Some(ms) = next { ui.repaint_in((ms + 0.3).min(1000.0) / 1000.0); }
             self.live |= p.shown_at().is_some_and(|at| (at as f64 / SECOND as f64 - self.head).abs() < 0.5);
         }
         if self.live { tex } else { None }

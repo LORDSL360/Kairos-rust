@@ -13,6 +13,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Storage::FileSystem::*;
+use windows::Win32::System::Power::{ES_CONTINUOUS, ES_SYSTEM_REQUIRED, SetThreadExecutionState};
 use windows::Win32::System::Threading::*;
 use windows::core::{Interface, PCWSTR};
 
@@ -51,7 +52,11 @@ impl Export {
         let (s, w) = (shared.clone(), wake.clone());
         let thread = std::thread::Builder::new().name("export".into()).spawn(move || {
             kairos_win::com(true);
-            unsafe { let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL); }
+            unsafe {
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                // The PC does not fall asleep in the middle of a long one; the wish ends with this thread.
+                SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
+            }
             let started = kairos_media::startup();
             let outcome = Job { p: &project, c: &choice, about: &about, s: &s, wake: &*w, said: 0 }.run();
             if started.is_ok() { kairos_media::shutdown(); }

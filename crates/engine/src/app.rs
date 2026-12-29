@@ -95,7 +95,7 @@ struct App {
     /// The last build's trouble, and when it is tried again. `again`: something changed while a session was built or let go.
     error: Option<String>, retry: Ticks, failures: u32, again: bool,
     saving: bool, record: Record, marks: Vec<Ticks>, last_clip: Option<PathBuf>, last_shot: Option<PathBuf>, pointer: Vec<(f64, f32, f32)>, undo: Option<PathBuf>, flash: bool,
-    listener: Option<Sound>, asked_levels: Ticks, awake: bool, typing: bool, guard: lag::Guard, told_behind: bool, low_disk: Ticks, stopped_pictures: u32, folder_note: Option<String>, trimmed: bool,
+    listener: Option<Sound>, asked_levels: Ticks, awake: bool, typing: bool, guard: lag::Guard, told_behind: bool, low_disk: Ticks, stopped_pictures: u32, folder_note: Option<String>, trimmed: bool, settings_wait: bool,
 }
 /// The full recording: asked for (the encoder's first picture is waited for), running, or ending.
 enum Record { No, Asked(Ticks), On { name: String, path: PathBuf, since: Ticks, paused: bool }, Ending { name: String, path: PathBuf } }
@@ -203,7 +203,9 @@ fn detail(seconds: f64, bytes: u64) -> String { format!("{} • {}", text::durat
 impl App {
     fn new(window: HWND, bus: Bus, events: mpsc::Receiver<Event>, settings: Settings, paused: bool, record: bool) -> App {
         let (b, v) = (bus.clone(), bus.clone());
-        let voice = VoiceTrigger::new(kairos_core::paths::asset("models"), kairos_core::paths::local().join("voice"),
+        let phrases = kairos_core::paths::local().join("voice");
+        if let Some(original) = kairos_core::paths::original_settings_file() { kairos_voice::take_over(&original.with_file_name("voice"), &phrases); }
+        let voice = VoiceTrigger::new(kairos_core::paths::asset("models"), phrases,
             // At a game's own level, in a process that runs a step above it.
             || unsafe { let _ = windows::Win32::System::Threading::SetThreadPriority(windows::Win32::System::Threading::GetCurrentThread(), windows::Win32::System::Threading::THREAD_PRIORITY_LOWEST); },
             move |h| v.send(Event::Heard(h.action, h.since)));
@@ -211,7 +213,7 @@ impl App {
             window, hotkeys: Hotkeys::new(window, move |a| b.send(Event::Action(a))), tray: Tray::new(window), bus, events, settings, engine: Engine::Off, number: 0, games: Games::new(), looks: 0,
             voice: Arc::new(voice), vibrance: None, colours: false, trophies: None, cards: Default::default(), paused, asleep: false, locked: false, locked_long: false, gone: false, leaving: None, error: None, retry: 0, failures: 0, again: false, saving: false,
             record: if record { Record::Asked(now()) } else { Record::No }, marks: vec![], last_clip: None, last_shot: None, pointer: vec![], undo: None, flash: false, listener: None, asked_levels: 0, awake: false, typing: false,
-            guard: Default::default(), told_behind: false, low_disk: 0, stopped_pictures: 0, folder_note: None, trimmed: false,
+            guard: Default::default(), told_behind: false, low_disk: 0, stopped_pictures: 0, folder_note: None, trimmed: false, settings_wait: false,
         }
     }
     fn timer_in(&self, id: usize, ms: u32) { unsafe { SetCoalescableTimer(Some(self.window), id, ms, None, if ms > 1000 { ms / 5 } else { 0 }); } }
@@ -229,7 +231,8 @@ impl App {
         let folder = self.settings.clips();
         let begun = std::time::SystemTime::now();
         // Half-written clips of a run that ended badly.
-        behind(move || { library::clear_parts(&folder, begun); });
+        let drive = self.settings.replay.disk_drive.clone();
+        behind(move || { library::clear_parts(&folder, begun); crate::store::sweep(drive.as_deref(), &folder); });
         let filters = self.settings.filters.clone();
         if !filters.games.is_empty() || !filters.leftovers.is_empty() { behind(move || kairos_gaming::filters::repair(&filters)); }
         self.last_clip = None;
@@ -775,10 +778,10 @@ impl App {
                     _ => shot::alone(&screen.ok_or("no screen")?, window),
                 }.map_err(|e| e.to_string())?;
                 if let Some(d) = path.parent() { std::fs::create_dir_all(d).map_err(|e| e.to_string())?; }
-                let part = path.with_extension("png.tmp");
+                let part = names::part(&path);
                 kairos_media::save_png(&part, &image).map_err(|e| e.to_string())?;
-                std::fs::rename(&part, &path).map_err(|e| e.to_string())?;
-                Ok(path)
+                // Two in one second got the same name: the second one never replaces the first.
+                names::settle(&part, &path, Duration::from_secs(1)).inspect_err(|_| { let _ = std::fs::remove_file(&part); }).map_err(|e| e.to_string())
             };
             bus.send(Event::Shot(make(), name, voice));
         });
@@ -838,7 +841,8 @@ impl App {
         let s = self.settings.clone();
         let new = match &mut self.engine { Engine::On(p) => p.apply(&s, hears), Engine::Busy => { self.again = true; false } Engine::Off => false };
         if let Some(l) = &self.listener { l.configure(pipeline::sound_config(&s, true)); }
-        if new && !matches!(self.record, Record::On { .. } | Record::Ending { .. }) { info!("settings: a new session"); self.build(true); }
+        self.settings_wait = new && matches!(self.record, Record::On { .. } | Record::Ending { .. });
+        if new && !self.settings_wait { info!("settings: a new session"); self.build(true); }
     }
     fn typing(&mut self, on: bool) {
         if on { self.typing = true; self.hotkeys.clear(); self.timer_in(TYPED, 6000); } else if std::mem::take(&mut self.typing) { self.stop_timer(TYPED); self.keys(); }
@@ -867,34 +871,38 @@ impl App {
         }
         Reply::Ok
     }
-    /// The trouble to show, the worst first.
-    fn trouble(&self) -> Option<String> {
-        if let Some(e) = &self.error { return Some(e.clone()); }
-        let note = self.folder_note.clone();
+    /// The trouble to show, the worst first, and where the window puts it right (`Status::error_fix`).
+    fn trouble(&self) -> Option<(String, &'static str)> {
+        if let Some(e) = &self.error { return Some((e.clone(), "quality")); }
+        let note = self.folder_note.clone().map(|n| (n, "folder"));
         let Some(p) = self.pipeline() else { return note };
         let s = p.stats();
-        if self.stopped_pictures >= 3 { return Some(text::t("status.error")); }
-        if self.guard.behind_for(now(), 60 * SECOND) { return Some(text::t("status.behind")); }
-        note.or_else(|| p.facts.notice.clone()).or_else(|| s.camera_silent.load(Relaxed).then(|| text::t("status.cameraBusy"))).or_else(|| match self.settings.capture.mode {
-            CaptureMode::Window if self.settings.capture.apps.is_empty() => Some(text::t("status.captureNoApp")),
-            CaptureMode::Window if p.want().window.is_none() => Some(text::t("status.captureGone")),
-            CaptureMode::Window if s.window_gone.load(Relaxed) => Some(text::t(if p.want().window.is_some_and(|h| unsafe { IsWindow(Some(HWND(h as _))) }.as_bool()) { "status.captureNoPicture" } else { "status.captureGone" })),
+        if self.stopped_pictures >= 3 { return Some((text::t("status.error"), "")); }
+        if self.guard.behind_for(now(), 60 * SECOND) { return Some((text::t("status.behind"), "quality")); }
+        let capture = |key: &str| Some((text::t(key), "capture"));
+        note.or_else(|| p.facts.notice.clone().map(|n| (n, "quality"))).or_else(|| if s.camera_silent.load(Relaxed) { capture("status.cameraBusy") } else { None }).or_else(|| match self.settings.capture.mode {
+            CaptureMode::Window if self.settings.capture.apps.is_empty() => capture("status.captureNoApp"),
+            CaptureMode::Window if p.want().window.is_none() => capture("status.captureGone"),
+            CaptureMode::Window if s.window_gone.load(Relaxed) => capture(if p.want().window.is_some_and(|h| unsafe { IsWindow(Some(HWND(h as _))) }.as_bool()) { "status.captureNoPicture" } else { "status.captureGone" }),
             _ => None,
         })
     }
     fn status(&mut self) -> Status {
         let p = self.pipeline();
         let r = p.and_then(Pipeline::recorder);
+        let (error, error_fix) = self.trouble().map_or((None, String::new()), |(e, f)| (Some(e), f.into()));
         let facts = p.map(|p| p.facts.clone()).unwrap_or_default();
         Status {
             version: kairos_core::info::VERSION.into(), pid: std::process::id(), replay: p.is_some_and(Pipeline::replay_on), paused: self.paused, waiting_for_game: self.settings.replay.enabled && !self.paused && self.waits_for_game(),
             replay_seconds: p.map_or(0, |p| p.replay_seconds() as u32), replay_target: self.settings.replay.seconds, replay_on_disk: facts.on_disk,
             recording: matches!(self.record, Record::On { .. }), recording_paused: matches!(self.record, Record::On { paused: true, .. }),
             recording_seconds: r.as_ref().map_or(0.0, |r| r.seconds()), recording_bytes: r.as_ref().map_or(0, |r| r.bytes()),
+            settings_wait: self.settings_wait,
+            recording_file: match &self.record { Record::On { path, .. } | Record::Ending { path, .. } => Some(path.to_string_lossy().into_owned()), _ => None },
             fps: p.map_or(0.0, |p| p.stats().fps_milli.load(Relaxed) as f64 / 1000.0), dropped: p.map_or(0, |p| p.stats().late.load(Relaxed) + p.stats().lost.load(Relaxed)),
             encoder: facts.encoder, gpu: facts.gpu, width: facts.size.0, height: facts.size.1, game: self.games.now.as_ref().map(|g| g.name.clone()).unwrap_or_default(),
             last_clip: self.last_clip.as_ref().map(|p| p.to_string_lossy().into_owned()), last_shot: self.last_shot.as_ref().map(|p| p.to_string_lossy().into_owned()),
-            error: self.trouble(), clips_folder: self.settings.output.folder.clone(), camera_on: self.settings.camera.enabled && p.is_some_and(|p| !p.stats().camera_silent.load(Relaxed)),
+            error, error_fix, clips_folder: self.settings.output.folder.clone(), camera_on: self.settings.camera.enabled && p.is_some_and(|p| !p.stats().camera_silent.load(Relaxed)),
             quiet_rows: self.sound().map(Sound::quiet).unwrap_or_default(), keys_taken: self.hotkeys.taken.clone(), voice: self.voice.status(),
         }
     }
@@ -1007,5 +1015,6 @@ fn autostart(on: bool) {
     let Ok(exe) = std::env::current_exe() else { return };
     let command = format!("\"{}\" --background", exe.display());
     if on && has.as_deref() != Some(&command) { kairos_win::reg::write_string(KEY, value, &command); }
-    if !on && has.is_some() { kairos_win::reg::delete_value(KEY, value); }
+    // Another program's of that name (the original Kairos) stays.
+    if !on && has.is_some_and(|h| h.to_lowercase().contains(&exe.to_string_lossy().to_lowercase())) { kairos_win::reg::delete_value(KEY, value); }
 }

@@ -3,14 +3,15 @@
 use kairos_core::edit::dsp::Tempo;
 use kairos_core::packet::{SECOND, Ticks};
 use kairos_core::{info, warn};
-use kairos_media::{AudioOut, AudioReader, Frame, Gpu, RATE, VideoInfo, VideoReader};
+use kairos_media::{AudioOut, AudioReader, Frame, Gpu, RATE, ReadOptions, VideoInfo, VideoReader};
 use kairos_uikit::{Texture, Waker};
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
-use windows::Win32::Graphics::Direct3D11::ID3D11Device;
-use windows::core::Result;
+use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11VideoDevice};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::core::{Interface, Result};
 
 /// Pictures decoded ahead: the decoder has only a few of its own.
 const AHEAD: usize = 4;
@@ -24,7 +25,15 @@ trait Sound { fn seek(&mut self, t: Ticks) -> Result<()>; fn read(&mut self, out
 impl Pic for Frame { fn pts(&self) -> Ticks { self.pts } fn long(&self) -> Ticks { self.duration } }
 impl Film for VideoReader {
     type Pic = Frame;
-    fn info(&self) -> VideoInfo { VideoReader::info(self).clone() }
+    fn info(&self) -> VideoInfo {
+        let mut i = VideoReader::info(self).clone();
+        // The reader's own BGRA pictures are upright and SDR already.
+        if i.format == DXGI_FORMAT_B8G8R8A8_UNORM {
+            if i.rotation % 180 != 0 { (i.width, i.height) = (i.height, i.width); }
+            (i.rotation, i.hdr) = (0, false);
+        }
+        i
+    }
     fn seek(&mut self, t: Ticks) -> Result<()> { VideoReader::seek(self, t) }
     fn next(&mut self) -> Result<Option<Frame>> { VideoReader::next(self) }
 }
@@ -70,7 +79,9 @@ impl Playback {
     pub fn open(device: &ID3D11Device, path: &Path, waker: Waker) -> Playback {
         crate::clips::media();
         let (gpu, film, sound) = (Gpu::of(device), path.to_path_buf(), path.to_path_buf());
-        Player::start(waker, move || VideoReader::open(&gpu?, &film), move |track| AudioReader::open(&sound, track))
+        // HDR looks right only through Kairos's own shader, and a card without a video engine draws no video format.
+        let how = ReadOptions { bgra: device.cast::<ID3D11VideoDevice>().is_err(), tone: true, fit: None };
+        Player::start(waker, move || VideoReader::open_with(&gpu?, &film, &how), move |track| AudioReader::open(&sound, track))
     }
     /// The picture to show now, and how many milliseconds until the next is due (None: nothing is coming by itself).
     pub fn picture(&mut self) -> (Option<Texture>, Option<f64>) {
@@ -166,7 +177,7 @@ impl<P: Pic> Player<P> {
         let mut took = false;
         if self.waiting && let Some(f) = s.frames.pop_front() { self.shown = Some(f); self.waiting = false; took = true; }
         if s.playing && !self.waiting { while s.frames.front().is_some_and(|f| f.pts() <= now) { self.shown = s.frames.pop_front(); took = true; } }
-        let next = s.playing.then(|| match s.frames.front() { Some(f) => (f.pts() - now) as f64 / 10_000.0 / s.speed, None if s.pictures_done => 30.0, None => 4.0 });
+        let next = s.playing.then(|| match s.frames.front() { Some(f) => (f.pts() - now) as f64 / 10_000.0 / s.speed, None if s.pictures_done => 30.0, None => 250.0 });
         drop(s);
         if took { self.serial += 1; self.shared.stir.notify_all(); }
         next
@@ -202,11 +213,11 @@ fn pictures<F: Film>(sh: &Shared<F::Pic>, open: impl FnOnce() -> Result<F>) {
         match next {
             Ok(Some(f)) => {
                 errors = 0;
-                let first = s.frames.is_empty();
+                // The window waits for this one: the first after a jump, or one that comes late.
+                let awaited = s.frames.is_empty();
                 s.frames.push_back(f);
-                let news = first && to.is_some();
                 drop(s);
-                if news { sh.waker.wake(); }
+                if awaited { sh.waker.wake(); }
             }
             Ok(None) => { s.pictures_done = true; drop(s); sh.waker.wake(); }
             Err(e) => {

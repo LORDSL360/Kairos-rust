@@ -21,7 +21,8 @@ fn state(ctx: &Ctx) -> Is {
 fn colour(is: Is, th: &Theme) -> Color { match is { Is::Active => th.success, Is::Error | Is::Offline => th.danger, Is::Paused | Is::Starting => th.warning, Is::Waiting | Is::Off | Is::Unknown => th.idle } }
 /// The side bar's dot, when there is something to know: recording, trouble, a pause.
 pub fn dot(ctx: &Ctx, th: &Theme) -> Option<Color> {
-    let s = ctx.engine.status()?;
+    // It does not run at all.
+    let Some(s) = ctx.engine.status() else { return ctx.engine.known().then_some(th.danger) };
     if s.recording { return Some(th.danger); }
     let is = state(ctx);
     matches!(is, Is::Error | Is::Paused | Is::Active).then(|| colour(is, th))
@@ -88,7 +89,7 @@ impl Here {
             }
             // Under the words, so they read over any picture.
             let shade = if last.is_some() { ui.theme.hero.opaque() } else { Color::CLEAR };
-            ui.canvas(lay().h(170.0).float(Align::Stretch, Align::End), Sense::NONE, |p, _| { let r = p.rect(); p.fill(r, 0.0, Fill::down(shade.fade(0.0), shade.fade(0.94))); });
+            ui.canvas(lay().h(170.0).float(Align::Stretch, Align::End), Sense::NONE, |p, _| { let r = p.rect(); p.fill(r, 24.0, Fill::down(shade.fade(0.0), shade.fade(0.94))); });
             if let Some(i) = &last {
                 let first = self.only_one && i.kind == Kind::Video;
                 let words = if first { t("welcome.ready") } else if i.kind == Kind::Video { t("status.lastClip") } else { t("status.lastShot") };
@@ -131,7 +132,8 @@ impl Here {
                     ui.text(Text::new(format!("{} / {}", duration(held as u64), duration(target as u64))).size(14.0).mono().ltr().color(quiet));
                 }
                 Is::Off => { ui.text(Text::new(t("status.offHint")).size(14.0).color(quiet)); }
-                Is::Error => { ui.text(Text::new(t("fix.closeRecorders")).size(14.0).color(quiet)); }
+                // The reason has its own line on top when it is known.
+                Is::Error if ctx.engine.status().is_some_and(|s| s.error_fix.is_empty()) => { ui.text(Text::new(t("fix.closeRecorders")).size(14.0).color(quiet)); }
                 _ => {}
             }
             ui.spacer();
@@ -273,15 +275,14 @@ fn notices(ui: &mut Ui, ctx: &mut Ctx) {
     let mut all: Vec<(ToastKind, String, String, Fix)> = vec![];
     if ctx.engine.original_runs() { all.push((ToastKind::Warning, t("status.originalRuns"), t("status.changeKeys"), Fix::Go(PageId::Hotkeys))); }
     if let Some(s) = ctx.engine.status() {
-        if let Some(e) = s.error.as_ref().filter(|e| *e != "status.error") {
-            let (words, fix) = match e.as_str() {
-                "status.captureNoApp" | "status.captureGone" | "status.captureNoPicture" | "status.cameraBusy" | "status.diskReplayFailed" | "status.replayShort" => (t("nav.capture"), Fix::Go(PageId::Capture)),
-                "status.encoderCant" | "status.behind" | "status.noHdr" | "status.cardFailed" => (t("nav.quality"), Fix::Go(PageId::Quality)),
-                e if e.starts_with("status.folder") => (t("status.chooseFolder"), Fix::Folder),
-                e if e.starts_with("status.audio") || e == "status.spatialSound" => (t("nav.audio"), Fix::Go(PageId::Audio)),
+        if let Some(e) = s.error.as_ref().filter(|e| **e != t("status.error")) {
+            let (words, fix) = match s.error_fix.as_str() {
+                "capture" => (t("nav.capture"), Fix::Go(PageId::Capture)),
+                "quality" => (t("nav.quality"), Fix::Go(PageId::Quality)),
+                "folder" => (t("status.chooseFolder"), Fix::Folder),
                 _ => (String::new(), Fix::None),
             };
-            all.push((ToastKind::Warning, t(e), words, fix));
+            all.push((ToastKind::Warning, e.clone(), words, fix));
         }
         if !s.keys_taken.is_empty() { all.push((ToastKind::Info, tf("status.keysTaken", &[&ltr(&s.keys_taken.join(", "))]), t("status.changeKeys"), Fix::Go(PageId::Hotkeys))); }
     }

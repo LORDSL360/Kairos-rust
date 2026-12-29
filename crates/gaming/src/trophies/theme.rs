@@ -2,6 +2,7 @@
 //! Notifier, taken into Kairos's own folder so it stays when that app is removed.
 use super::Tier;
 use crate::util::write_whole;
+use kairos_core::text::t;
 use kairos_core::{info, paths};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -36,7 +37,14 @@ fn own() -> PathBuf { paths::roaming().join("trophy-theme") }
 
 impl Theme {
     /// The user's own once taken, else the shipped one. None: neither is whole (Kairos's plain card).
-    pub fn load() -> Option<Theme> { Theme::load_from(&own()).or_else(|| Theme::load_from(&shipped())) }
+    pub fn load() -> Option<Theme> { Theme::load_from(&own()).or_else(|| Theme::load_from(&shipped()).map(Theme::in_words)) }
+    /// The shipped one speaks the user's language (one taken from the notifier has its words from there).
+    fn in_words(mut self) -> Theme {
+        self.unlocked = t("trophy.earned");
+        let all = t("trophy.platinum");
+        if let Some((a, b)) = all.split_once([':', '：']) { (self.congrats, self.all_unlocked) = (a.trim().into(), b.trim().into()); }
+        self
+    }
     fn load_from(folder: &Path) -> Option<Theme> {
         let n: Names = serde_json::from_slice(&std::fs::read(folder.join(LIST)).ok()?).ok()?;
         // Only files of the folder itself.

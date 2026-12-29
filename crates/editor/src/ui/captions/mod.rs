@@ -146,7 +146,12 @@ fn follow(st: &mut EditorState) {
                 run.job = None;
                 if !run.pieces.is_empty() { listen(st); } else if let Some(run) = st.captions.run.take() { finish(st, run); }
             }
-            Told::Heard(Event::Failed(f)) => { st.captions.run = None; st.captions.missing = None; st.say(Toast::bad(t(f.key))); }
+            Told::Heard(Event::Failed(f)) => {
+                // The lines that came until then are good.
+                if let Some(run) = st.captions.run.take().filter(|r| !r.lines.is_empty()) { finish(st, run); }
+                st.captions.missing = None;
+                st.say(Toast::bad(t(f.key)));
+            }
         }
     }
 }
@@ -301,7 +306,7 @@ pub fn panel(ui: &mut Ui, st: &mut EditorState) {
     if voices.is_empty() { return ui.notice(ToastKind::Info, &t("editor.sound.none")); }
     if st.captions.missing.is_none() && st.captions.looking.is_none() {
         let spoken = spoken(st);
-        if st.demo { st.captions.missing = Some((vec![(Part::Engine, 0), (Part::Whisper, 210 << 20)], 210 << 20)); } else { st.captions.looking = Some(Job::run(&st.waker, move || look(spoken))); }
+        if st.demo { st.captions.missing = Some((vec![(Part::Engine, 0), (Part::Whisper, 210 << 20)], 210 << 20)); } else { st.captions.looking = Some(Job::run(&st.waker, move || { engine::clean_up(); look(spoken) })); }
     }
     if let Some(j) = &mut st.captions.looking { match j.take() { Some(m) => { st.captions.missing = Some(m); st.captions.looking = None; } None if j.over() => { st.captions.missing = Some((vec![], 0)); st.captions.looking = None; } None => {} } }
     ui.col(lay().gap(12.0), |ui| {
@@ -355,11 +360,11 @@ fn chips(ui: &mut Ui, st: &mut EditorState, voices: &[Source]) {
     let count = |key: &str| p.items.iter().chain(&p.off_captions).filter(|i| is_caption(i) && key_of(i) == Some(key)).count();
     let heard = |key: &str| p.heard_sources.iter().any(|h| h == key);
     let missing = st.captions.missing.as_ref().is_none_or(|m| !m.0.is_empty());
-    let mut all: Vec<(String, String, &'static str, bool, bool)> = voices.iter().map(|v| { let (n, i) = voice_name(v); (v.key(), n, i, v.on, true) }).collect();
+    let mut all: Vec<(String, String, &'static str, bool)> = voices.iter().map(|v| { let (n, i) = voice_name(v); (v.key(), n, i, v.on) }).collect();
     // The game's own characters: once some of its lines were taken for theirs.
-    if heard(CHARACTERS) && count(CHARACTERS) > 0 { let (n, i) = name_of(&p, CHARACTERS); all.push((CHARACTERS.into(), n, i, false, true)); }
+    if heard(CHARACTERS) && count(CHARACTERS) > 0 { let (n, i) = name_of(&p, CHARACTERS); all.push((CHARACTERS.into(), n, i, false)); }
     let mut pressed = None;
-    ui.wrap(lay().gap(7.0), |ui| for (key, name, icon, unasked, _) in &all {
+    ui.wrap(lay().gap(7.0), |ui| for (key, name, icon, unasked) in &all {
         let on = voice_on(st, key, *unasked);
         let words = if p.heard_sources.is_empty() { name.clone() } else if heard(key) { tf("editor.captions.sourceCount", &[name, &count(key).to_string()]) } else { tf("editor.captions.notHeard", &[name]) };
         // A voice not heard yet cannot be listened to while something has to be downloaded: only the button that names the size starts that.

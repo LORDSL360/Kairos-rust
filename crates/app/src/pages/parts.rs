@@ -109,6 +109,8 @@ pub const LENGTHS: [u32; 12] = [15, 30, 60, 90, 120, 180, 240, 300, 420, 600, 90
 /// A list of values, the one in the settings among them wherever it stands.
 pub fn with_own(all: &[u32], own: u32) -> Vec<u32> { let mut v = all.to_vec(); if !v.contains(&own) { v.push(own); v.sort_unstable(); } v }
 
+/// Said on top of a page whose changes wait for a recording's end.
+pub fn waits(ui: &mut Ui, ctx: &Ctx) { if status(ctx).is_some_and(|s| s.settings_wait) { ui.notice(ToastKind::Info, &t("bar.appliesAfterRecording")); } }
 /// A line of warning under a setting.
 #[track_caller]
 pub fn warn_line(ui: &mut Ui, words: &str) {

@@ -118,6 +118,10 @@ pub struct Ui {
     pub(crate) moving: bool,
     pub(crate) again: bool,
     pub(crate) wake_in: Option<f64>,
+    /// The pointer's shape this frame asks for.
+    wish: Option<Cursor>,
+    /// The last frame a menu had a line lit: Enter and Space are that line's, not the focused widget's under it.
+    pub(crate) menu_lit: Option<u64>,
     pub(crate) scale: f32,
     pub(crate) size: Vec2,
     pub(crate) pos: Vec2,
@@ -158,7 +162,7 @@ impl Ui {
             theme, rtl: kairos_core::text::rtl(), f: crate::gpu::factory()?, fonts: Fonts::new()?, glyphs: HashMap::new(), thumbs: Thumbs::new(waker.clone()), assets: HashMap::new(),
             tree: Tree::default(), prev: Tree::default(), seen: HashMap::new(), counts: HashMap::new(), cur: NONE, off: false,
             state: HashMap::new(), anims: HashMap::new(), springs: HashMap::new(), scrolls: HashMap::new(), deps: vec![], rows: vec![],
-            now: 0.0, dt: 0.0, frame: 0, moving: false, again: false, wake_in: None, scale: 1.0, size: Vec2::ZERO,
+            now: 0.0, dt: 0.0, frame: 0, moving: false, again: false, wake_in: None, wish: None, menu_lit: None, scale: 1.0, size: Vec2::ZERO,
             pos: vec2(-1.0, -1.0), inside: false, hot: vec![], press: None, acts: Acts::default(), mods: Mods::NONE, last_click: (-9.0, Vec2::ZERO, Id(0)),
             focus: None, focus_shown: false, focus_ask: None, show_focus: false, tip: None, tip_since: (Id(0), 0.0), drag: None, files_over: false, files: None, files_out: None,
             toasts: vec![], toast_next: 1, toast_hit: None, caret: None, ime: None, cmds: vec![], win: WinState::default(), waker, d3d: None, device_epoch: 0, settled: false, was_moving: false,
@@ -180,6 +184,7 @@ impl Ui {
         for pass in 0..5 {
             self.moving = false;
             self.wake_in = None;
+            self.wish = None;
             self.caret = None;
             self.tip = None;
             self.settled = true;
@@ -317,8 +322,9 @@ impl Ui {
         }
         None
     }
-    pub(crate) fn cursor(&self) -> Cursor {
+    pub(crate) fn cursor_now(&self) -> Cursor {
         if self.drag.is_some() { return Cursor::Grab; }
+        if let Some(c) = self.wish { return c; }
         let of = |id: Id| self.seen.get(&id).and_then(|&i| { let n = &self.prev.nodes[i as usize]; if n.off { None } else { n.cursor } });
         if let Some(p) = &self.press && let Some(c) = of(p.id).or_else(|| of(p.drag)) { return c; }
         self.hot.iter().find_map(|&id| of(id)).unwrap_or_default()
@@ -638,7 +644,7 @@ impl Ui {
         r.drag_ended = a.drag_ended == id;
         if r.dragged || r.drag_ended { r.delta = a.delta; }
         if a.wheel_id == id { r.wheel = a.wheel; }
-        if r.focused && sense.any(Sense::CLICK) && !sense.any(Sense::TEXT) && (self.take_key(vk::RETURN, Mods::NONE) || self.take_key(vk::SPACE, Mods::NONE)) { r.clicked = true; }
+        if r.focused && sense.any(Sense::CLICK) && !sense.any(Sense::TEXT) && self.menu_lit.is_none_or(|f| f + 1 < self.frame) && (self.take_key(vk::RETURN, Mods::NONE) || self.take_key(vk::SPACE, Mods::NONE)) { r.clicked = true; }
         if r.focused && self.take_key(vk::APPS, Mods::NONE) { r.right_clicked = true; }
         r
     }
@@ -692,7 +698,12 @@ impl Ui {
     /// Another frame right after this one.
     pub fn repaint(&mut self) { self.again = true; }
     /// Another frame in so many milliseconds, unless something asks for one sooner. Say it again each frame.
-    pub fn repaint_after(&mut self, ms: u32) { let t = ms as f64 / 1000.0; self.wake_in = Some(self.wake_in.map_or(t, |w| w.min(t))); }
+    pub fn repaint_after(&mut self, ms: u32) { self.repaint_in(ms as f64 / 1000.0); }
+    /// The same in seconds, to a fraction of a millisecond: a video's next picture.
+    pub fn repaint_in(&mut self, seconds: f64) { let t = seconds.max(0.0); self.wake_in = Some(self.wake_in.map_or(t, |w| w.min(t))); }
+    /// The pointer's shape over the window until the next frame, for a canvas whose places differ: say it in each frame while
+    /// it is hovered or dragged. (Widgets have their own by themselves.)
+    pub fn cursor(&mut self, c: Cursor) { self.wish = Some(c); }
     /// For other threads: `wake()` brings a frame (and `App::woken`).
     pub fn waker(&self) -> Waker { self.waker.clone() }
 

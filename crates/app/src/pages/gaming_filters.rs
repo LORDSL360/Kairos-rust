@@ -86,19 +86,27 @@ impl Filters {
     fn frame(&mut self, ctx: &mut Ctx, exe: &str) {
         let row = self.rows.entry(exe.into()).or_default();
         if row.found.is_none() && !row.look.busy() {
-            if ctx.demo { let guard = if exe.contains("elden") { Guard::AntiCheat } else { Guard::Free }; row.found = Some(Found { state: if exe.contains("taken") { State::Taken(vec![]) } else { State::On }, guard }); } else { row.look = on_disk(ctx, exe); }
+            if ctx.demo() { let guard = if exe.contains("elden") { Guard::AntiCheat } else { Guard::Free }; row.found = Some(Found { state: if exe.contains("taken") { State::Taken(vec![]) } else { State::On }, guard }); } else { row.look = on_disk(ctx, exe); }
         }
         if let Some(f) = row.look.take() { row.found = Some(f); }
+        // An anti-cheat came with an update of the game: the yes given before did not mean it. Out, and asked again.
+        let news = !ctx.demo() && row.found.as_ref().is_some_and(|f| f.guard == Guard::AntiCheat) && !row.putting.busy() && !row.taking.busy();
+        if news && let Some(g) = ctx.settings.filters.games.iter_mut().find(|g| g.exe == exe && g.confirmed && !g.anti_cheat) {
+            (g.confirmed, g.on) = (false, false);
+            let p = PathBuf::from(exe);
+            row.taking = Task::run(&ctx.waker, move || filters::remove(&p));
+            ctx.saved();
+        }
         let Some(g) = ctx.settings.filters.games.iter_mut().find(|g| g.exe == exe) else { return };
         let mut changed = false;
         if let Some((r, running)) = row.putting.take() {
-            let guard = row.found.as_ref().map_or(Guard::Free, |f| f.guard);
+            let mut guard = row.found.as_ref().map_or(Guard::Free, |f| f.guard);
             let state = match r {
                 Ok(()) => { g.on = true; g.first_on.get_or_insert_with(|| SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)); row.restart = running; State::On }
                 Err(e) => {
                     warn!("filters: not in: {e:?}");
                     g.on = false;
-                    match e { Refused::Missing => State::Missing, Refused::Online => State::Online, Refused::Vulkan => State::Vulkan, Refused::Taken => State::Taken(vec![]), Refused::Protected | Refused::Failed(_) => State::Protected }
+                    match e { Refused::Missing => State::Missing, Refused::Online => State::Online, Refused::AntiCheat => { guard = Guard::AntiCheat; State::Off } Refused::Vulkan => State::Vulkan, Refused::Taken => State::Taken(vec![]), Refused::Protected | Refused::Failed(_) => State::Protected }
                 }
             };
             changed = true;
@@ -109,7 +117,7 @@ impl Filters {
     }
     fn put(&mut self, ctx: &mut Ctx, exe: &str) {
         let (Some(g), key) = (ctx.settings.filters.games.iter().find(|g| g.exe == exe).cloned(), ctx.settings.filters.toggle_key) else { return };
-        if ctx.demo { return; }
+        if ctx.demo() { return; }
         let row = self.rows.entry(exe.into()).or_default();
         if row.putting.busy() { return; }
         // The look first: an install keeps the one already there.
@@ -122,7 +130,7 @@ impl Filters {
         let v = Values::of_game(g);
         let _ = row.writing.take();
         if row.written.is_none() { row.written = Some(v); return; }
-        if row.written == Some(v) || row.writing.busy() || ctx.demo { return; }
+        if row.written == Some(v) || row.writing.busy() || ctx.demo() { return; }
         row.written = Some(v);
         let p = PathBuf::from(exe);
         row.writing = Task::run(&ctx.waker, move || { if let Err(e) = filters::set_look(&p, v) { warn!("filters: look: {e}"); } });
@@ -169,14 +177,17 @@ impl Filters {
             if open { self.gallery(ui, ctx, exe, &g, &mut turn); }
         });
         if fold { self.open = if open { None } else { Some(exe.into()) }; }
-        if confirm { filters::confirm(&mut ctx.settings, Path::new(exe)); ctx.saved(); self.open = Some(exe.into()); self.put(ctx, exe); }
+        if confirm {
+            filters::confirm(&mut ctx.settings, Path::new(exe));
+            if let Some(g) = ctx.settings.filters.games.iter_mut().find(|g| g.exe == exe) { g.anti_cheat = guard == Guard::AntiCheat; }
+            ctx.saved(); self.open = Some(exe.into()); self.put(ctx, exe); }
         if over { if let Some(g) = ctx.settings.filters.games.iter_mut().find(|g| g.exe == exe) { g.take_over = true; } ctx.saved(); self.put(ctx, exe); }
         match turn {
             Some(true) => self.put(ctx, exe),
             Some(false) => {
                 if let Some(g) = ctx.settings.filters.games.iter_mut().find(|g| g.exe == exe) { g.on = false; }
                 ctx.saved();
-                if !ctx.demo { let p = PathBuf::from(exe); self.rows.entry(exe.into()).or_default().taking = Task::run(&ctx.waker, move || filters::remove(&p)); }
+                if !ctx.demo() { let p = PathBuf::from(exe); self.rows.entry(exe.into()).or_default().taking = Task::run(&ctx.waker, move || filters::remove(&p)); }
             }
             None => {}
         }
@@ -196,7 +207,7 @@ impl Filters {
         let picked = g.on.then(|| Look::of(&g.look));
         x.frame(ctx, picked, g.strength);
         // A picture of the page shows them all.
-        if ctx.demo { while x.finding.busy() || x.big.busy() || x.tiling.busy() { std::thread::sleep(Duration::from_millis(5)); x.frame(ctx, picked, g.strength); } }
+        if ctx.demo() { while x.finding.busy() || x.big.busy() || x.tiling.busy() { std::thread::sleep(Duration::from_millis(5)); x.frame(ctx, picked, g.strength); } }
         let mut choose = None;
         ui.row(lay(), |ui| tabs(ui, &mut x.tab, Tab::of(picked), &Tab::ALL.map(|b| if b == Tab::Kairos { "Kairos".to_string() } else { t(b.label()) })));
         ui.row(lay().gap(12.0).align(Align::Start), |ui| {
@@ -266,7 +277,7 @@ fn tile(ui: &mut Ui, label: &str, i: Option<&Image>, on: bool) -> Response {
 
 impl Gallery {
     fn new(ctx: &Ctx, g: &FilteredGame) -> Gallery {
-        let (exe, demo) = (PathBuf::from(&g.exe), ctx.demo);
+        let (exe, demo) = (PathBuf::from(&g.exe), ctx.demo());
         let clips = PathBuf::from(&ctx.settings.output.folder);
         let own = kairos_core::names::sanitize(&g.label);
         let mut folders: Vec<PathBuf> = [own.as_str(), &super::stem(&exe)].iter().filter(|n| !n.is_empty()).map(|n| clips.join(n)).collect();

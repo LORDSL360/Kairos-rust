@@ -10,6 +10,7 @@ out=target/$target/release
 cp $out/Kairos.exe $out/KairosStudio.exe dist/app/
 # Languages and icons are inside the programs.
 for d in brand gaming sounds fonts uifonts stickers emoji trophy-theme filters models webview; do cp -r assets/$d dist/app/assets/; done
+cp assets/app.ico dist/app/assets/
 cp LICENSE dist/app/LICENSE.txt
 cp THIRD-PARTY-NOTICES.md dist/app/
 cp -r licenses dist/app/

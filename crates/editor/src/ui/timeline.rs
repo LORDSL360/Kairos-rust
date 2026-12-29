@@ -1,6 +1,5 @@
 //! The timeline: names beside the lanes, the ruler, the clip's parts with their pictures and sound, and a bar for everything laid
 //! over it. Only what shows is drawn, and drawn only when something changed.
-use super::cursor::wish;
 use super::lanes::*;
 use super::library::{self, Drag};
 use super::state::{EditorState, Mode, Place, Tool};
@@ -305,7 +304,7 @@ fn lanes(ui: &mut Ui, st: &mut EditorState, tl: &mut State) {
         if !matches!(l.tl.grab, Some(Grab::Bars { .. } | Grab::Edge { .. } | Grab::Track { .. })) { l.tl.rows.make(&l.p, l.st.history.version, simple, l.tl.open, (size.y - RULER).max(0.)); }
         if l.st.playing && l.tl.grab.is_none() { follow(l.st, l.tl, size.x); }
         l.s = scale(l.tl, size.x);
-        if r.hovered && !r.down { let c = l.cursor(r.local()); wish(c); } else if r.down { wish(l.held()); }
+        if r.hovered && !r.down { let c = l.cursor(r.local()); ui.cursor(c); } else if r.down { ui.cursor(l.held()); }
     }
     let carried = ui.drag_over::<Drag>(&r) || ui.files_over(&r);
     ui.canvas_id(id, lay().grow().tall(), Sense::DRAG | Sense::MOVE | Sense::WHEEL | Sense::FILES | Sense::DROP, |q, r| {

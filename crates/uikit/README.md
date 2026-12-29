@@ -35,8 +35,8 @@ fn main() -> windows::core::Result<()> { run(WindowOptions::default(), Hello { o
   `message` (raw Windows messages), `device_lost` (give your own new device).
 - A frame may be written **several times before it is shown** (after input, or when a size turned out different). What the
   user did is reported only the first time, so `if clicked { .. }` runs once. Do not count frames, and do no slow work in one.
-- Ask for more: `ui.repaint()` (the next one), `ui.repaint_after(ms)` (say it again every frame), `ui.waker().wake()` from any
-  thread. While minimised or covered no frame runs; `woken` still does.
+- Ask for more: `ui.repaint()` (the next one), `ui.repaint_after(ms)` or `ui.repaint_in(seconds)` for a video's next picture (say it again every frame), `ui.waker().wake()` from any
+  thread. While minimised or covered no frame runs; `woken` still does. What moves by itself for over a second runs at 60 to 75 frames.
 - Never block in a frame. Read files on a thread, keep the result, `wake()`.
 
 ## Layout
@@ -114,7 +114,7 @@ blurred, image_part, video, clip, fade, turn, zoom, moved, raw`. Fills are a `Co
 `ui.under(|p| ..)` draws behind the children of the box being written.
 
 `Sense`: `CLICK, DRAG, HOVER, MOVE` (a frame per pointer move), `WHEEL, FOCUS, FILES, DROP`; join with `|`. `ui.sensed_row / sensed_col(lay, sense, |ui, r| ..)`
-make a whole box pressable.
+make a whole box pressable. The pointer's shape over a canvas: `if r.hovered { ui.cursor(Cursor::SizeX) }`, in every frame.
 
 **Video.** Textures must be of the window's device: `ui.d3d()`, or give yours in `WindowOptions::device`. Then
 `p.video(&Texture { texture, slice, serial, hdr }, src, rect, radius)`: NV12, P010 or BGRA, any array slice. Change `serial` with every new

@@ -19,8 +19,8 @@ impl Viewer {
     fn to(&mut self, path: PathBuf) { *self = Viewer { path, item: None, zoom: 1.0, at: Vec2::ZERO, more: false, copying: Task::default() }; }
     fn delete(&mut self, ui: &mut Ui, ctx: &mut Ctx) -> bool {
         let next = self.beside(ctx, 1).or_else(|| self.beside(ctx, -1));
-        ctx.clips.delete(vec![self.path.clone()]);
-        ui.toast(Toast::new(tf("clips.recycled", &[&kairos_core::text::count("count.items", 1)])));
+        let n = ctx.clips.delete(vec![self.path.clone()]);
+        ui.toast(Toast::new(tf("clips.recycled", &[&kairos_core::text::count("count.items", 1)])).action(t("editor.undo"), clips::UNDO_CODE + n));
         match next { Some(p) => { self.to(p); true } None => false }
     }
 }

@@ -267,7 +267,7 @@ fn sign_in_on(p: &Page, site: SharePlatform, url: &str) -> Result<bool> {
 pub fn publish(post: Post) -> Job<Outcome> {
     Job::start("site post", move |job| {
         job.say("share.pub.opening");
-        if !post.file.is_file() { return Err(ShareError::new("share.err.gone", post.file.display())); }
+        if !post.file.is_file() { return Err(ShareError::new("share.err.gone", "")); }
         let recipe = recipe::recipe(post.site, &post.caption, is_picture(&post.file)).ok_or_else(|| ShareError::new("share.err.postFailed", "not a site"))?;
         settled(job)?;
         let _ole = Ole::new();

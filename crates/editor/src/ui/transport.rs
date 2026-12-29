@@ -20,7 +20,8 @@ pub fn bar(ui: &mut Ui, st: &mut EditorState) {
         if small(ui, "camera", &t("viewer.picture")).clicked { picture(st); }
         let v = st.memory.volume;
         if small(ui, if v > 0. { "speaker-high" } else { "speaker-slash" }, &t(if v > 0. { "viewer.mute" } else { "viewer.unmute" })).clicked { st.memory.volume = if v > 0. { 0. } else { 1. }; }
-        Slider::new(&mut st.memory.volume, 0.0..=1.0).default(1.0).no_bubble().width(78.).show(ui).tip(ui, t("viewer.volume"));
+        // A narrow window has room for the times or for this.
+        if ui.size().x >= 900. { Slider::new(&mut st.memory.volume, 0.0..=1.0).default(1.0).no_bubble().width(78.).show(ui).tip(ui, t("viewer.volume")); }
         if st.memory.volume != v && let Some(p) = &st.player { p.set_volume(st.memory.volume); }
         if small(ui, if st.full { "corners-in" } else { "corners-out" }, &t(if st.full { "viewer.exitFull" } else { "viewer.fullScreen" })).clicked { st.full = !st.full; }
     }));

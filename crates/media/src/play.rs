@@ -134,11 +134,14 @@ fn run(shared: &Arc<Shared>, ready: Event, id: Option<Vec<u16>>, mut fill: Fill)
 
     let mut device: Option<Device> = None;
     let (mut opened, mut started, mut written) = (false, false, 0u64);
+    // Another device is the default since this one was opened: also when that was while paused.
+    let mut stale = false;
     let mut gain = 1.0;
     let mut silent = vec![];
     loop {
         let (playing, flush, moved, quit) = { let mut s = shared.state(); (s.playing, std::mem::take(&mut s.flush), std::mem::take(&mut s.moved), s.quit) };
         if quit { break; }
+        stale |= moved;
         if flush && opened {
             if let Some(d) = &device { unsafe { let _ = d.client.Stop(); let _ = d.client.Reset(); } }
             let mut s = shared.state();
@@ -146,7 +149,8 @@ fn run(shared: &Arc<Shared>, ready: Event, id: Option<Vec<u16>>, mut fill: Fill)
             (started, written) = (false, 0);
         }
         // The device itself waits until something is played.
-        if playing && (!opened || moved) {
+        if playing && (!opened || stale) {
+            stale = false;
             if let Some(d) = device.take() { unsafe { let _ = d.client.Stop(); } }
             // The chosen one may be gone: the default then, or none.
             let made = devices.as_ref().and_then(|e| open(e, id.as_deref(), &ready).or_else(|e2| if id.is_some() { open(e, None, &ready) } else { Err(e2) }).map_err(|e| kairos_core::info!("no sound device: {e}")).ok());

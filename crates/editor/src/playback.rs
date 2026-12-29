@@ -207,7 +207,7 @@ fn drawing(shared: &Shared, mut c: Compositor, gpu: &Arc<Gpu>, mut decoders: Dec
                 // Paused for a while: the sound card and the decoders are let go.
                 let (next, t) = shared.changed.wait_timeout(s, Duration::from_secs(20)).unwrap_or_else(|e| e.into_inner());
                 s = next;
-                if t.timed_out() && !s.playing && s.version == drawn { drop(s); line = None; decoders.close(); c.forget(); idle = true; s = lock(&shared.state); }
+                if t.timed_out() && !s.playing && s.version == drawn { drop(s); line = None; decoders.close(); c.forget(); targets.clear(); idle = true; s = lock(&shared.state); }
             }
             c.hidden.clone_from(&s.hidden);
             (s.project.clone(), s.size, s.playing, s.at, s.version, s.seeks, s.speed, s.volume, shared.turn.load(Ordering::Acquire))

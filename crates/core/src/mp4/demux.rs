@@ -205,7 +205,7 @@ impl<R: Read + Seek> Demuxer<R> {
         self.r.seek(SeekFrom::Start(s.offset))?;
         self.r.read_exact(Arc::get_mut(&mut data).expect("just made"))?;
         let (dts, pts) = (self.dts(track, i), self.pts(track, i));
-        Ok(Packet { track: track as u16, pts, dts, duration: self.end(track, i) - pts, key: s.key, data })
+        Ok(Packet { track: track as u16, pts, dts, duration: self.end(track, i).saturating_sub(pts), key: s.key, data })
     }
     pub fn into_inner(self) -> R { self.r }
     #[cfg(test)]

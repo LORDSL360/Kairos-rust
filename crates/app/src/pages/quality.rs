@@ -59,8 +59,8 @@ fn troubles(s: &Settings, m: Option<&Monitor>, encoders: Option<&[String]>, o: &
 impl Page for QualityPage {
     fn opened(&mut self, ctx: &mut Ctx) {
         send(ctx, kairos_core::ipc::Request::Caps);
-        self.memory = if ctx.demo { (32 << 30, 20 << 30) } else { memory() };
-        if ctx.demo { self.drives = vec![Drive { name: "C:".into(), free: 214 << 30, hdd: Some(false) }, Drive { name: "D:".into(), free: 1240 << 30, hdd: Some(true) }]; } else { self.looking = Task::run(&ctx.waker, drives); }
+        self.memory = if ctx.demo() { (32 << 30, 20 << 30) } else { memory() };
+        if ctx.demo() { self.drives = vec![Drive { name: "C:".into(), free: 214 << 30, hdd: Some(false) }, Drive { name: "D:".into(), free: 1240 << 30, hdd: Some(true) }]; } else { self.looking = Task::run(&ctx.waker, drives); }
     }
     fn show(&mut self, ui: &mut Ui, ctx: &mut Ctx) {
         if let Some(d) = self.looking.take() { self.drives = d; }
@@ -99,9 +99,9 @@ fn result(ui: &mut Ui, ctx: &Ctx, m: Option<&Monitor>, size: (u32, u32), hdr: bo
     });
     for (words, stops) in &all { ui.key(words, |ui| ui.notice(if *stops { ToastKind::Bad } else { ToastKind::Warning }, words)); }
     // The recorder's own word on it: it could not start so, or goes on as it was until the recording ends.
+    waits(ui, ctx);
     if let Some(s) = status(ctx) {
-        if let Some(e) = s.error.as_ref().filter(|_| s.encoder.is_empty() && !stops) { ui.notice(ToastKind::Bad, &t(e)); }
-        else if s.recording && (s.width, s.height) != o.size { ui.notice(ToastKind::Info, &t("bar.appliesAfterRecording")); }
+        if let Some(e) = s.error.as_ref().filter(|_| s.encoder.is_empty() && !stops) { ui.notice(ToastKind::Bad, e); }
     }
 }
 
@@ -156,7 +156,7 @@ impl QualityPage {
                 if r.clicked && !on && able { ctx.settings.video.codec = c; changed = true; }
             });
             if ctx.settings.video.codec == VideoCodec::Av1 {
-                if self.av1.is_none() && !self.av1_look.busy() && !ctx.demo { self.av1_look = Task::run(&ctx.waker, av1_plays); }
+                if self.av1.is_none() && !self.av1_look.busy() && !ctx.demo() { self.av1_look = Task::run(&ctx.waker, av1_plays); }
                 if self.av1 == Some(false) {
                     ui.space(10.0);
                     let bg = ui.theme.warning.fade(0.11);

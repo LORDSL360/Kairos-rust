@@ -7,6 +7,13 @@ use std::path::PathBuf;
 struct Editor(Box<dyn View>);
 pub fn open(clip: PathBuf, ctx: &Ctx) -> Option<Box<dyn Overlay>> {
     crate::clips::media();
+    // The editor on made-up media in the real window, where nothing decodes video (Wine).
+    #[cfg(debug_assertions)]
+    if std::env::var_os("KAIROS_DEMO").is_some() {
+        use kairos_editor::ui::demo;
+        let folder = std::env::temp_dir();
+        return Some(Box::new(Editor(Box::new(demo::editor(&folder, demo::project(&folder, kairos_core::text::rtl()), ctx.waker.clone())))));
+    }
     let host = Host { waker: ctx.waker.clone(), settings: ctx.settings.clone() };
     kairos_editor::ui::open(&clip, host).map(|v| Box::new(Editor(v)) as _)
 }

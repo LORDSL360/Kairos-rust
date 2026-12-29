@@ -103,12 +103,15 @@ impl Pictures {
                 match r.SetCurrentMediaType(VIDEO, None, &t) { Ok(()) => { set = true; break; } Err(e) => last = e }
             }
             if !set { return Err(last); }
+            roomy(&r);
             let shape = shape(&r)?;
             let current = r.GetCurrentMediaType(VIDEO)?;
             hdr |= transfer(&current) == MFVideoTransFunc_2084.0;
             let fps = [&current, &native].iter().find_map(|t| t.GetUINT64(&MF_MT_FRAME_RATE).ok().map(unpair).filter(|f| f.0 > 0 && f.1 > 0)).unwrap_or((30, 1));
             let rotation = native.GetUINT32(&MF_MT_VIDEO_ROTATION).unwrap_or(0) % 360 / 90 * 90;
-            Ok(Pictures { duration: duration(&r), reader: Free(r), shape, fps, rotation, hdr: hdr && shape.layout == Layout::P010, ready: None, want: None, last: None })
+            Ok(Pictures { duration: duration(&r), reader: Free(r), shape, fps, rotation, hdr: hdr && shape.layout == Layout::P010, ready: None,
+                // What an edit list hides before the start is decoded, not shown.
+                want: Some(0), last: None })
         }
     }
     /// The next picture `next` gives is the one shown at `t`.
@@ -121,6 +124,8 @@ impl Pictures {
         self.want = Some(t);
         Ok(())
     }
+    /// Reads the first picture now; `next` gives it.
+    pub fn first(&mut self) -> Result<()> { if self.ready.is_none() { self.ready = self.decode()?; } Ok(()) }
     fn jump(&mut self, t: Ticks) -> Result<()> {
         (self.ready, self.last) = (None, None);
         go_to(&self.reader, t)
@@ -164,6 +169,19 @@ impl Pictures {
                 Read::Nothing => {}
                 Read::End => { self.last = None; return Ok(None); }
             }
+        }
+    }
+}
+
+/// Asks the decoder for textures enough that some pictures can be kept: one that has given all of its own away stands still.
+fn roomy(r: &IMFSourceReader) {
+    use windows::core::Interface;
+    let Ok(x) = r.cast::<IMFSourceReaderEx>() else { return };
+    for i in 0..4 {
+        let (mut kind, mut t) = (GUID::zeroed(), None);
+        if unsafe { x.GetTransformForStream(VIDEO, i, Some(&mut kind), &mut t) }.is_err() { return; }
+        if let Some(t) = t && kind == MFT_CATEGORY_VIDEO_DECODER && let Ok(a) = unsafe { t.GetOutputStreamAttributes(0) } {
+            unsafe { let _ = a.SetUINT32(&MF_SA_MINIMUM_OUTPUT_SAMPLE_COUNT, crate::reader::KEPT as u32); }
         }
     }
 }

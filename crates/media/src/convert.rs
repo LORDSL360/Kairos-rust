@@ -6,7 +6,7 @@ use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, FreeLibrary, RECT};
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
 use windows::core::{Interface, PCSTR, Result, s, w};
 
 /// How a texture's numbers mean colours.
@@ -473,7 +473,7 @@ fn compile(kind: Option<Kind>) -> Result<Vec<u8>> {
     let mut list = macros.to_vec();
     list.push(D3D_SHADER_MACRO::default());
     unsafe {
-        let library = LoadLibraryW(w!("d3dcompiler_47.dll"))?;
+        let library = LoadLibraryExW(w!("d3dcompiler_47.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)?;
         let (mut code, mut said) = (None, None);
         let r = match GetProcAddress(library, s!("D3DCompile")) {
             Some(f) => {

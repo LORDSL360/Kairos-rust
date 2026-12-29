@@ -83,8 +83,9 @@ pub struct Ctx {
     pub first_run: bool,
     /// False: something else lies over what is written now (keys are not for it).
     pub front: bool,
-    /// Made-up data for a picture of the page: no engine, no files, no threads.
-    pub demo: bool,
+    /// See `demo()`.
+    #[cfg(debug_assertions)]
+    demo: bool,
     asks: Vec<Ask>,
     dirty: bool,
     save_at: Option<f64>,
@@ -93,8 +94,10 @@ pub struct Ctx {
 }
 impl Ctx {
     pub fn new(settings: Settings, first_run: bool, waker: Waker, demo: bool) -> Ctx {
-        Ctx { engine: EngineLink::new(waker.clone(), demo), clips: Clips::new(waker.clone(), demo), settings, waker, first_run, front: true, demo, asks: vec![], dirty: false, save_at: None, first_frame: !demo, bag: HashMap::new() }
+        Ctx { engine: EngineLink::new(waker.clone(), demo), clips: Clips::new(waker.clone(), demo), settings, waker, first_run, front: true, #[cfg(debug_assertions)] demo, asks: vec![], dirty: false, save_at: None, first_frame: !demo, bag: HashMap::new() }
     }
+    /// Made-up data for a picture of the page: no engine, no files, no threads. Never so in a release: the compiler leaves all of it out.
+    pub fn demo(&self) -> bool { #[cfg(debug_assertions)] { self.demo } #[cfg(not(debug_assertions))] { false } }
     /// The settings were changed: they are written, and the engine told, once nothing changed for 300 ms.
     pub fn saved(&mut self) { self.dirty = true; self.save_at = None; }
     /// Volumes and mutes while a slider moves; nothing is written.
@@ -113,7 +116,7 @@ impl Ctx {
     /// Writes what waits now.
     fn flush(&mut self) {
         self.save_at = None;
-        if !std::mem::take(&mut self.dirty) || self.demo { return; }
+        if !std::mem::take(&mut self.dirty) || self.demo() { return; }
         self.settings.normalize();
         self.engine.save(&self.settings);
     }
@@ -233,8 +236,9 @@ impl Shell {
         let bg = ui.theme.nav_bg;
         let wide = ui.anim(Id::new("side"), if narrow { 62.0 } else { 208.0 }, 200.0);
         let icons_only = wide < 130.0;
-        ui.col(lay().w(wide).tall().pad(8.0).radius(24.0).bg(bg).clip(), |ui| {
-            ui.row(lay().h(50.0).pads(if icons_only { 0.0 } else { 12.0 }, 0.0, 0.0, 6.0).justify(if icons_only { Justify::Center } else { Justify::Start }).drag_window(), |ui| {
+        // The list keeps room for its focus ring inside its own clip.
+        ui.col(lay().w(wide).tall().pad_xy(5.0, 8.0).radius(24.0).bg(bg).clip(), |ui| {
+            ui.row(lay().h(47.0).pads(if icons_only { 0.0 } else { 15.0 }, 0.0, 0.0, 3.0).justify(if icons_only { Justify::Center } else { Justify::Start }).drag_window(), |ui| {
                 if !icons_only { ui.wordmark(27.0); return; }
                 // Only its round mark, where there is no room for the letters.
                 let c = ui.theme.accent_text;
@@ -244,7 +248,7 @@ impl Shell {
                     p.circle(m, 4.0, c);
                 });
             });
-            ui.scroll(lay().grow(), |ui| {
+            ui.scroll(lay().grow().pad(3.0), |ui| {
                 let y = ui.spring(Id::new("nav-pill"), self.page as usize as f32 * 40.0);
                 let accent = ui.theme.accent;
                 let mut to = None;
@@ -260,7 +264,7 @@ impl Shell {
                 });
                 if let Some(to) = to { self.go(to); }
             });
-            share::foot(ui, &mut self.ctx, icons_only);
+            ui.col(lay().pad_xy(3.0, 0.0), |ui| share::foot(ui, &mut self.ctx, icons_only));
         });
     }
     fn nav_item(&self, ui: &mut Ui, id: PageId, icon: &str, label: &str, icons_only: bool) -> Response {
@@ -287,8 +291,10 @@ impl App for Shell {
         if !self.started { let p = self.page; self.go(p); }
         if self.ctx.first_frame { self.ctx.first_frame = false; crate::instance::claim(ui.window().handle()); }
         self.ctx.engine.frame(ui);
+        self.ctx.clips.writing(self.ctx.engine.status().and_then(|s| s.recording_file.as_deref()));
         self.ctx.clips.frame(ui);
         if self.ctx.engine.save_failed() { ui.toast(Toast::bad(t("bar.notSaved"))); }
+        if let Some(n) = ui.toast_action().and_then(|c| c.checked_sub(crate::clips::UNDO_CODE)) { self.ctx.clips.undo(n); }
         self.look(ui);
         self.answer_asks(ui);
         let covered = self.overlays.iter().rposition(|o| o.covers());
@@ -330,7 +336,7 @@ impl App for Shell {
         if !share::closing(ui, &mut self.ctx) { return false; }
         self.pages[self.page as usize].closed(&mut self.ctx);
         self.ctx.flush();
-        if !self.ctx.demo { Memory { placement: ui.window().placement, page: self.page }.save(); }
+        if !self.ctx.demo() { Memory { placement: ui.window().placement, page: self.page }.save(); }
         // Players and threads of theirs end before the window's device does.
         self.overlays.clear();
         true

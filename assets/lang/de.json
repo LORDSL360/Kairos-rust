@@ -26,7 +26,7 @@
   "toast.recordResumed": "Aufnahme fortgesetzt",
   "toast.recordSaved": "Aufnahme gespeichert",
   "toast.notSaved": "Clip nicht gespeichert",
-  "toast.notSaved.off": "Instant Replay ist aus: Schalte es unter „Aufnahme“ ein",
+  "toast.notSaved.off": "Instant Replay ist aus: Schalte es unter „Qualität“ ein",
   "toast.notSaved.paused": "Instant Replay ist pausiert: Setze es über das Kairos-Symbol neben der Uhr fort",
   "toast.notSaved.waiting": "Warte auf ein Spiel: Instant Replay startet, sobald du spielst",
   "toast.notSaved.starting": "Instant Replay startet gerade, versuche es gleich noch mal",
@@ -75,7 +75,7 @@
   "status.record": "Aufnahme starten",
   "status.stopRecord": "Beenden",
   "status.off": "Instant Replay ist aus",
-  "status.offHint": "Schalte es unter „Aufnahme“ ein",
+  "status.offHint": "Schalte es unter „Qualität“ ein",
   "status.recordIdle": "Aufnahme",
   "status.replayOff": "Aus",
   "status.openFolder": "Ordner öffnen",
@@ -1423,5 +1423,7 @@
   "editor.text.hint": "Text eingeben…",
   "editor.text.new": "Text hinzufügen",
   "editor.words.tip": "Jedes Wort leuchtet auf, wenn es fällt",
-  "editor.zoom.draw": "Bereich im Bild zeichnen"
+  "editor.zoom.draw": "Bereich im Bild zeichnen",
+  "viewer.needsCodec": "Windows braucht eine Erweiterung aus dem Microsoft Store, um {0}-Clips abzuspielen",
+  "viewer.getCodec": "Store öffnen"
 }

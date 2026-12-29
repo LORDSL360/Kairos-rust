@@ -72,7 +72,7 @@ fn read_release(v: &Value, current: &str) -> Option<Update> {
     let named = |n: &str| assets.iter().find(|a| a["name"].as_str().is_some_and(|x| x.eq_ignore_ascii_case(n)));
     // Only this project's own release files.
     let ours = format!("https://github.com/{}/releases/download/", info::UPDATE_REPO);
-    let url = |a: &Value| a["browser_download_url"].as_str().filter(|u| u.starts_with(&ours)).map(String::from);
+    let url = |a: &Value| a["browser_download_url"].as_str().filter(|u| u.starts_with(&ours) && !u.contains("..")).map(String::from);
     let setup = named(INSTALLER)?;
     let sha256 = match setup["digest"].as_str().and_then(|d| d.strip_prefix("sha256:")).filter(|d| is_sha(d)) {
         Some(d) => d.to_ascii_lowercase(),
@@ -153,6 +153,8 @@ pub fn waits(engine: Option<&ipc::Status>, window_busy: bool) -> Option<&'static
 /// replaces both and starts Kairos again.
 pub fn install(ready: &Ready, window_busy: bool) -> Result<()> {
     let engine = match kairos_win::pipe::ask(&ipc::Request::Status) { Some(ipc::Reply::Status(s)) => Some(*s), _ => None };
+    // A recorder that runs but does not say what it does may be recording.
+    if engine.is_none() && kairos_win::is_held(info::ENGINE_MUTEX) { return Err(ShareError::new("update.waiting", "the recorder does not answer")); }
     if let Some(why) = waits(engine.as_ref(), window_busy) { return Err(ShareError::new(why, "")); }
     use std::os::windows::fs::OpenOptionsExt;
     // Others may read it (FILE_SHARE_READ), not write or replace it.
@@ -163,7 +165,7 @@ pub fn install(ready: &Ready, window_busy: bool) -> Result<()> {
         return Err(ShareError::new("update.failed", "the installer changed"));
     }
     kairos_core::info!("update: installing {}", ready.version);
-    std::process::Command::new(&ready.path).arg("/S").current_dir(folder()).spawn().map(|_| ()).map_err(|e| ShareError::new("update.failed", e))
+    std::process::Command::new(&ready.path).args(["/S", "/OPEN"]).current_dir(folder()).spawn().map(|_| ()).map_err(|e| ShareError::new("update.failed", e))
 }
 
 #[cfg(test)]
@@ -212,5 +214,12 @@ mod tests {
         let r = install(&Ready { version: "9".into(), path: p.clone(), sha256: "00".repeat(32) }, false);
         assert_eq!(r.unwrap_err().key, "update.failed");
         assert!(!p.exists());
+        // A recorder that runs but does not answer may be recording: nothing is even looked at.
+        std::fs::write(&p, b"other").unwrap();
+        let engine = kairos_win::OnlyOne::take(info::ENGINE_MUTEX).unwrap();
+        let r = install(&Ready { version: "9".into(), path: p.clone(), sha256: "00".repeat(32) }, false);
+        assert!(r.unwrap_err().key == "update.waiting" && p.exists());
+        drop(engine);
+        std::fs::remove_file(p).unwrap();
     }
 }

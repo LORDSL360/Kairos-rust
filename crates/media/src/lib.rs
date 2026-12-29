@@ -25,6 +25,7 @@ pub use convert::{Colour, Converter, Overlay};
 pub use encoder::{EncoderConfig, RateMode, TrackHandle, VideoEncoder, encoders};
 pub use export::{ExportConfig, FileExport};
 pub use gpu::Gpu;
+pub use mft::{Extension, missing_extension};
 pub use images::{Image, load_image, save_jpeg, save_png};
 pub use play::AudioOut;
 pub use pool::{Picture, PoolTexture, TexturePool};

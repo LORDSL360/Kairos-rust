@@ -22,7 +22,7 @@ impl Page for SmartSavePage {
         *self = Default::default();
         send(ctx, Request::Caps);
         #[cfg(debug_assertions)]
-        if ctx.demo && let Ok(v) = std::env::var("KAIROS_VIEW") { demo(ctx, &v); }
+        if ctx.demo() && let Ok(v) = std::env::var("KAIROS_VIEW") { demo(ctx, &v); }
     }
     fn closed(&mut self, ctx: &mut Ctx) {
         ctx.engine.look_every(1000, false);
@@ -166,7 +166,7 @@ fn testing(ui: &mut Ui, ctx: &mut Ctx, v: &VoiceStatus) {
 }
 /// The microphone's level, so it is seen that it hears.
 fn listens(ui: &mut Ui, ctx: &Ctx) {
-    let raw = if ctx.demo { 0.2 } else { ctx.engine.levels().iter().find(|l| l.0 == "mic").map_or(0.0, |l| l.1) };
+    let raw = if ctx.demo() { 0.2 } else { ctx.engine.levels().iter().find(|l| l.0 == "mic").map_or(0.0, |l| l.1) };
     let k = if raw <= 0.001 { 0.0 } else { (1.0 + 20.0 * raw.log10() / 60.0).clamp(0.0, 1.0) };
     let k = ui.anim(Id::new("voice level"), k, 90.0);
     ui.meter(k, 0.0);

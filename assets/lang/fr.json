@@ -26,7 +26,7 @@
   "toast.recordResumed": "Enregistrement repris",
   "toast.recordSaved": "Enregistrement sauvegardé",
   "toast.notSaved": "Clip non enregistré",
-  "toast.notSaved.off": "Le replay instantané est désactivé : active-le dans Capture",
+  "toast.notSaved.off": "Le replay instantané est désactivé : active-le dans Qualité",
   "toast.notSaved.paused": "Le replay est en pause : reprends-le depuis l’icône Kairos près de l’horloge",
   "toast.notSaved.waiting": "En attente d’un jeu : le replay instantané démarre quand tu joues",
   "toast.notSaved.starting": "Le replay instantané démarre, réessaie dans un instant",
@@ -75,7 +75,7 @@
   "status.record": "Démarrer l’enregistrement",
   "status.stopRecord": "Arrêter",
   "status.off": "Replay instantané désactivé",
-  "status.offHint": "Active-le dans Capture",
+  "status.offHint": "Active-le dans Qualité",
   "status.recordIdle": "Enregistrement",
   "status.replayOff": "Désactivé",
   "status.openFolder": "Ouvrir le dossier",
@@ -1423,5 +1423,7 @@
   "editor.text.hint": "Écrivez le texte…",
   "editor.text.new": "Ajouter du texte",
   "editor.words.tip": "Chaque mot s'allume quand il est dit",
-  "editor.zoom.draw": "Dessiner la zone sur l'image"
+  "editor.zoom.draw": "Dessiner la zone sur l'image",
+  "viewer.needsCodec": "Windows a besoin d'une extension du Microsoft Store pour lire les clips {0}",
+  "viewer.getCodec": "Ouvrir le Store"
 }

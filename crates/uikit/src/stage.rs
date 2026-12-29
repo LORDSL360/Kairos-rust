@@ -167,6 +167,31 @@ mod tests {
         s.key(&mut p, b'A' as u16, Mods::CTRL); s.type_text(&mut p, "a\nb\u{7}");
         assert_eq!(*v.borrow(), "ab");
     }
+    /// The box a list or a menu opened from still has the focus: Enter is the lit line's all the same.
+    #[test]
+    fn enter_chooses_in_an_open_list_and_menu() {
+        let items: Vec<(u32, String)> = (0..5).map(|i| (i, format!("item {i}"))).collect();
+        let (v, mut p) = page(1u32, move |ui, v| { Dropdown::new(v, &items).width(200.0).show(ui); });
+        let mut s = stage(false);
+        s.settle(&mut p);
+        let at = s.find("item 1").unwrap().center();
+        s.click(&mut p, at);
+        s.key(&mut p, vk::DOWN, Mods::NONE); s.key(&mut p, vk::RETURN, Mods::NONE);
+        assert_eq!((*v.borrow(), s.ui.prev.layers.len()), (2, 1));
+        let (v, mut p) = page((false, 0u32), |ui, v| {
+            let r = ui.button("more");
+            if r.clicked { v.0 = !v.0; }
+            let mut hit = 0;
+            ui.menu(&r, &mut v.0, crate::layout::Side::Below, |m| { if m.item("", "one") { hit = 1; } if m.item("", "two") { hit = 2; } });
+            if hit > 0 { v.1 = hit; }
+        });
+        let mut s = stage(false);
+        s.settle(&mut p);
+        let at = s.find("more").unwrap().center();
+        s.click(&mut p, at);
+        s.key(&mut p, vk::DOWN, Mods::NONE); s.key(&mut p, vk::DOWN, Mods::NONE); s.key(&mut p, vk::RETURN, Mods::NONE);
+        assert_eq!(*v.borrow(), (false, 2));
+    }
     #[test]
     fn a_dropdown_opens_finds_and_closes() {
         let items: Vec<(u32, String)> = (0..500).map(|i| (i, format!("item {i}"))).collect();
@@ -269,6 +294,15 @@ mod tests {
         s.wait(&mut p, 2000.0); s.wait(&mut p, 2000.0);
         assert!(!s.ui.moving && !s.ui.again && s.ui.wake_in.is_none(), "{:?}", s.ui.wake_in);
         assert!(!s.ui.on_move(vec2(551.0, 21.0)), "a move inside one widget is no reason to draw");
+    }
+    #[test]
+    fn a_canvas_sets_the_pointer() {
+        let (_, mut p) = page((), |ui, _| {
+            let r = ui.canvas(lay().size(100.0, 100.0), Sense::MOVE, |_, _| {});
+            if r.hovered { ui.cursor(if r.local().x < 50.0 { Cursor::SizeX } else { Cursor::Cross }); }
+        });
+        let mut s = stage(false);
+        for (x, c) in [(20.0, Cursor::SizeX), (80.0, Cursor::Cross), (300.0, Cursor::Arrow)] { s.point(&mut p, vec2(x, 20.0)); assert_eq!(s.ui.cursor_now(), c); }
     }
     #[test]
     fn draws_a_texture_of_its_device() {

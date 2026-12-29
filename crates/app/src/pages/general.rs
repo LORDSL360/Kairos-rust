@@ -32,7 +32,7 @@ impl Page for GeneralPage {
     fn opened(&mut self, ctx: &mut Ctx) {
         *self = Default::default();
         send(ctx, Request::Caps);
-        if ctx.demo { self.clouds = vec![(Provider::OneDrive, r"C:\Users\Demo\OneDrive".into(), true)]; self.models = [596 << 20, 0]; return; }
+        if ctx.demo() { self.clouds = vec![(Provider::OneDrive, r"C:\Users\Demo\OneDrive".into(), true)]; self.models = [596 << 20, 0]; return; }
         self.own_sound = own_sound().is_file();
         self.look = Task::run(&ctx.waker, || cloud::folders().iter().map(|f| (f.provider, f.path.clone(), f.provider.running())).collect());
         self.count_models();
@@ -87,7 +87,7 @@ impl GeneralPage {
         }
         if let Some(r) = self.check.as_ref().and_then(|j| j.result()) {
             self.check = None;
-            self.checked = Some((match r { Ok(None) => Checked::Newest, Ok(Some(u)) => Checked::Found(u.version), Err(e) => { warn!("update: {}", e.detail); Checked::Failed } }, ui.time()));
+            self.checked = Some((match r { Ok(None) => Checked::Newest, Ok(Some(u)) => { let v = u.version.clone(); crate::share::show_update(ctx, u); Checked::Found(v) } Err(e) => { warn!("update: {}", e.detail); Checked::Failed } }, ui.time()));
         }
     }
 
@@ -141,14 +141,15 @@ impl GeneralPage {
     }
 
     fn start(&mut self, ui: &mut Ui, ctx: &mut Ctx) -> bool {
-        let mut changed = false;
+        let (mut changed, mut to_card) = (false, false);
+        let demo = ctx.demo();
         let g = &mut ctx.settings.general;
         ui.card(|ui| {
             ui.heading(&t("general.cardStartup"));
             changed |= ui.setting_toggle(&t("general.startup"), &t("general.startupTip"), &mut g.start_with_windows).changed;
             ui.divider();
             ui.setting(&t("general.checkUpdates"), &t("general.updatesTip"), |ui| ui.row(lay().fit_w().gap(14.0), |ui| {
-                if let Some((_, since)) = &self.checked { let left = since + 5.0 - ui.time(); if left <= 0.0 { self.checked = None; } else { ui.repaint_after((left * 1000.0) as u32 + 10); } }
+                if let Some((found, since)) = &self.checked { let left = since + if matches!(found, Checked::Found(_)) { 60.0 } else { 5.0 } - ui.time(); if left <= 0.0 { self.checked = None; } else { ui.repaint_after((left * 1000.0) as u32 + 10); } }
                 let (words, icon) = match (&self.check, &self.checked) {
                     (Some(_), _) => (t("general.checking"), "arrows-clockwise"),
                     (_, Some((Checked::Newest, _))) => (t("general.upToDate"), "check"),
@@ -156,7 +157,9 @@ impl GeneralPage {
                     (_, Some((Checked::Failed, _))) => (t("general.checkFailed"), "warning"),
                     _ => (t("general.checkNow"), "arrows-clockwise"),
                 };
-                if Button::new(&words).icon(icon).small().busy(self.check.is_some()).show(ui).clicked && !ctx.demo {
+                if Button::new(&words).icon(icon).small().busy(self.check.is_some()).show(ui).clicked && !demo {
+                    // A found one is installed from its card on the Status page.
+                    if matches!(self.checked, Some((Checked::Found(_), _))) { to_card = true; return; }
                     self.checked = None;
                     let j = update::check();
                     let w = ctx.waker.clone();
@@ -166,6 +169,7 @@ impl GeneralPage {
                 changed |= ui.toggle(&mut g.check_updates).changed;
             }));
         });
+        if to_card { ctx.go(PageId::Status); }
         changed
     }
 
@@ -189,7 +193,7 @@ impl GeneralPage {
                 if ui.icon_button("folder-open", &t("status.openFolder")).clicked { let _ = std::fs::create_dir_all(&folder); kairos_win::open(&folder); }
             });
             // Said by the recorder: it cannot write there, or writes somewhere else.
-            if let Some(e) = status(ctx).and_then(|s| s.error.as_ref()).filter(|e| **e == t("status.folderNone") || status(ctx).is_some_and(|s| !s.clips_folder.is_empty() && e.contains(&s.clips_folder))) { ui.space(4.0); warn_line(ui, &t(e)); }
+            if let Some(e) = status(ctx).filter(|s| s.error_fix == "folder").and_then(|s| s.error.clone()) { ui.space(4.0); warn_line(ui, &e); }
             ui.space(6.0);
             self.cloud(ui, ctx, &folder, &mut changed);
             ui.divider();
@@ -204,7 +208,7 @@ impl GeneralPage {
                 ui.divider();
                 let about = if self.models[n] == 0 { t("general.captionsNone") } else { t("general.captionsSize").replace(&format!("{{0}} {}", t("unit.mb")), &bytes(self.models[n])) };
                 let gone = ui.setting(&t(title), &about, |ui| self.models[n] > 0 && ui.key(n, |ui| Button::new(&t("general.captionsRemove")).icon("trash").small().show(ui)).clicked);
-                if gone && !ctx.demo {
+                if gone && !ctx.demo() {
                     // Captions being made right now hold it: it stays, and the line says so.
                     for p in parts { if let Err(e) = p.remove() { warn!("captions model: {e}"); } }
                     self.count_models();
@@ -252,7 +256,7 @@ impl GeneralPage {
         ui.card(|ui| {
             ui.heading(&t("general.cardHelp"));
             ui.setting(&t("status.report"), &t("general.reportTip"), |ui| {
-                if Button::new(&t("general.reportSave")).icon("file-text").busy(self.report.busy()).show(ui).clicked && !ctx.demo {
+                if Button::new(&t("general.reportSave")).icon("file-text").busy(self.report.busy()).show(ui).clicked && !ctx.demo() {
                     let (s, st, c) = (ctx.settings.clone(), status(ctx).cloned(), caps(ctx).cloned());
                     self.report = Task::run(&ctx.waker, move || report::save(&s, st, c));
                 }

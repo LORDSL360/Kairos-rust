@@ -189,6 +189,8 @@ section!(FilteredGame {
     label: String = String::new(),
     picture: Option<String> = None,
     confirmed: bool = false,
+    /// The user said yes knowing that an anti-cheat lies beside the game.
+    anti_cheat: bool = false,
     on: bool = false,
     take_over: bool = false,
     look: String = "vivid".into(),
@@ -271,9 +273,25 @@ impl Settings {
         s
     }
 
+    /// What an older file of the original meant (its versions 1 to 4).
+    fn upgrade(&mut self) {
+        if self.version < 3 {
+            // The pause key was written down though it only followed the recording's.
+            let follows = Hotkeys { pause_record: None, ..self.hotkeys.clone() }.effective_pause();
+            if self.hotkeys.pause_record.as_ref().is_some_and(|p| !p.is_empty() && (*p == follows || (p == "Alt+Shift+F9" && self.hotkeys.record != "Alt+F9"))) { self.hotkeys.pause_record = None; }
+            if self.capture.mode == CaptureMode::Screen { self.audio.source_audio_only = false; }
+        }
+        if self.version < 5 && self.audio.noise_suppression && let Some(mic) = self.audio.sources.iter_mut().find(|r| r.kind == AudioSourceKind::Microphone) { mic.noise_suppression = true; }
+    }
+
     /// Clamps every value into its range and fills what is missing.
     pub fn normalize(&mut self) {
-        if self.capture.mode == CaptureMode::Game { self.capture.mode = CaptureMode::Screen; }
+        self.upgrade();
+        if self.capture.mode == CaptureMode::Game {
+            // The original's games mode: "show the screen when no game runs" off is "only while gaming" on.
+            if let Some(serde_json::Value::Bool(b)) = self.capture.more.get("gameFallbackToScreen") { self.general.only_when_gaming = !b; }
+            self.capture.mode = CaptureMode::Screen;
+        }
         self.capture.apps.retain(|a| !a.trim().is_empty());
         self.capture.apps.dedup();
         self.capture.apps.truncate(MAX_APPS);
@@ -302,6 +320,7 @@ impl Settings {
             if r.track > OWN_TRACKS as u32 + 1 { r.track = 0; }
             r.name = r.name.trim().into();
             if r.kind == AudioSourceKind::Game { r.target.clear(); }
+            if r.kind == AudioSourceKind::App && r.target.is_empty() && let Some(exe) = r.id.strip_prefix("app:") { r.target = exe.into(); }
         }
         a.sources.sort_by_key(|r| Audio::place(r.kind));
         self.hotkeys.lengths.truncate(MAX_LENGTHS);
@@ -318,6 +337,8 @@ impl Settings {
         if !(1..=254).contains(&self.filters.toggle_key) || (0x78..=0x7A).contains(&self.filters.toggle_key) { self.filters.toggle_key = 0x91; }
         self.share.crop_position = finite(self.share.crop_position, 0.0, 1.0, 0.5);
         self.share.preview_volume = finite(self.share.preview_volume, 0.0, 1.0, 1.0);
+        // Discord's free limit was 10 MB once.
+        if self.share.copy_mb == 10 { self.share.copy_mb = 20; }
         if ![0, 20, 50, 500].contains(&self.share.copy_mb) { self.share.copy_mb = 0; }
         self.version = self.version.max(6);
     }
@@ -344,6 +365,7 @@ impl Settings {
         let imported = crate::paths::original_settings_file().and_then(|p| read(&p)).map(|mut s| {
             // Nothing in a game's folder is this program's yet: the original put its own files there.
             s.filters = Default::default();
+            if let Some(from) = crate::paths::original_settings_file().and_then(|p| p.parent().map(PathBuf::from)) { take_over(&from, &crate::paths::roaming()); }
             s
         });
         (imported.unwrap_or_else(|| Settings::new_install(locale)), true)
@@ -360,6 +382,17 @@ impl Settings {
     }
 
     pub fn clips(&self) -> PathBuf { PathBuf::from(&self.output.folder) }
+}
+
+/// What the original kept beside its settings, copied once: its clips' lists (starred, marked), the save sound, the trophies' look.
+fn take_over(from: &Path, to: &Path) {
+    let copy = |name: &str| if from.join(name).is_file() && !to.join(name).exists() { if let Some(d) = to.join(name).parent() { let _ = std::fs::create_dir_all(d); } let _ = std::fs::copy(from.join(name), to.join(name)); };
+    for f in ["clips.txt", "kept.txt", "marks.txt", "save-sound.wav"] { copy(f); }
+    const THEME: &str = "trophy-theme";
+    let mut files: Vec<_> = std::fs::read_dir(from.join(THEME)).into_iter().flatten().flatten().map(|e| e.file_name()).collect();
+    // Its list last: the theme is there once that is.
+    files.sort_by_key(|f| f == "theme.json");
+    for f in files { copy(&format!("{THEME}{}{}", std::path::MAIN_SEPARATOR, f.to_string_lossy())); }
 }
 
 fn is_full(p: &str) -> bool {
@@ -384,10 +417,27 @@ mod tests {
         assert_eq!(s.replay.seconds, 300);
         assert_eq!(s.audio.sources.len(), 4);
         assert_eq!(s.capture.mode, CaptureMode::Screen);
-        assert!(s.more.contains_key("future"));
+        assert!(s.more.contains_key("future") && s.general.only_when_gaming);
+        let old = Settings::parse(r#"{"version":2,"capture":{"mode":"game","gameFallbackToScreen":true},"hotkeys":{"record":"Alt+F7","pauseRecord":"Alt+Shift+F9"},"share":{"copyMb":10},
+            "audio":{"noiseSuppression":true,"sources":[{"id":"mic","kind":"microphone"},{"id":"app:spotify","kind":"app"}]}}"#).unwrap();
+        assert_eq!((old.general.only_when_gaming, old.hotkeys.pause_record, old.share.copy_mb, old.version), (false, None, 20, 6));
+        assert_eq!((old.audio.sources[0].noise_suppression, old.audio.sources[1].target.as_str()), (true, "spotify"));
         let again = Settings::parse(&serde_json::to_string(&s).unwrap()).unwrap();
         assert_eq!(s, again);
         assert!(Settings::parse("[]").is_none());
+    }
+    #[test]
+    fn the_originals_lists_come_along_once() {
+        let d = std::env::temp_dir().join(format!("kairos-over-{}", std::process::id()));
+        let (a, b) = (d.join("a"), d.join("b"));
+        std::fs::create_dir_all(a.join("trophy-theme")).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        for f in ["kept.txt", "marks.txt", "trophy-theme/theme.json"] { std::fs::write(a.join(f), "old").unwrap(); }
+        std::fs::write(b.join("marks.txt"), "new").unwrap();
+        take_over(&a, &b);
+        let read = |f: &str| std::fs::read_to_string(b.join(f)).ok();
+        assert_eq!((read("kept.txt").as_deref(), read("marks.txt").as_deref(), read("trophy-theme/theme.json").as_deref(), read("clips.txt")), (Some("old"), Some("new"), Some("old"), None));
+        let _ = std::fs::remove_dir_all(d);
     }
     #[test]
     fn pause_follows_record() {

@@ -52,7 +52,7 @@ impl Here {
 }
 impl Page for Here {
     fn opened(&mut self, ctx: &mut Ctx) {
-        if ctx.demo {
+        if ctx.demo() {
             let mut k = SignedIn::default();
             k.set(Site::X, true);
             k.set(Site::YouTube, true);
@@ -83,7 +83,7 @@ impl Page for Here {
         });
         // Asked over the page.
         let mut sure = self.sure;
-        if ui.ask(&mut sure, Question { title: &t("accounts.clearAsk"), text: &t("accounts.clearAbout"), yes: &t("accounts.clearYes"), no: &t("share.cancel"), danger: true }) && !ctx.demo { self.doing = Some(Doing::Clear(wake(sites::sign_out_all(), ctx))); }
+        if ui.ask(&mut sure, Question { title: &t("accounts.clearAsk"), text: &t("accounts.clearAbout"), yes: &t("accounts.clearYes"), no: &t("share.cancel"), danger: true }) && !ctx.demo() { self.doing = Some(Doing::Clear(wake(sites::sign_out_all(), ctx))); }
         self.sure = sure;
     }
 }
@@ -94,7 +94,7 @@ impl Here {
             if n > 0 { ui.key(("line", n), |ui| ui.divider()); }
             let on = self.known.map(|k| k.has(site));
             // Kept, but the site asked for it again during a post.
-            let stale = on == Some(true) && !ctx.demo && sites::asks_again(site);
+            let stale = on == Some(true) && !ctx.demo() && sites::asks_again(site);
             let busy = self.busy_with(site);
             let name = crate::share::site_name(site);
             ui.key(site.id(), |ui| ui.row(lay().min_h(72.0).gap(16.0), |ui| {
@@ -114,14 +114,14 @@ impl Here {
                 else if Button::new(&t("accounts.signIn")).kind(Kind::Accent).busy(busy).enabled(free).show(ui).clicked { act = Some((site, true)); }
             }));
         });
-        let Some((site, sign_in)) = act.filter(|_| !ctx.demo) else { return };
+        let Some((site, sign_in)) = act.filter(|_| !ctx.demo()) else { return };
         self.doing = Some(if sign_in { Doing::In(site, wake(sites::sign_in(site), ctx)) } else { Doing::Out(site, wake(sites::sign_out(site), ctx)) });
     }
     fn clear(&mut self, ui: &mut Ui, ctx: &Ctx) {
         let busy = matches!(self.doing, Some(Doing::Clear(_)));
         // Something may be kept even when nothing is signed in.
         ui.card(|ui| ui.setting_icon("trash", &t("accounts.clear"), &t("accounts.clearAbout"), |ui| {
-            if Button::new(&t("accounts.clearYes")).danger().busy(busy).enabled(self.doing.is_none() && self.known.is_some() || ctx.demo).show(ui).clicked { self.sure = true; }
+            if Button::new(&t("accounts.clearYes")).danger().busy(busy).enabled(self.doing.is_none() && self.known.is_some() || ctx.demo()).show(ui).clicked { self.sure = true; }
         }));
     }
 }

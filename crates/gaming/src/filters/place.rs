@@ -1,7 +1,7 @@
 //! The files beside a game's program: our ReShade copy under the name the game loads, its settings, the look, Kairos.fx, and a
 //! list of what was put and moved aside, so taking them off leaves the folder exactly as it was. The names and the list are
 //! the original Kairos's, so either program finds and cleans what the other left.
-use super::{Api, Program, Values, is_online};
+use super::{Api, Guard, Program, Values, guard, is_online};
 use crate::util::{file_name, file_stem, held, same, sha256, version_string, write_whole};
 use kairos_core::{info, paths, settings, warn};
 use serde::{Deserialize, Serialize};
@@ -13,6 +13,8 @@ pub const PRESET: &str = "KairosFilters.preset.ini";
 pub const LIST: &str = "kairos-filters.json";
 const FOLDER: &str = "kairos-filters";
 const EFFECT: &str = r"kairos-filters\Kairos.fx";
+/// The DLL until it is whole.
+const NEW: &str = r"kairos-filters\new.dll";
 const LOG: &str = "kairosfilters.log";
 const BACKUP: &str = ".kairos-backup";
 /// The names a ReShade (ours or another) may have beside a game.
@@ -45,6 +47,8 @@ pub enum Refused {
     /// The game's program is gone or cannot be read.
     Missing,
     Online,
+    /// An anti-cheat lies beside the game and the user was not told of it (it came with an update): to be asked again.
+    AntiCheat,
     Vulkan,
     Taken,
     Protected,
@@ -118,10 +122,21 @@ fn copy_if_changed(from: &Path, to: &Path) -> io::Result<()> {
     if std::fs::read(to).ok() != Some(std::fs::read(from)?) { copy(from, to)?; }
     Ok(())
 }
-/// Ok(false): the game runs with the older copy loaded, which is replaced at the next start, when it is closed.
-fn copy(from: &Path, to: &Path) -> io::Result<bool> {
+/// A file held by the running game stays as it is.
+fn copy(from: &Path, to: &Path) -> io::Result<()> {
     match std::fs::copy(from, to) {
-        Err(e) if held(&e) && to.exists() => Ok(false),
+        Err(e) if held(&e) && to.exists() => Ok(()),
+        r => r.map(|_| ()),
+    }
+}
+/// The DLL, whole or not at all: half of one, left by a crash or a full disk, would keep the game from starting. Ok(false): the
+/// game runs with the older copy loaded, which is replaced at the next start, when it is closed.
+fn copy_dll(from: &Path, folder: &Path, to: &Path) -> io::Result<bool> {
+    let new = folder.join(NEW);
+    let done = std::fs::copy(from, &new).and_then(|_| std::fs::rename(&new, to));
+    if done.is_err() { delete(&new); }
+    match done {
+        Err(e) if (held(&e) || e.kind() == io::ErrorKind::PermissionDenied) && to.exists() => Ok(false),
         r => r.map(|_| true),
     }
 }
@@ -153,13 +168,16 @@ fn put(exe: &Path, program: Program, kit: &Kit, values: Values, key: u32, take_o
     placed.write(folder)?;
     let path = folder.join(&dll);
     let there = if path.exists() { Some(sha256(&path)?) } else { None };
-    // Another mod took the DLL's name since (a ReShade, an upscaler, the game's update): theirs now.
-    if there.as_ref().is_some_and(|h| !placed.wrote_it(h)) { return Err(Refused::Taken); }
     let from = kit.assets.join(if program.is64 { "KairosFilters64.dll" } else { "KairosFilters32.dll" });
     let ours = sha256(&from)?;
-    placed.wrote = Some(if there.as_ref() == Some(&ours) || copy(&from, &path)? { ours } else { there.unwrap_or_default() });
-    placed.write(folder)?;
+    // Another mod took the DLL's name since (a ReShade, an upscaler, the game's update): theirs now. Today's copy is ours whatever
+    // the list says: a crash may have come between the two.
+    if there.as_ref().is_some_and(|h| *h != ours && !placed.wrote_it(h)) { return Err(Refused::Taken); }
     std::fs::create_dir_all(folder.join(FOLDER))?;
+    // The first one is known before it is there, so a crash right after it still has it taken off.
+    if there.is_none() { placed.wrote = Some(ours.clone()); placed.write(folder)?; }
+    placed.wrote = Some(if there.as_ref() == Some(&ours) || copy_dll(&from, folder, &path)? { ours } else { there.unwrap_or_default() });
+    placed.write(folder)?;
     copy_if_changed(&kit.assets.join("Kairos.fx"), &folder.join(EFFECT))?;
     write_whole(&folder.join(CONFIG), config_text(&kit.app, key).as_bytes())?;
     // The user's look is kept; the one with no effect (taken off while the game ran) is never theirs.
@@ -170,6 +188,7 @@ fn put(exe: &Path, program: Program, kit: &Kit, values: Values, key: u32, take_o
 fn install_with(kit: &Kit, game: &settings::FilteredGame, key: u32) -> Result<(), Refused> {
     let exe = Path::new(&game.exe);
     if is_online(exe, None) { return Err(Refused::Online); }
+    if !game.anti_cheat && guard(exe, None) == Guard::AntiCheat { return Err(Refused::AntiCheat); }
     // Already in under a name: how the game draws is settled, and its whole program is not read again at every start.
     let settled = Placed::read(folder_of(exe)).is_some_and(|p| p.files.iter().any(|f| is_proxy(f)));
     let program = if settled { Program::bits(exe).map(|is64| Program { is64, api: Api::Dxgi }) } else { Program::read(exe) }.ok_or(Refused::Missing)?;
@@ -207,6 +226,7 @@ pub fn remove(exe: &Path) -> io::Result<bool> {
     if running && placed.files.iter().any(|f| same(f, PRESET)) { write_whole(&folder.join(PRESET), NO_EFFECT.as_bytes())?; }
     placed.files.retain(|f| if is_proxy(f) || (running && same(f, PRESET)) { folder.join(f).exists() } else { !delete(&folder.join(f)) });
     let mut all = placed.files.is_empty();
+    delete(&folder.join(NEW));
     // The copy's logs: it numbers a new one when the last is held.
     for log in crate::util::files(folder, 0, &|n| n.starts_with(LOG)) { all &= delete(&log); }
     let _ = std::fs::remove_dir(folder.join(FOLDER));
@@ -266,7 +286,12 @@ fn repair_with(kit: &Kit, s: &settings::Filters) {
     for g in &s.games {
         if !idle(&g.exe) { continue; }
         let exe = Path::new(&g.exe);
-        if g.on && !is_online(exe, None) { if let Err(e) = install_with(kit, g, s.toggle_key) { said(&g.exe, &e); } }
+        if g.on && !is_online(exe, None) {
+            if let Err(e) = install_with(kit, g, s.toggle_key) {
+                said(&g.exe, &e);
+                if matches!(e, Refused::AntiCheat) && let Err(e) = remove(exe) { said(&g.exe, &e); }
+            }
+        }
         else if let Err(e) = remove(exe) { said(&g.exe, &e); }
     }
     for exe in unlisted(s) { if idle(exe) && let Err(e) = remove(Path::new(exe)) { said(exe, &e); } }
@@ -386,6 +411,25 @@ mod tests {
         assert!(s.filters.games[0].confirmed && s.filters.games[0].strength == 90 && s.colours.games.is_empty(), "the screen's colours moved in");
     }
     #[test]
+    fn a_crash_in_the_middle_leaves_nothing_that_stays() {
+        let (d, k) = (temp("crash"), kit());
+        let exe = fake_exe(&d, "Game.exe", true, "d3d11.dll");
+        let (before, p) = (snapshot(&d), Program::read(&exe).unwrap());
+        // After the DLL went in, before anything else: listed already.
+        put(&exe, p, &k, vivid(), 0x91, false).unwrap();
+        for f in [CONFIG, PRESET, EFFECT] { std::fs::remove_file(d.join(f)).unwrap(); }
+        std::fs::write(d.join(NEW), "half").unwrap();
+        assert!(remove(&exe).unwrap());
+        assert_eq!(before, snapshot(&d));
+        // A newer copy is there, the list still has the older one's hash.
+        put(&exe, p, &k, vivid(), 0x91, false).unwrap();
+        std::fs::write(k.assets.join("KairosFilters64.dll"), "a newer copy").unwrap();
+        std::fs::write(d.join("dxgi.dll"), "a newer copy").unwrap();
+        put(&exe, p, &k, vivid(), 0x91, false).unwrap();
+        assert!(remove(&exe).unwrap());
+        assert_eq!(before, snapshot(&d));
+    }
+    #[test]
     fn repair_follows_the_list() {
         let (d, k) = (temp("repair"), kit());
         let exe = fake_exe(&d, "Some.exe", true, "d3d11.dll");
@@ -393,6 +437,14 @@ mod tests {
         let list = |g| settings::Filters { games: vec![g], ..Default::default() };
         repair_with(&k, &list(game(true)));
         assert!(d.join("dxgi.dll").exists());
+        // An anti-cheat came with an update: out, until the user says yes to it.
+        std::fs::create_dir(d.join("EasyAntiCheat")).unwrap();
+        assert!(matches!(install_with(&k, &game(true), 0x91), Err(Refused::AntiCheat)));
+        repair_with(&k, &list(game(true)));
+        assert!(!d.join("dxgi.dll").exists() && !d.join(LIST).exists());
+        repair_with(&k, &list(settings::FilteredGame { anti_cheat: true, ..game(true) }));
+        assert!(d.join("dxgi.dll").exists());
+        std::fs::remove_dir(d.join("EasyAntiCheat")).unwrap();
         repair_with(&k, &list(game(false)));
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);
         assert_eq!((state(&d.join("none.exe")), state(&fake_exe(&d, "vk.exe", true, "vulkan-1.dll"))), (State::Missing, State::Vulkan));

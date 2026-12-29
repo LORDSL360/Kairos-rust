@@ -4,21 +4,23 @@ use super::*;
 use crate::export::About;
 use crate::files;
 use kairos_core::edit::{Drafts, Project};
-use kairos_core::text::{count, t};
-use kairos_media::Gpu;
+use kairos_core::text::{count, t, tf};
+use kairos_media::{Extension, Gpu, missing_extension};
 use kairos_uikit::{Align, Button, Cmd, Id, Kind, Lay, Question, Sense, Text, lay};
 use std::sync::Arc;
 
 struct Opened { gpu: Option<Arc<Gpu>>, project: Project, about: About, draft: Option<Project> }
-enum Now { Opening(Job<Result<Opened, String>>), Ready(Box<EditorState>), Failed }
-pub struct Editor { clip: PathBuf, settings: Settings, waker: Waker, now: Now, cursor: cursor::Watch, front: bool, was_full: bool, moved: f64, at: kairos_uikit::Vec2 }
+enum Now { Opening(Job<Result<Opened, (String, Option<Extension>)>>), Ready(Box<EditorState>), Failed(Option<Extension>) }
+pub struct Editor { clip: PathBuf, settings: Settings, waker: Waker, now: Now, front: bool, was_full: bool, moved: f64, at: kairos_uikit::Vec2 }
 
 impl Editor {
     pub fn open(clip: &Path, host: Host) -> Editor {
         let file = clip.to_path_buf();
         let job = Job::run(&host.waker, move || {
-            let gpu = Gpu::new(None).map_err(|e| e.to_string())?;
-            let (mut project, about) = files::open(&gpu, &file).map_err(|e| e.to_string())?;
+            let gpu = Gpu::new(None).map_err(|e| (e.to_string(), None))?;
+            let (mut project, about) = files::open(&gpu, &file).map_err(|e| (e.to_string(), None))?;
+            // Without its pictures there is nothing to edit.
+            if let Some(m) = about.codec.and_then(missing_extension) { return Err((format!("no decoder for {}", m.codec), Some(m))); }
             let camera = kairos_core::library::camera_of(&file);
             if let Some(f) = project.frame.as_mut() { f.camera = camera.is_file().then(|| camera.to_string_lossy().into_owned()); }
             let draft = Drafts::standard().load(&file, project.duration()).filter(|d| *d != Project { pointer: None, ..project.clone() });
@@ -27,7 +29,7 @@ impl Editor {
         Editor::with(clip, host, Now::Opening(job))
     }
     fn with(clip: &Path, host: Host, now: Now) -> Editor {
-        Editor { clip: clip.into(), settings: host.settings, waker: host.waker, now, cursor: Default::default(), front: true, was_full: false, moved: 0., at: kairos_uikit::Vec2::ZERO }
+        Editor { clip: clip.into(), settings: host.settings, waker: host.waker, now, front: true, was_full: false, moved: 0., at: kairos_uikit::Vec2::ZERO }
     }
     /// One that is open already, on made-up media.
     #[cfg(debug_assertions)]
@@ -41,7 +43,6 @@ impl Editor {
 
 impl View for Editor {
     fn show(&mut self, ui: &mut Ui) -> Vec<Out> {
-        self.cursor.frame(ui);
         if let Now::Opening(j) = &mut self.now {
             match j.take() {
                 Some(Ok(o)) => {
@@ -50,8 +51,8 @@ impl View for Editor {
                     st.draft = o.draft;
                     self.now = Now::Ready(Box::new(st));
                 }
-                Some(Err(e)) => { kairos_core::warn!("the editor could not open {}: {e}", self.clip.display()); self.now = Now::Failed; }
-                None => if j.over() { self.now = Now::Failed; },
+                Some(Err((e, m))) => { kairos_core::warn!("the editor could not open {}: {e}", self.clip.display()); self.now = Now::Failed(m); }
+                None => if j.over() { self.now = Now::Failed(None); },
             }
         }
         let bg = ui.theme.window_fill();
@@ -80,7 +81,7 @@ impl View for Editor {
                 outs.append(&mut st.outs);
             }
             now => {
-                let failed = matches!(now, Now::Failed);
+                let failed = if let Now::Failed(m) = now { Some(*m) } else { None };
                 let mut back = false;
                 ui.col(lay().fill().bg(bg), |ui| {
                     ui.row(lay().h(52.).pads(12., 0., 0., 0.).gap(10.).drag_window(), |ui| {
@@ -89,7 +90,12 @@ impl View for Editor {
                         ui.spacer();
                         ui.caption_buttons();
                     });
-                    ui.col(lay().grow().center(), |ui| if failed { ui.empty("file-video", &t("viewer.cantPlay"), "", |_| {}); } else {
+                    ui.col(lay().grow().center(), |ui| if let Some(m) = failed {
+                        match m {
+                            Some(m) => ui.empty("file-video", &t("viewer.cantPlay"), &tf("viewer.needsCodec", &[m.codec]), |ui| if ui.primary(&t("viewer.getCodec")).clicked { kairos_win::open(m.store); }),
+                            None => ui.empty("file-video", &t("viewer.cantPlay"), "", |_| {}),
+                        };
+                    } else {
                         // Quick most times: the wheel comes only when it is not.
                         let accent = ui.theme.accent_text;
                         let k = ui.anim_from(Id::new("editor-opening"), 0., 1., 700.);
@@ -151,7 +157,8 @@ fn head(ui: &mut Ui, st: &mut EditorState) {
             ui.space(8.);
         }
         let mut mode = st.memory.mode;
-        ui.segmented_icons(&mut mode, &[(Mode::Simple, "magic-wand", &t("editor.look.simple")), (Mode::Advanced, "stack", &t("editor.look.advanced"))]);
+        let word = |k: &str| if wide >= 900. { t(k) } else { String::new() };
+        ui.segmented_icons(&mut mode, &[(Mode::Simple, "magic-wand", &word("editor.look.simple")), (Mode::Advanced, "stack", &word("editor.look.advanced"))]);
         st.set_mode(mode);
         ui.space(6.);
         let small = |ui: &mut Ui, icon: &str, name: &str, keys: &str, on: bool| { let n = t(name); ui.enabled(on, |ui| ui.key(icon, |ui| ui.icon_toggle(icon, &n, 34., false).tip(ui, if keys.is_empty() { n.clone() } else { format!("{n} · {}", kairos_core::text::ltr(keys)) }))).clicked };
@@ -205,6 +212,7 @@ fn simple_body(ui: &mut Ui, st: &mut EditorState) {
             let quiet = ui.theme.text2;
             let p = st.p();
             ui.row(lay().weight(1.).gap(8.), |ui| {
+                if size.x < 900. { return; }
                 ui.icon("film-strip", 15., quiet);
                 ui.text(Text::new(count("editor.simple.parts", p.parts.len() as u64)).size(13.).semi());
                 let hint = if !st.chosen.parts.is_empty() && st.tile.is_none() { "editor.simple.pickTool" } else { "editor.simple.tapPart" };
@@ -225,6 +233,9 @@ fn advanced_body(ui: &mut Ui, st: &mut EditorState) {
     let clip = !st.is_picture();
     let full = size.x >= 1600. && size.y >= 900.;
     let small = size.x < 1180.;
+    // Room for one of them only: what is chosen has its properties there, else the library.
+    let one = size.x < 940.;
+    let props = !one || !(st.chosen.parts.is_empty() && st.chosen.items.is_empty());
     let own = |v: f32, or: f32, least: f32, most: f32| if v > 0. { v.clamp(least, most.max(least)) } else { or.clamp(least, most.max(least)) };
     // The picture keeps its room: the panes give way first.
     let room = size.x - 16. - 2. * 9.;
@@ -237,11 +248,13 @@ fn advanced_body(ui: &mut Ui, st: &mut EditorState) {
     let mut reset = (false, false, false);
     ui.col(lay().grow().pads(8., 0., 8., 8.), |ui| {
         ui.row(lay().grow().align(Align::Stretch), |ui| {
-            let c = card(ui, lay().w(left).tall());
-            ui.col(c, |ui| library::show(ui, st));
-            let r = ui.splitter(&mut left, 276., (room - right - 340.).min(560.), false);
-            reset.0 = r.double_clicked;
-            pane(r, ui, "editor.divider.library", &mut left, 0.);
+            if !one || !props {
+                let c = card(ui, lay().w(left).tall());
+                ui.col(c, |ui| library::show(ui, st));
+                let r = ui.splitter(&mut left, 276., (room - right - 340.).min(560.), false);
+                reset.0 = r.double_clicked;
+                pane(r, ui, "editor.divider.library", &mut left, 0.);
+            }
             if !clip { let c = card(ui, lay().w(210.).tall()); ui.col(c, |ui| timeline::layers(ui, st)); ui.space(9.); }
             let c = card(ui, lay().grow().tall());
             ui.col(c, |ui| {
@@ -249,11 +262,13 @@ fn advanced_body(ui: &mut Ui, st: &mut EditorState) {
                 ui.stack(lay().grow().pad_xy(8., 0.), |ui| { ui.col(lay().over().pad_xy(8., if clip { 0. } else { 8. }), |ui| viewer::show(ui, st, false)); voice::show(ui, st); });
                 if clip { ui.row(lay().h(54.).center(), |ui| transport::bar(ui, st)); }
             });
-            let r = ui.splitter(&mut right, 260., (room - 660.).min(520.), true);
-            reset.1 = r.double_clicked;
-            pane(r, ui, "editor.divider.panel", &mut right, 0.);
-            let c = card(ui, lay().w(right).tall());
-            ui.col(c, |ui| inspector::show(ui, st));
+            if props {
+                let r = ui.splitter(&mut right, 260., (room - 660.).min(520.), true);
+                reset.1 = r.double_clicked;
+                pane(r, ui, "editor.divider.panel", &mut right, 0.);
+                let c = card(ui, lay().w(right).tall());
+                ui.col(c, |ui| inspector::show(ui, st));
+            }
         });
         if clip {
             let r = ui.splitter(&mut low, 170., size.y - 54. - 260., true);
@@ -280,7 +295,7 @@ fn full(ui: &mut Ui, st: &mut EditorState, rested: f64) {
     let show = rested < 2.5 || !st.playing;
     let k = ui.fade(Id::new("editor-full-bar"), show);
     if show && st.playing { ui.repaint_after(((2.5 - rested) * 1000.) as u32 + 20); }
-    if !show { cursor::wish(kairos_uikit::Cursor::Hidden); }
+    if !show { ui.cursor(kairos_uikit::Cursor::Hidden); }
     let bar = ui.theme.floating_bar;
     ui.stack(lay().fill(), |ui| {
         viewer::show(ui, st, true);

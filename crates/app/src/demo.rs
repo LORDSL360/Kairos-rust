@@ -79,8 +79,8 @@ fn pretend(ctx: &mut Ctx, what: &str) {
         "recording" => { s.recording = true; s.recording_seconds = 754.0; s.recording_bytes = 1_340_000_000; s.replay_seconds = 300; }
         "paused" => { s.replay = false; s.paused = true; }
         "waiting" => { s.replay = false; s.waiting_for_game = true; s.encoder.clear(); }
-        "trouble" => { s.error = Some("status.behind".into()); s.keys_taken = vec!["Alt+F8".into()]; }
-        "error" => { s.replay = false; s.error = Some("status.error".into()); }
+        "trouble" => { (s.error, s.error_fix) = (Some(kairos_core::text::t("status.behind")), "quality".into()); s.keys_taken = vec!["Alt+F8".into()]; }
+        "error" => { s.replay = false; s.error = Some(kairos_core::text::t("status.error")); }
         _ => {}
     }
     let caps = Caps {

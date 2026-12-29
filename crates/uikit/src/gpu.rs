@@ -83,21 +83,24 @@ pub(crate) struct Gfx {
     /// What the clips leave (window DIPs); nothing: what is drawn is skipped.
     seen: Rect,
     undo: Vec<Undo>,
+    /// The log knows that this device draws no video.
+    told: bool,
 }
 
 pub(crate) fn factory() -> Result<ID2D1Factory1> { unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) } }
 /// The graphics card's device, or Windows's software one.
-pub(crate) fn device() -> Result<ID3D11Device> {
+pub(crate) fn device() -> Result<ID3D11Device> { card().or_else(|_| made(D3D_DRIVER_TYPE_WARP)) }
+/// The graphics card's only: after a lost one it may take some seconds to come back.
+pub(crate) fn card() -> Result<ID3D11Device> { made(D3D_DRIVER_TYPE_HARDWARE) }
+fn made(kind: D3D_DRIVER_TYPE) -> Result<ID3D11Device> {
     let mut last = windows::core::Error::from_hresult(E_FAIL);
-    for kind in [D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP] {
-        // Video support too, so a decoder can share it; not every software device has it.
-        for flags in [D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS, D3D11_CREATE_DEVICE_BGRA_SUPPORT] {
-            let mut d = None;
-            let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0];
-            match unsafe { D3D11CreateDevice(None, kind, HMODULE::default(), flags, Some(&levels), D3D11_SDK_VERSION, Some(&mut d), None, None) } {
-                Ok(()) => if let Some(d) = d { return Ok(d) },
-                Err(e) => last = e,
-            }
+    // Video support too, so a decoder can share it; not every software device has it.
+    for flags in [D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS, D3D11_CREATE_DEVICE_BGRA_SUPPORT] {
+        let mut d = None;
+        let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0];
+        match unsafe { D3D11CreateDevice(None, kind, HMODULE::default(), flags, Some(&levels), D3D11_SDK_VERSION, Some(&mut d), None, None) } {
+            Ok(()) => if let Some(d) = d { return Ok(d) },
+            Err(e) => last = e,
         }
     }
     Err(last)
@@ -119,12 +122,14 @@ impl Gfx {
             let lock = ctx.cast::<ID3D11Multithread>().ok();
             if let Some(l) = &lock { let _ = l.SetMultithreadProtected(true); }
             let dev = f.CreateDevice(&dxgi)?;
+            // What Direct2D keeps by itself between frames: glyphs and small work surfaces.
+            dev.SetMaximumTextureMemory(48 << 20);
             let dc = dev.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
             dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             let brush = dc.CreateSolidColorBrush(&cf(Color::WHITE), None)?;
             let round = f.CreateStrokeStyle(&D2D1_STROKE_STYLE_PROPERTIES1 { startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_ROUND, dashCap: D2D1_CAP_STYLE_ROUND, lineJoin: D2D1_LINE_JOIN_ROUND, miterLimit: 10.0, ..Default::default() }, None)?;
             Ok(Gfx { d3d, ctx, dc, dev, lock, f: f.clone(), brush, round, shadows: HashMap::new(), images: HashMap::new(), converted: vec![], vp: None, layers: !under_wine(),
-                frame: 0, scale: 1.0, fade: 1.0, base: Matrix3x2::identity(), at: Vec2::ZERO, seen: Rect::ZERO, undo: vec![] })
+                frame: 0, scale: 1.0, fade: 1.0, base: Matrix3x2::identity(), at: Vec2::ZERO, seen: Rect::ZERO, undo: vec![], told: false })
         }
     }
     pub fn text_params(&self, p: Option<&windows::Win32::Graphics::DirectWrite::IDWriteRenderingParams>) { if let Some(p) = p { unsafe { self.dc.SetTextRenderingParams(p); } } }
@@ -139,6 +144,8 @@ impl Gfx {
             if let Ok(d) = self.d3d.cast::<IDXGIDevice3>() { d.Trim(); }
         }
     }
+    /// Lets go of what the card still holds for later: a new swap chain is refused while the window's old one waits to be destroyed.
+    pub fn settle(&self) { unsafe { self.dc.SetTarget(None); self.ctx.ClearState(); self.ctx.Flush(); } }
     pub fn target_of(&self, s: &IDXGISurface) -> Result<ID2D1Bitmap1> {
         unsafe { self.dc.CreateBitmapFromDxgiSurface(s, Some(&props(D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_ALPHA_MODE_IGNORE))) }
     }
@@ -170,8 +177,9 @@ impl Gfx {
             r
         };
         let now = self.frame;
-        self.converted.retain(|c| now - c.used < 4);
-        if now.is_multiple_of(64) { self.images.retain(|_, (_, w)| w.strong_count() > 0); }
+        // No video any more: its page was closed, and there may not be another frame for long.
+        if self.converted.iter().any(|c| c.used == now) { self.converted.retain(|c| now - c.used < 4); } else { self.converted.clear(); self.vp = None; }
+        self.images.retain(|_, (_, w)| w.strong_count() > 0);
         r
     }
 
@@ -191,7 +199,7 @@ impl Gfx {
         unsafe {
             if rad > 0.0 && self.layers && let Ok(g) = self.f.CreateRoundedRectangleGeometry(&D2D1_ROUNDED_RECT { rect: rf(r), radiusX: rad, radiusY: rad }) {
                 let mut p = D2D1_LAYER_PARAMETERS1 { contentBounds: rf(r), geometricMask: ManuallyDrop::new(g.cast().ok()), maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                    maskTransform: Matrix3x2::identity(), opacity: 1.0, opacityBrush: ManuallyDrop::new(None), layerOptions: D2D1_LAYER_OPTIONS1_INITIALIZE_FROM_BACKGROUND };
+                    maskTransform: Matrix3x2::identity(), opacity: 1.0, opacityBrush: ManuallyDrop::new(None), layerOptions: D2D1_LAYER_OPTIONS1_NONE };
                 self.dc.PushLayer(&p, None);
                 ManuallyDrop::drop(&mut p.geometricMask);
                 self.undo.push(Undo::Layer(was));
@@ -285,7 +293,10 @@ impl Gfx {
                     if *blur > 0.0 && self.blurred(&b, *dst, *rad, *a, *blur) { return; }
                     self.picture(&b, *src, *dst, *rad, *a, i.size().x > dst.w * self.scale * 1.5);
                 }
-                Op::Video { t, src, dst, rad, a } => if let Some((b, src)) = self.video(t, *src, *dst) { self.picture(&b, src, *dst, *rad, *a, false) },
+                Op::Video { t, src, dst, rad, a } => if let Some((b, src)) = self.video(t, *src, *dst) { {
+                    let wide = src.map_or_else(|| b.GetPixelSize().width as f32, |s| s.w);
+                    self.picture(&b, src, *dst, *rad, *a, wide > dst.w * self.scale * 1.5);
+                } },
                 Op::Raw(f, r) => {
                     let _ = self.dc.Flush(None, None);
                     f(&Raw { dc: &self.dc, d3d: &self.d3d, context: &self.ctx, rect: *r, scale: self.scale });
@@ -328,7 +339,7 @@ impl Gfx {
             let k = fit.w / s.width.max(1) as f32;
             let Ok(e) = self.dc.CreateEffect(&CLSID_D2D1GaussianBlur) else { return false };
             e.SetInput(0, b, true);
-            if e.SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32, D2D1_PROPERTY_TYPE_FLOAT, &(blur / k).to_ne_bytes()).is_err() { return false; }
+            if e.SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32, D2D1_PROPERTY_TYPE_FLOAT, &(blur / k).min(250.0).to_ne_bytes()).is_err() { return false; }
             let _ = e.SetValue(2, D2D1_PROPERTY_TYPE_ENUM, &1u32.to_ne_bytes()); // hard edges: no dark rim
             let Ok(out) = e.GetOutput() else { return false };
             self.push_clip(dst, rad);
@@ -365,9 +376,12 @@ impl Gfx {
         let eh = e.min(o.h / 2.0);
         let xs = [(o.x, ew, 0.0, ew * s), (o.x + ew, o.w - 2.0 * ew, edge as f32 + 1.0, 2.0), (o.right() - ew, ew, side as f32 - ew * s, ew * s)];
         let ys = [(o.y, eh, 0.0, eh * s), (o.y + eh, o.h - 2.0 * eh, edge as f32 + 1.0, 2.0), (o.bottom() - eh, eh, side as f32 - eh * s, eh * s)];
+        // Hard edges, or the seams between the nine parts show at a place between two pixels.
+        unsafe { self.dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED); }
         for (y, h, sy, sh) in ys { for (x, w, sx, sw) in xs {
             if w > 0.0 && h > 0.0 { unsafe { self.dc.DrawBitmap(b, Some(&rf(rect(x, y, w, h))), a * self.fade, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, Some(&rf(rect(sx, sy, sw, sh))), None); } }
         } }
+        unsafe { self.dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE); }
     }
 
     /// The texture as something Direct2D draws, and the part of it that shows.
@@ -404,7 +418,7 @@ impl Gfx {
             };
             // What Direct2D has queued so far goes first: it shares the device's context.
             let _ = self.dc.Flush(None, None);
-            self.convert(t, &d, src, &tex, size).ok()?;
+            if let Err(e) = self.convert(t, &d, src, &tex, size) { if !std::mem::replace(&mut self.told, true) { kairos_core::warn!("a video's picture could not be drawn (format {}): {e}", d.Format.0); } return None; }
             self.converted.push(Converted { key, size, tex, bmp: bmp.clone(), used: self.frame });
             Some((bmp, None))
         }

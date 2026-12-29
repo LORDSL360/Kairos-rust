@@ -59,6 +59,7 @@ impl Page for AudioPage {
         ctx.engine.want_levels();
         let caps = caps(ctx).cloned().unwrap_or_default();
         page_body(ui, PageId::Audio, |ui| {
+            waits(ui, ctx);
             let mut changed = layout(ui, ctx);
             if ctx.settings.audio.layout == AudioLayout::Separate && single_apps() { changed |= self.rows(ui, ctx, &caps); } else { changed |= self.together(ui, ctx, &caps); }
             changed |= options(ui, ctx);
@@ -98,7 +99,7 @@ impl AudioPage {
     /// A row's level as a bar, and its loudest of the last moments.
     fn meter(&mut self, ui: &mut Ui, ctx: &Ctx, id: &str) {
         // Heard levels are what loudness is: decibels, the quietest 60 of them left out.
-        let raw = if ctx.demo { [0.42, 0.16, 0.07, 0.3][id.len() % 4] } else { ctx.engine.levels().iter().find(|l| l.0 == id).map_or(0.0, |l| l.1) };
+        let raw = if ctx.demo() { [0.42, 0.16, 0.07, 0.3][id.len() % 4] } else { ctx.engine.levels().iter().find(|l| l.0 == id).map_or(0.0, |l| l.1) };
         let k = if raw <= 0.001 { 0.0 } else { (1.0 + 20.0 * raw.log10() / 60.0).clamp(0.0, 1.0) };
         let now = ui.time();
         let p = self.peaks.entry(id.into()).or_default();

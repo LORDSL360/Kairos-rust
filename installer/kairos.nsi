@@ -1,9 +1,14 @@
 ; Kairos's setup: per user, no administrator. Built by tools/dist.sh (makensis -DVERSION=... -DDIST=... -DOUT=...).
-; /S installs silently (updates); it starts Kairos again when it was running.
+; /S installs silently (updates); it starts Kairos again when it was running, and with /OPEN its window too.
+; -DTARGET=amd64-unicode makes a 64-bit setup, for a Wine that runs nothing else.
+!ifdef TARGET
+  Target ${TARGET}
+!endif
 Unicode true
 !include MUI2.nsh
 !include LogicLib.nsh
 !include FileFunc.nsh
+!include Sections.nsh
 !include x64.nsh
 
 Name "Kairos"
@@ -53,7 +58,7 @@ VIAddVersionKey LegalCopyright "GPL-2.0-or-later"
 !insertmacro MUI_RESERVEFILE_LANGDLL
 
 LangString SecMain ${LANG_ENGLISH} "Kairos (required)"
-LangString SecMain ${LANG_ARABIC} "كايروس (أساسي)"
+LangString SecMain ${LANG_ARABIC} "Kairos (أساسي)"
 LangString SecMain ${LANG_SIMPCHINESE} "Kairos（必需）"
 LangString SecMain ${LANG_RUSSIAN} "Kairos (обязательно)"
 LangString SecMain ${LANG_SPANISH} "Kairos (necesario)"
@@ -77,7 +82,7 @@ LangString SecAuto ${LANG_PORTUGUESEBR} "Iniciar com o Windows"
 LangString SecAuto ${LANG_GERMAN} "Mit Windows starten"
 LangString SecAuto ${LANG_FRENCH} "Démarrer avec Windows"
 LangString Need64 ${LANG_ENGLISH} "Kairos needs 64-bit Windows 10 (2004) or newer."
-LangString Need64 ${LANG_ARABIC} "يحتاج كايروس إلى ويندوز 10 (2004) أو أحدث بنواة 64 بت."
+LangString Need64 ${LANG_ARABIC} "يحتاج Kairos إلى ويندوز 10 (2004) أو أحدث بنواة 64 بت."
 LangString Need64 ${LANG_SIMPCHINESE} "Kairos 需要 64 位 Windows 10（2004）或更高版本。"
 LangString Need64 ${LANG_RUSSIAN} "Для Kairos нужна 64-разрядная Windows 10 (2004) или новее."
 LangString Need64 ${LANG_SPANISH} "Kairos necesita Windows 10 (2004) o posterior de 64 bits."
@@ -133,17 +138,29 @@ Function .onInit
   ${If} $0 != ""
     StrCpy $Update 1
   ${EndIf}
-  ; A silent update keeps the choices made before.
-  ${If} ${Silent}
-  ${AndIf} $Update = 1
-    SectionSetFlags 1 0
-    SectionSetFlags 2 0
+  Call Boxes
+FunctionEnd
+
+; A folder with other things in it is not Kairos's to clear: it takes one of its own inside.
+Function OwnFolder
+  ${IfNot} ${FileExists} "$INSTDIR\KairosStudio.exe"
+  ${AndIfNot} ${FileExists} "$INSTDIR\Kairos.exe"
+    ${DirState} "$INSTDIR" $0
+    ${If} $0 = 1
+      StrCpy $INSTDIR "$INSTDIR\Kairos"
+    ${EndIf}
   ${EndIf}
 FunctionEnd
 
 Section "$(SecMain)" Main
   SectionIn RO
+  Call OwnFolder
   Call StopKairos
+  ; Still running (a long recording being finished): nothing is touched rather than half of it.
+  ${If} $1 >= 80
+    SetErrorLevel 2
+    Abort
+  ${EndIf}
   SetOutPath "$INSTDIR"
   RMDir /r "$INSTDIR\assets"
   File /r "${DIST}\*.*"
@@ -168,15 +185,43 @@ Section "$(SecDesk)" Desk
 SectionEnd
 
 Section "$(SecAuto)" Auto
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Kairos" '"$INSTDIR\Kairos.exe" --autostart'
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Kairos" '"$INSTDIR\Kairos.exe" --background'
 SectionEnd
 
 Section -After
-  ${If} $WasRunning = 1
-  ${OrIfNot} ${Silent}
-    Exec '"$INSTDIR\Kairos.exe" --autostart'
+  ${If} ${Silent}
+    ${If} $WasRunning = 1
+      Exec '"$INSTDIR\Kairos.exe" --background'
+    ${EndIf}
+    ; An update asked for in the window brings it back.
+    ${GetParameters} $0
+    ClearErrors
+    ${GetOptions} $0 "/OPEN" $1
+    ${IfNot} ${Errors}
+      Exec '"$INSTDIR\KairosStudio.exe"'
+    ${EndIf}
+  ${ElseIf} ${SectionIsSelected} ${Auto}
+    ; The recorder keeps the choice in its settings.
+    Exec '"$INSTDIR\Kairos.exe" --background --autostart-on'
+  ${Else}
+    Exec '"$INSTDIR\Kairos.exe" --background --autostart-off'
   ${EndIf}
 SectionEnd
+
+; Over an installed one the boxes show what is there; a silent update leaves both alone.
+Function Boxes
+  ${If} $Update = 1
+    ${If} ${Silent}
+    ${OrIfNot} ${FileExists} "$DESKTOP\Kairos.lnk"
+      !insertmacro UnselectSection ${Desk}
+    ${EndIf}
+    ReadRegStr $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Kairos"
+    ${If} ${Silent}
+    ${OrIf} $0 == ""
+      !insertmacro UnselectSection ${Auto}
+    ${EndIf}
+  ${EndIf}
+FunctionEnd
 
 Function un.onInit
   !insertmacro MUI_UNGETLANGUAGE
@@ -189,7 +234,6 @@ Section "Uninstall"
   Pop $0
   RMDir /r "$INSTDIR\assets"
   RMDir /r "$INSTDIR\licenses"
-  Delete "$INSTDIR\*.dll"
   Delete "$INSTDIR\Kairos.exe"
   Delete "$INSTDIR\KairosStudio.exe"
   Delete "$INSTDIR\LICENSE.txt"
@@ -199,7 +243,7 @@ Section "Uninstall"
   Delete "$SMPROGRAMS\Kairos.lnk"
   Delete "$DESKTOP\Kairos.lnk"
   ReadRegStr $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Kairos"
-  ${If} $0 == '"$INSTDIR\Kairos.exe" --autostart'
+  ${If} $0 == '"$INSTDIR\Kairos.exe" --background'
     DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Kairos"
   ${EndIf}
   DeleteRegKey HKCU "${UNINST}"

@@ -45,7 +45,7 @@ pub fn words(ui: &mut Ui, st: &mut EditorState) {
     let mut style = None;
     ui.grid(4, lay().gaps(6.0, 6.0), |ui| for (s, key) in STYLES {
         let name = t(&format!("editor.effect.{key}"));
-        let short = if s == TextStyle::Words { t("editor.words") } else { name.clone() };
+        let small = (10.0 * 58.0 / ui.measure(Words::new(name.as_str()).size(10.0)).x.max(1.0)).clamp(8.5, 10.0);
         let on = one_style && first.style == s;
         let (fill, over, lit, tile) = (ui.theme.choice_fill, ui.theme.ghost_hover, ui.theme.accent_chosen, ui.theme.tile);
         let (ink, quiet, line) = (ui.theme.text, ui.theme.text2, ui.theme.accent);
@@ -54,7 +54,7 @@ pub fn words(ui: &mut Ui, st: &mut EditorState) {
             let h = ui.fade(r.id.with("h"), r.hovered);
             ui.under(|p| { let b = p.rect(); p.fill(b, 11.0, if on { lit } else { fill.mix(over, h) }); if on { p.stroke(b, 11.0, 1.5, line); } });
             ui.canvas(lay().h(32.0).wide().radius(8.0), Sense::NONE, |p, _| { let b = p.rect(); p.fill(b, 8.0, tile); if let Some(i) = &i { p.image(i, b.fit(i.aspect(), false), 0.0, 1.0); } });
-            ui.text(Words::new(short).size(10.0).color(if on { ink } else { quiet }).center());
+            ui.text(Words::new(name.as_str()).size(small).color(if on { ink } else { quiet }).center());
         }));
         ui.name(r.id, &name, Role::Choice);
         ui.tip(&r, name);

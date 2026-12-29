@@ -116,6 +116,7 @@ impl Ui {
         let count = self.state::<MenuState>(id).count;
         let by = self.take_key(vk::DOWN, Mods::NONE) as i32 - self.take_key(vk::UP, Mods::NONE) as i32;
         if by != 0 && count > 0 { let s = self.state::<MenuState>(id); s.at = Some(match s.at { None => if by > 0 { 0 } else { count - 1 }, Some(i) => (i as i32 + by).rem_euclid(count as i32) as usize }); }
+        if self.state::<MenuState>(id).at.is_some() { self.menu_lit = Some(self.frame_no()); }
         let mut m = Menu { ui: self, id, n: 0, picked: false, at: 0, icons: false };
         f(&mut m);
         let (picked, count, icons) = (m.picked, m.at, m.icons);

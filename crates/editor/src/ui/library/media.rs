@@ -154,7 +154,7 @@ fn listed(ui: &mut Ui, st: &mut EditorState) {
         game && e.path != own && (find.is_empty() || e.name.to_lowercase().contains(&find) || e.game.to_lowercase().contains(&find))
     }).map(|x| x.0).collect());
     ui.scroll_id(Name::new(("lib-media", format!("{here:?}"))), lay().grow().pads(0.0, 2.0, 0.0, 12.0), |ui| match (&all, &shown) {
-        (Some(all), Some(shown)) if !shown.is_empty() => ui.cells(shown.len(), 104.0, 8.0, |w| w * 9.0 / 16.0 + WORDS, |ui, n| entry(ui, st, &all[shown[n]])),
+        (Some(all), Some(shown)) if !shown.is_empty() => ui.cells(shown.len(), 92.0, 8.0, |w| w * 9.0 / 16.0 + WORDS, |ui, n| entry(ui, st, &all[shown[n]])),
         (Some(_), _) => none(ui, &t(if find.is_empty() { "editor.lib.none" } else { "picker.noResults" })),
         _ => { let c = ui.theme.accent; ui.row(lay().pad(24.0).center(), |ui| { ui.spinner(22.0, c); }); }
     });

@@ -7,7 +7,7 @@ use kairos_win::wide;
 use std::ffi::{CStr, CString, c_char, c_float, c_int, c_void};
 use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::HMODULE;
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
 use windows::core::{PCSTR, PCWSTR};
 
 /// whisper_context_params: use_gpu at 0, gpu_device at 4.
@@ -99,8 +99,8 @@ impl Crisp {
     pub fn load(folder: &Path, whisper_file: PathBuf, arabic_file: Option<PathBuf>) -> Result<Crisp, Failure> {
         let file = folder.join("crispasr.dll");
         if !file.is_file() || !whisper_file.is_file() { return Err(Failure::files("the engine or its model is not here")); }
-        // By its full path, so that Windows finds the ggml libraries beside it.
-        let library = unsafe { LoadLibraryExW(PCWSTR(wide(&file).as_ptr()), None, LOAD_WITH_ALTERED_SEARCH_PATH) }
+        // The ggml libraries come from beside it, everything else from Windows: never from the folder the program was started in, nor PATH.
+        let library = unsafe { LoadLibraryExW(PCWSTR(wide(&file).as_ptr()), None, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32) }
             .map_err(|e| Failure::driver(format!("the engine did not load (it needs a graphics driver with Vulkan): {}", e.code())))?;
         let f = Functions::of(library).ok_or_else(|| Failure::files("the engine is another version"))?;
         // What it would write goes to the same place as our lines to the window.

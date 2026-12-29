@@ -3,6 +3,7 @@
 use super::accounts::{self, Cookie, SignedIn};
 use super::com::{self, CookieItem, Core, Environment, NewWindowArgs};
 use super::recipe;
+use super::title as window_title;
 use super::window::{Stopped, Win};
 use kairos_core::settings::SharePlatform;
 use kairos_core::text;
@@ -54,6 +55,13 @@ impl Page {
             k.visible(shown);
             *win.controller.borrow_mut() = Some(k);
             win.layout();
+            // Led off the site (a link in its feed), the title says whose page it is now: a password is typed only where the user sees that.
+            if let Some(s) = site {
+                let (w, own) = (Rc::downgrade(&win), window_title(s));
+                let _ = core.on_source_changed(move || if let Some(w) = w.upgrade() && let Some(c) = page_of(&w) {
+                    w.title(&accounts::https_parts(&c.source()).filter(|(h, _)| !accounts::owns(s, h)).map_or(own.clone(), |(h, _)| format!("{} – {h}", text::t("app"))));
+                });
+            }
             return Ok(Page { win, core, cancel: cancel.clone(), site, _wake: wake });
         }
         Err(Failed::Error(last))
@@ -98,9 +106,11 @@ impl Page {
         }
         Ok(true)
     }
+    /// An https page of the site itself.
+    fn on_site(&self) -> bool { self.site.is_some_and(|s| accounts::post_address(s, &self.core.source()).is_some()) }
     /// Gives the site's upload box the file: only on an https page of the site itself, never one it went on to with a box of the same shape.
     pub fn attach(&self, selector: &str, file: &str) -> std::result::Result<bool, Stopped> {
-        if !self.site.is_some_and(|s| accounts::post_address(s, &self.core.source()).is_some()) { return Ok(false); }
+        if !self.on_site() { return Ok(false); }
         let Some(doc) = self.protocol("DOM.getDocument", json!({ "depth": 0 }))? else { return Ok(false) };
         let Some(found) = self.protocol("DOM.querySelector", json!({ "nodeId": doc["root"]["nodeId"], "selector": selector }))? else { return Ok(false) };
         match found["nodeId"].as_i64() {
@@ -111,6 +121,7 @@ impl Page {
     /// Types into an element as a keyboard does (the sites' editors ignore text set by a script), then leaves it: Instagram keeps the
     /// caption only when its box loses the focus.
     pub fn write(&self, element: &str, words: &str, replace: bool) -> std::result::Result<bool, Stopped> {
+        if !self.on_site() { return Ok(false); }
         let all = if replace { "document.execCommand('selectAll');" } else { "" };
         if !self.is(&format!("(() => {{ const e = {element}; if (!e) return false; e.scrollIntoView({{ block: 'center' }}); e.focus(); {all} return true; }})()"))? { return Ok(false); }
         let typed = self.protocol("Input.insertText", json!({ "text": words }))?.is_some();

@@ -39,21 +39,27 @@ pub fn show(ui: &mut Ui, st: &mut EditorState) {
     let tabs = Tab::all(st.is_picture());
     if !tabs.contains(&st.memory.tab) { st.memory.tab = tabs[0]; }
     ui.row(lay().fill().align(Align::Stretch), |ui| {
-        rail(ui, st, tabs);
+        // Never wider than its box: a tab's longest words would push it out of there.
+        let id = ui.id();
+        let rail_w = rail(ui, st, tabs);
+        let room = ui.rect_of(id).map_or(f32::INFINITY, |r| (r.w - rail_w - 1.0).max(60.0));
+        ui.canvas_id(id, lay().over(), Sense::NONE, |_, _| {});
         ui.divider();
         let tab = st.memory.tab;
-        ui.col(lay().grow().min_w(0.0).pads(14.0, 12.0, 14.0, 0.0), |ui| ui.key(tab, |ui| pane(ui, st, tab)));
+        ui.col(lay().grow().max_w(room).pads(14.0, 12.0, 14.0, 0.0), |ui| ui.key(tab, |ui| pane(ui, st, tab)));
     });
 }
-fn rail(ui: &mut Ui, st: &mut EditorState, tabs: &[Tab]) {
+/// Its width.
+fn rail(ui: &mut Ui, st: &mut EditorState, tabs: &[Tab]) -> f32 {
     let id = ui.id();
     // Every tab shows in the shortest window: first the words give way (their tips name them), then the tabs close up.
     let each = ui.rect_of(id).map_or(52.0, |r| (r.h - 16.0) / tabs.len() as f32 - 2.0);
     let words = each >= 44.0;
-    let tall = each.clamp(28.0, if words { 52.0 } else { 44.0 });
+    let tall = each.clamp(22.0, if words { 52.0 } else { 44.0 });
     let bg = ui.theme.nav_bg;
+    let wide = if words { 70.0 } else { 52.0 };
     ui.canvas_id(id, lay().w(0.0).tall(), Sense::NONE, |_, _| {});
-    ui.col(lay().w(if words { 70.0 } else { 52.0 }).tall().pads(4.0, 8.0, 4.0, 8.0).gap(2.0).bg(bg), |ui| for &tab in tabs {
+    ui.col(lay().w(wide).tall().pads(4.0, 8.0, 4.0, 8.0).gap(2.0).bg(bg), |ui| for &tab in tabs {
         let on = st.memory.tab == tab;
         let name = tab.name();
         let r = ui.key(tab, |ui| {
@@ -71,6 +77,7 @@ fn rail(ui: &mut Ui, st: &mut EditorState, tabs: &[Tab]) {
         if !words { ui.tip(&r, name); }
         if r.clicked { st.memory.tab = tab; if matches!(st.tool, Tool::Draw | Tool::Shape(_) | Tool::Blur) && tab != Tab::Draw { st.use_tool(Tool::Select); } }
     });
+    wide
 }
 
 /// One tab's things, with its title and how it is used.
@@ -159,10 +166,14 @@ fn show_once(st: &mut EditorState, from: f64, to: f64) {
     st.play();
     if st.playing { st.library.looks.once = Some((to, back)); }
 }
-/// Work that goes on whatever tab is open; the shell calls it once a frame through `show`, the timeline through `drop`.
-pub fn tick(ui: &mut Ui, st: &mut EditorState) {
+/// What goes on whatever tab is open, once a frame: sounds being read, one being heard, a stretch played to show an effect.
+pub fn tick(_ui: &mut Ui, st: &mut EditorState) {
     if let Some((to, back)) = st.library.looks.once {
-        if !st.playing { st.library.looks.once = None; } else if st.playhead >= to - 0.02 || st.playhead < back - 3. { st.library.looks.once = None; st.pause(); st.seek(back); }
+        if !st.playing {
+            // Stopped by hand it stays there; at the edit's end by itself it goes back, too.
+            st.library.looks.once = None;
+            if st.playhead >= to - 0.05 { st.seek(back); }
+        } else if st.playhead >= to - 0.02 || st.playhead < back - 3. { st.library.looks.once = None; st.pause(); st.seek(back); }
     }
     for (mut job, at) in std::mem::take(&mut st.library.sound.adding) {
         match job.take() {
@@ -179,7 +190,6 @@ pub fn tick(ui: &mut Ui, st: &mut EditorState) {
     }
     st.library.hear.tick();
     media::remember(st);
-    let _ = ui;
 }
 
 // ---------------------------------------------------------------- pieces of a pane

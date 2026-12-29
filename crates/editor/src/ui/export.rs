@@ -207,12 +207,13 @@ fn save_picture(st: &mut EditorState) {
         std::fs::create_dir_all(&c.folder).map_err(|e| bad(e.to_string()))?;
         let own = c.target("Kairos");
         let stem = own.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-        let to = if c.replace { clip.with_extension(ext) } else { (1..10_000).map(|n| c.folder.join(if n == 1 { format!("{stem}.{ext}") } else { format!("{stem} ({n}).{ext}") })).find(|f| !f.exists()).ok_or_else(|| t("export.err.folder"))? };
+        let over = clip.with_extension(ext);
+        let to = if c.replace && (over == clip || !over.exists()) { over } else { (1..10_000).map(|n| c.folder.join(if n == 1 { format!("{stem}.{ext}") } else { format!("{stem} ({n}).{ext}") })).find(|f| !f.exists()).ok_or_else(|| t("export.err.folder"))? };
         let part = to.with_file_name(format!("{stem}.part.{ext}"));
         let made = crate::still::Stills::new(&gpu).and_then(|mut s| s.save(&p, 0., &part)).map_err(|e| bad(e.to_string())).and_then(|_| std::fs::rename(&part, &to).map_err(|e| bad(e.to_string())));
         if made.is_err() { let _ = std::fs::remove_file(&part); }
         made?;
-        if c.replace && to != clip { let _ = std::fs::remove_file(&clip); }
+        if c.replace && to != clip { kairos_win::recycle(std::slice::from_ref(&clip)); }
         Ok(to)
     }));
 }

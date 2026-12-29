@@ -1,7 +1,7 @@
 //! Drawing over the picture: pen, marker and eraser, shapes, blur boxes, and the press that picks the colour to take out.
 use super::inspector::parts::{self, Slide, choices, head};
 use super::state::{EditorState, Page, Tool, View};
-use super::{Job, cursor, inspector};
+use super::{Job, inspector};
 use kairos_core::edit::*;
 use kairos_core::text::t;
 use kairos_uikit::{Cursor, Painter, Rect as Area, Sense, Ui, Vec2, lay, vec2};
@@ -115,7 +115,7 @@ pub fn overlay(ui: &mut Ui, st: &mut EditorState, view: &View) {
             _ => {}
         }
     });
-    if r.hovered || r.dragged { cursor::wish(if tool == Tool::Draw { Cursor::Hidden } else { Cursor::Cross }); }
+    if r.hovered || r.dragged { ui.cursor(if tool == Tool::Draw { Cursor::Hidden } else { Cursor::Cross }); }
     let inside = |v: Vec2| { let q = view.point(v); Point { x: lim(q.x, 0., 1.), y: lim(q.y, 0., 1.) } };
     let here = inside(r.local());
     let down = r.pressed || r.dragged;
@@ -136,9 +136,7 @@ pub fn overlay(ui: &mut Ui, st: &mut EditorState, view: &View) {
                 // With Shift: a circle, a square, an arrow at right angles or half of them.
                 state.to = Some(match state.from { Some(a) if ui.mods().shift => straight(a, here, view, tool), _ => here });
             }
-            if r.drag_ended || r.clicked {
-                if let (Some(a), Some(z)) = (state.from.take(), state.to.take()) && (view.place(a) - view.place(z)).len() > 6.0 { st.draw = state; add_shape(st, tool, a, z); state = std::mem::take(&mut st.draw); }
-            }
+            if (r.drag_ended || r.clicked) && let (Some(a), Some(z)) = (state.from.take(), state.to.take()) && (view.place(a) - view.place(z)).len() > 6.0 { st.draw = state; add_shape(st, tool, a, z); state = std::mem::take(&mut st.draw); }
         }
         Tool::Chroma => if r.clicked { st.draw = state; pick(st, view.point(r.local()), view); state = std::mem::take(&mut st.draw); },
         _ => {}

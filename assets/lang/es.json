@@ -26,7 +26,7 @@
   "toast.recordResumed": "Grabación reanudada",
   "toast.recordSaved": "Grabación guardada",
   "toast.notSaved": "Clip no guardado",
-  "toast.notSaved.off": "La repetición instantánea está desactivada: actívala en Captura",
+  "toast.notSaved.off": "La repetición instantánea está desactivada: actívala en Calidad",
   "toast.notSaved.paused": "La repetición está en pausa: reanúdala desde el icono de Kairos junto al reloj",
   "toast.notSaved.waiting": "Esperando un juego: la repetición instantánea empieza cuando juegues",
   "toast.notSaved.starting": "La repetición instantánea se está iniciando, inténtalo en un momento",
@@ -75,7 +75,7 @@
   "status.record": "Iniciar grabación",
   "status.stopRecord": "Detener",
   "status.off": "Repetición instantánea desactivada",
-  "status.offHint": "Actívala en Captura",
+  "status.offHint": "Actívala en Calidad",
   "status.recordIdle": "Grabación",
   "status.replayOff": "Desactivada",
   "status.openFolder": "Abrir carpeta",
@@ -1423,5 +1423,7 @@
   "editor.text.hint": "Escribe el texto…",
   "editor.text.new": "Añadir texto",
   "editor.words.tip": "Cada palabra se ilumina al decirse",
-  "editor.zoom.draw": "Dibujar el área en la imagen"
+  "editor.zoom.draw": "Dibujar el área en la imagen",
+  "viewer.needsCodec": "Windows necesita una extensión de Microsoft Store para reproducir clips {0}",
+  "viewer.getCodec": "Abrir la tienda"
 }

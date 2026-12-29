@@ -26,7 +26,7 @@
   "toast.recordResumed": "استُؤنف التسجيل",
   "toast.recordSaved": "تم حفظ التسجيل",
   "toast.notSaved": "لم يُحفظ المقطع",
-  "toast.notSaved.off": "الإعادة الفورية متوقفة: فعّلها من صفحة الالتقاط",
+  "toast.notSaved.off": "الإعادة الفورية متوقفة: فعّلها من صفحة الجودة",
   "toast.notSaved.paused": "الإعادة الفورية متوقفة مؤقتًا: استأنفها من أيقونة Kairos بجوار الساعة",
   "toast.notSaved.waiting": "بانتظار لعبة: تبدأ الإعادة الفورية حين تلعب",
   "toast.notSaved.starting": "الإعادة الفورية تبدأ الآن، حاول مجددًا بعد لحظة",
@@ -75,7 +75,7 @@
   "status.record": "بدء التسجيل",
   "status.stopRecord": "إيقاف",
   "status.off": "الإعادة الفورية متوقفة",
-  "status.offHint": "فعّلها من صفحة الالتقاط",
+  "status.offHint": "فعّلها من صفحة الجودة",
   "status.recordIdle": "التسجيل",
   "status.replayOff": "متوقفة",
   "status.openFolder": "فتح المجلد",
@@ -1453,5 +1453,7 @@
   "editor.text.hint": "اكتب النص…",
   "editor.text.new": "إضافة نص",
   "editor.words.tip": "تضيء كل كلمة عند نطقها",
-  "editor.zoom.draw": "رسم المنطقة على الصورة"
+  "editor.zoom.draw": "رسم المنطقة على الصورة",
+  "viewer.needsCodec": "يحتاج Windows إلى إضافة من Microsoft Store لتشغيل مقاطع {0}",
+  "viewer.getCodec": "فتح المتجر"
 }

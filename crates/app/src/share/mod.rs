@@ -10,6 +10,7 @@ mod updates;
 
 use crate::shell::{Ctx, Overlay};
 use kairos_core::settings::SharePlatform as Site;
+#[cfg(debug_assertions)]
 use kairos_core::share_plan as rules;
 use kairos_core::text::{t, tf};
 use kairos_share::{files, prepare, sites, update};
@@ -56,7 +57,7 @@ fn closing_dialog(shut: &mut bool, ui: &mut Ui, f: impl FnOnce(&mut Ui, &mut boo
 impl Hub {
     fn busy(&self) -> bool { self.share.as_ref().is_some_and(Share::busy) || self.panel.busy() }
     fn frame(&mut self, ui: &mut Ui, ctx: &mut Ctx) {
-        if !self.started && !ctx.demo {
+        if !self.started && !ctx.demo() {
             self.started = true;
             let w = ctx.waker.clone();
             sites::on_windows_changed(move || w.wake());
@@ -110,7 +111,7 @@ pub fn open(files: Vec<PathBuf>, ctx: &mut Ctx) -> Box<dyn Overlay> {
             hub.panel = dialog::Panel::default();
             hub.share = Some(share_of(path, ctx));
             #[cfg(debug_assertions)]
-            if ctx.demo { hub.pretend(ctx); }
+            if ctx.demo() { hub.pretend(ctx); }
         }
         (hub.told, hub.leave, hub.open) = (false, false, true);
         dialog::Dialog::new(hub.turn)
@@ -118,7 +119,7 @@ pub fn open(files: Vec<PathBuf>, ctx: &mut Ctx) -> Box<dyn Overlay> {
 }
 fn share_of(path: PathBuf, ctx: &Ctx) -> Share {
     #[cfg(debug_assertions)]
-    if ctx.demo {
+    if ctx.demo() {
         use kairos_core::packet::Codec;
         let c = rules::Clip { seconds: 300.0, width: 2560, height: 1440, fps: 60.0, video: Some(Codec::H264), hdr: false, tracks: 4, aac: true, audio_bps: 192_000, bytes: 1_100_000_000 };
         // The newest of the made-up clips is a screenshot: a state is one of a clip's.
@@ -135,11 +136,10 @@ fn share_of(path: PathBuf, ctx: &Ctx) -> Share {
 /// Sends these to the phone.
 pub fn phone(files: Vec<PathBuf>, ctx: &mut Ctx) -> Box<dyn Overlay> {
     #[cfg(debug_assertions)]
-    if ctx.demo { return Box::new(phone::Card::new(phone::Phone::pretend(files, &state()))); }
+    if ctx.demo() { return Box::new(phone::Card::new(phone::Phone::pretend(files, &state()))); }
     Box::new(phone::Card::new(phone::Phone::many(files, &ctx.waker)))
 }
 /// The user looked for an update and there is one: its card shows, also when it was closed before.
-#[allow(dead_code)]
 pub fn show_update(ctx: &mut Ctx, u: update::Update) { with(ctx, |hub, _| hub.updates.show(u)); }
 
 /// Which state a picture of the program shows (KAIROS_SHARE).
@@ -175,7 +175,7 @@ impl Hub {
 pub fn cards(ui: &mut Ui, ctx: &mut Ctx) {
     with(ctx, |hub, ctx| {
         #[cfg(debug_assertions)]
-        if ctx.demo && !hub.started { let s = state(); if s.starts_with("update") { hub.started = true; hub.updates.pretend(&s); } }
+        if ctx.demo() && !hub.started { let s = state(); if s.starts_with("update") { hub.started = true; hub.updates.pretend(&s); } }
         let busy = hub.busy() || sites::has_windows();
         hub.updates.card(ui, ctx, busy);
     });

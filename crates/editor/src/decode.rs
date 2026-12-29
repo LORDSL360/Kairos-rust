@@ -90,7 +90,7 @@ const MOST: usize = 8;
 
 impl Decoders {
     pub fn new(gpu: &Arc<Gpu>, exact: bool) -> Decoders {
-        Decoders::with(gpu, exact, Arc::new(|gpu, path, bgra| Ok(Box::new(VideoReader::open_with(gpu, path, &ReadOptions { bgra, fit: None })?))))
+        Decoders::with(gpu, exact, Arc::new(|gpu, path, bgra| Ok(Box::new(VideoReader::open_with(gpu, path, &ReadOptions { bgra, ..Default::default() })?))))
     }
     pub(crate) fn with(gpu: &Arc<Gpu>, exact: bool, open: Open) -> Decoders { Decoders { gpu: gpu.clone(), open, streams: vec![], round: 0, exact, step: 1. / 60., turn: None } }
     /// Before each picture: `turn` as it is now; when it changes, waiting stops.

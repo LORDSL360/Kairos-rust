@@ -57,6 +57,10 @@ pub struct Status {
     pub recording_paused: bool,
     pub recording_seconds: f64,
     pub recording_bytes: u64,
+    /// The file being written: no clip yet.
+    pub recording_file: Option<String>,
+    /// Settings changed that wait for its end.
+    pub settings_wait: bool,
     pub fps: f64,
     pub dropped: u64,
     pub encoder: String,
@@ -66,8 +70,10 @@ pub struct Status {
     pub game: String,
     pub last_clip: Option<String>,
     pub last_shot: Option<String>,
-    /// A key of the language files (or plain text) to show as the trouble now.
+    /// The trouble now, in the user's language.
     pub error: Option<String>,
+    /// Where it is put right: "capture", "quality", "folder" (choose another clips folder) or "".
+    pub error_fix: String,
     pub clips_folder: String,
     pub camera_on: bool,
     pub quiet_rows: Vec<String>,

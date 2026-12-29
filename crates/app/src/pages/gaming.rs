@@ -29,7 +29,7 @@ struct Installed { all: Vec<(Game, Guard)>, look: Task<Vec<(Game, Guard)>>, aske
 impl Installed {
     fn look(&mut self, ctx: &Ctx) {
         if std::mem::replace(&mut self.asked, true) { return; }
-        if ctx.demo { self.all = ["Hollow Knight: Silksong|Hollow Knight Silksong", "Elden Ring|eldenring", "Rocket League|RocketLeague", "Hades II|Hades2"].iter().map(|g| { let (name, exe) = g.split_once('|').unwrap_or((g, g)); let exe = PathBuf::from(format!(r"C:\Games\{name}\{exe}.exe")); (Game { name: name.into(), folder: exe.parent().map(Into::into).unwrap_or_default(), picture: None, exe }, match name { "Elden Ring" => Guard::AntiCheat, "Rocket League" => Guard::Online, _ => Guard::Free }) }).collect(); return; }
+        if ctx.demo() { self.all = ["Hollow Knight: Silksong|Hollow Knight Silksong", "Elden Ring|eldenring", "Rocket League|RocketLeague", "Hades II|Hades2"].iter().map(|g| { let (name, exe) = g.split_once('|').unwrap_or((g, g)); let exe = PathBuf::from(format!(r"C:\Games\{name}\{exe}.exe")); (Game { name: name.into(), folder: exe.parent().map(Into::into).unwrap_or_default(), picture: None, exe }, match name { "Elden Ring" => Guard::AntiCheat, "Rocket League" => Guard::Online, _ => Guard::Free }) }).collect(); return; }
         self.look = Task::run(&ctx.waker, || library::games().into_iter().map(|g| { let guard = filters::guard(&g.exe, Some(&g.folder)); (g, guard) }).collect());
     }
     fn frame(&mut self) { if let Some(g) = self.look.take() { self.all = g; } }
@@ -70,7 +70,7 @@ impl Page for GamingPage {
     fn opened(&mut self, ctx: &mut Ctx) {
         let colours = self.colours;
         *self = GamingPage { colours, ..Default::default() };
-        if ctx.demo { self.demo(ctx); return; }
+        if ctx.demo() { self.demo(ctx); return; }
         self.steam = steam::folder().is_some();
         if colours.is_none() { self.colours_look = Task::run(&ctx.waker, vibrance::supported); }
     }

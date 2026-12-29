@@ -51,7 +51,9 @@ fn main() {
     let has = |a: &str| args.iter().any(|x| x == a);
     kairos_win::start("engine");
     unsafe { let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2); }
-    let (settings, first_run) = Settings::load(&kairos_win::locale());
+    let (mut settings, mut first_run) = Settings::load(&kairos_win::locale());
+    // The setup's box.
+    for (arg, on) in [("--autostart-on", true), ("--autostart-off", false)] { if has(arg) && settings.general.start_with_windows != on { (settings.general.start_with_windows, first_run) = (on, true); } }
     text::set_language(&settings.general.language);
     if let Some(i) = args.iter().position(|a| a == "--self-test") { std::process::exit(selftest::run(settings, &args[i + 1..])); }
 
@@ -80,6 +82,7 @@ fn main() {
     };
     if has("--exit") || has("--restart") || has("--status") { return; }
     info!("Kairos {} started{}", kairos_core::info::VERSION, if has("--crashed") { " after a crash" } else { "" });
+    // Written when it is new or changed just now.
     if first_run { let _ = settings.save(); }
     guard(has("--crashed"));
     kairos_win::com(false);

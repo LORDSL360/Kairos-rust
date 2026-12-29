@@ -11,7 +11,8 @@ use std::path::{Path, PathBuf};
 pub struct Hide(Vec<(String, &'static str)>);
 impl Hide {
     pub fn new(mut words: Vec<(String, &'static str)>) -> Hide {
-        words.retain(|w| w.0.trim().chars().count() > 2);
+        // Two letters are a whole name in Chinese.
+        words.retain(|w| { let w = w.0.trim(); w.chars().count() > if w.is_ascii() { 2 } else { 1 } });
         words.sort_by_key(|w| std::cmp::Reverse(w.0.len()));
         words.dedup();
         Hide(words)
@@ -80,6 +81,8 @@ fn save_in(to: &Path, logs: &Path, now: &str, s: &Settings, status: Option<Statu
     let mut own = serde_json::to_value(s).unwrap_or_default();
     // Their ids name the devices, and an app's holds its window's title.
     if let Some(apps) = own["capture"]["apps"].as_array_mut() { for a in apps { if let Some(e) = a.as_str().map(|a| a.rsplit(':').next().unwrap_or("").to_string()) { *a = e.into(); } } }
+    // The tags of the user's posts carry their channel's name.
+    if let Some(share) = own["share"].as_object_mut() { share.remove("tags"); }
     hide.json(&mut own);
     zip.add("settings.json", serde_json::to_string_pretty(&own)?.as_bytes())?;
     let mut said = serde_json::json!({ "status": status, "caps": caps.map(|mut c| { c.windows.clear(); c }) });
@@ -132,6 +135,7 @@ mod tests {
     fn names_are_taken_out() {
         let h = Hide::new(vec![(r"C:\Users\Sam".into(), "%USERPROFILE%"), ("Sam".into(), "%USER%"), (r"C:\Users\Sam\Videos\Kairos".into(), "%CLIPS%"), ("Sam's AirPods".into(), "<device>"), ("PC".into(), "%PC%")]);
         assert_eq!(h.clean(r"saved c:\users\sam\videos\kairos\a.mp4, mic SAM's AirPods, sample, C:/Users/Sam/x, by Sam on PC"), r"saved %CLIPS%\a.mp4, mic <device>, sample, %USERPROFILE%/x, by %USER% on PC");
+        assert_eq!(Hide::new(vec![("王伟".into(), "%USER%")]).clean("by 王伟."), "by %USER%.");
         let mut v = serde_json::json!({ "a": [r"C:\Users\Sam\b"] });
         h.json(&mut v);
         assert_eq!(v["a"][0], r"%USERPROFILE%\b");

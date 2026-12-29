@@ -38,7 +38,7 @@ impl Trophies {
                 if Button::new(&t("trophies.try")).icon("play").enabled(left <= 0.0).show(ui).clicked { self.tried = Some(ui.time()); send(ctx, Request::TrophyTest); }
             });
             ui.divider();
-            ui.setting(&t("trophies.theme"), &t("trophies.themeTip"), |ui| if Button::new(&t("trophies.take")).icon("download-simple").busy(self.taking.busy()).show(ui).clicked && !ctx.demo { self.taking = Task::run(&ctx.waker, take); });
+            ui.setting(&t("trophies.theme"), &t("trophies.themeTip"), |ui| if Button::new(&t("trophies.take")).icon("download-simple").busy(self.taking.busy()).show(ui).clicked && !ctx.demo() { self.taking = Task::run(&ctx.waker, take); });
         });
         ui.notice(ToastKind::Info, &t("trophies.exclusive"));
         if changed { ctx.saved(); }

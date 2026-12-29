@@ -19,6 +19,7 @@ impl Page for CapturePage {
     fn opened(&mut self, ctx: &mut Ctx) { *self = Default::default(); send(ctx, Request::Caps); }
     fn show(&mut self, ui: &mut Ui, ctx: &mut Ctx) {
         page_body(ui, PageId::Capture, |ui| {
+            waits(ui, ctx);
             self.what(ui, ctx);
             camera(ui, ctx);
         });

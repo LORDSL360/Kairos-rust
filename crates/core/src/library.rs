@@ -157,8 +157,9 @@ impl Library {
     /// A clip renamed or moved: its star, its marks and its place among Kairos's own come along.
     pub fn renamed(&mut self, from: &Path, to: &Path) -> io::Result<()> {
         if let Some(l) = self.lengths.remove(&key(from)) { self.lengths.insert(key(to), l); self.changed = true; }
-        self.saved.rename(from, to)?;
+        // The star first: between the two it must never be a clip the size limit may take.
         self.kept.rename(from, to)?;
+        self.saved.rename(from, to)?;
         self.marks.rename(from, to)
     }
 }
@@ -228,10 +229,15 @@ fn clean_up_to(folder: &Path, limit: u64, cloud: bool, saved: &PathList, kept: &
     if gone > 0 && !cloud { let _ = saved.prune(); }
     gone
 }
+/// No program has the file open: a long export's time of change can be old while it is still being written.
+#[cfg(windows)]
+pub fn unused(path: &Path) -> bool { use std::os::windows::fs::OpenOptionsExt; std::fs::OpenOptions::new().read(true).share_mode(0).open(path).is_ok() }
+#[cfg(not(windows))]
+pub fn unused(_: &Path) -> bool { true }
 /// Removes the half-written clips a program that ended left, last written before `before`. How many went.
 pub fn clear_parts(folder: &Path, before: SystemTime) -> usize {
     let mut gone = 0;
-    walk(folder, 0, &mut |path, name, m| if names::is_part(name) && m.modified().is_ok_and(|t| t < before) && std::fs::remove_file(path).is_ok() { gone += 1; });
+    walk(folder, 0, &mut |path, name, m| if names::is_part(name) && m.modified().is_ok_and(|t| t < before) && unused(&path) && std::fs::remove_file(path).is_ok() { gone += 1; });
     gone
 }
 

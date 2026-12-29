@@ -19,6 +19,8 @@ use windows::core::PCWSTR;
 
 /// How long a deletion can be taken back.
 pub const UNDO_MS: u32 = 7000;
+/// A toast's button that takes a deletion back: this and the deletion's number (the shell hears it, wherever it was shown).
+pub const UNDO_CODE: u64 = 1 << 32;
 
 enum Job { Folder(PathBuf), Star(Vec<PathBuf>, bool), Rename(PathBuf, String), Delete(u64, Vec<PathBuf>), Keep(u64), Look, Quit }
 /// Something a page may want to say.
@@ -46,6 +48,8 @@ pub struct Clips {
     folder: PathBuf,
     /// Deleted by the user, still on the disk until the time to take it back is over.
     going: Vec<(u64, HashSet<PathBuf>)>,
+    /// What the recorder writes now: shown once it is whole.
+    writing: Option<PathBuf>,
     next: u64,
     trouble: Option<Trouble>,
     waker: Waker,
@@ -54,7 +58,7 @@ pub struct Clips {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 impl Clips {
-    pub fn new(waker: Waker, demo: bool) -> Clips { Clips { items: Default::default(), ready: demo, stamp: 0, folder: PathBuf::new(), going: vec![], next: 1, trouble: None, waker, demo, shared: None, thread: None } }
+    pub fn new(waker: Waker, demo: bool) -> Clips { Clips { items: Default::default(), ready: demo, stamp: 0, folder: PathBuf::new(), going: vec![], writing: None, next: 1, trouble: None, waker, demo, shared: None, thread: None } }
     #[cfg(debug_assertions)]
     pub fn pretend(&mut self, items: Vec<Item>) { self.items = Arc::new(items); self.stamp += 1; }
 
@@ -102,6 +106,13 @@ impl Clips {
     }
     pub fn undo(&mut self, n: u64) { self.going.retain(|g| g.0 != n); self.job(Job::Keep(n)); }
 
+    /// The file the recorder has under way.
+    pub fn writing(&mut self, file: Option<&str>) {
+        if self.writing.as_deref() == file.map(Path::new) { return; }
+        self.writing = file.map(PathBuf::from);
+        if let Some(f) = &self.writing && self.items.iter().any(|i| i.path == *f) { let f = f.clone(); self.change(|v| v.retain(|i| i.path != f)); }
+        self.look();
+    }
     pub fn frame(&mut self, ui: &Ui) {
         self.poll();
         if let Some(s) = &self.shared { s.hwnd.store(ui.window().hwnd, Relaxed); if s.asleep.swap(false, AcqRel) { s.job(Job::Look); } }
@@ -117,6 +128,7 @@ impl Clips {
             self.going.retain(|g| g.1.iter().any(|p| there.contains(p)));
             if self.going.iter().any(|g| !g.1.is_empty()) { let going = &self.going; Arc::make_mut(&mut items).retain(|i| !going.iter().any(|g| g.1.contains(&i.path))); }
         }
+        if let Some(f) = &self.writing && items.iter().any(|i| i.path == *f) { Arc::make_mut(&mut items).retain(|i| i.path != *f); }
         (self.items, self.ready) = (items, true);
         self.stamp += 1;
     }

@@ -379,7 +379,11 @@ impl Tree {
             }
         } else {
             if scroll { inner = inner.max(kids.iter().fold(0.0f32, |a, &k| a.max(self.nodes[k as usize].pref_h))); }
-            for k in kids {
+            // In a grid of several rows "tall" is as tall as its own row.
+            let cols = if matches!(kind, Kind::Grid(..)) { self.cols(i, (self.nodes[i as usize].rect.w - l.pad[0] - l.pad[2]).max(0.0)) } else { kids.len().max(1) };
+            let rows: Vec<f32> = if kids.len() > cols { kids.chunks(cols).map(|r| r.iter().fold(0.0f32, |a, &k| a.max(self.nodes[k as usize].pref_h))).collect() } else { vec![inner] };
+            for (n, k) in kids.into_iter().enumerate() {
+                let inner = rows[n / cols];
                 let c = &self.nodes[k as usize];
                 let stretch = c.lay.me.unwrap_or(align) == Align::Stretch && !matches!(kind, Kind::Wrap | Kind::Grid(..) | Kind::Free) && c.lay.aspect <= 0.0;
                 let h = match c.hlen(kind) { _ if kind == Kind::Free => c.fixed.h, Len::Px(p) => p, Len::Pct(p) => inner * p, Len::Grow(_) => inner, Len::Auto if stretch => inner, _ => c.pref_h };

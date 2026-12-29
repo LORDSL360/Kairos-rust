@@ -10,7 +10,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use windows::Win32::NetworkManagement::IpHelper::{GetAdaptersInfo, IP_ADAPTER_INFO, IP_ADDR_STRING};
@@ -18,7 +18,9 @@ use windows::Win32::NetworkManagement::IpHelper::{GetAdaptersInfo, IP_ADAPTER_IN
 /// How long a code works.
 pub const LIFE: Duration = Duration::from_secs(600);
 /// The most connections at once; a phone's player opens a few.
-const ROOM: usize = 8;
+const ROOM: usize = 16;
+/// Of one device's: another one on the network that only holds connections open leaves the phone its places.
+const EACH: usize = 8;
 const HEAD: usize = 8192;
 
 /// A file for the phone and the name it is saved under (without its extension).
@@ -67,7 +69,8 @@ struct Inner {
     /// Everything stops, downloads under way too: the card was closed.
     stop: Cancel,
     device: Mutex<Option<IpAddr>>,
-    room: AtomicUsize,
+    /// Who has a connection now, one entry each.
+    room: Mutex<Vec<IpAddr>>,
     step: Mutex<(Step, Option<Arc<dyn Fn() + Send + Sync>>)>,
 }
 fn held<T>(m: &Mutex<T>) -> MutexGuard<'_, T> { m.lock().unwrap_or_else(|e| e.into_inner()) }
@@ -88,7 +91,7 @@ impl PhoneServer {
         let inner = Arc::new(Inner {
             files: files.into_iter().map(|f| Served { size: AtomicU64::new(std::fs::metadata(&f.path).map(|m| m.len()).unwrap_or(0)), file: f, at: AtomicU64::new(0), saved: AtomicBool::new(false) }).collect(),
             title: title.into(), key: hash::hex(&hash::random::<16>()?), at: listener.local_addr().map_err(failed)?,
-            closed: AtomicBool::new(false), stop: Cancel::new(), device: Mutex::new(None), room: AtomicUsize::new(0), step: Mutex::new((Step::Waiting, None)),
+            closed: AtomicBool::new(false), stop: Cancel::new(), device: Mutex::new(None), room: Mutex::new(vec![]), step: Mutex::new((Step::Waiting, None)),
         });
         let thread = |name: &str, f: Box<dyn FnOnce() + Send>| std::thread::Builder::new().name(name.into()).spawn(f).map(|_| ());
         let (a, b) = (inner.clone(), inner.clone());
@@ -110,8 +113,18 @@ impl PhoneServer {
 impl Drop for PhoneServer { fn drop(&mut self) { self.0.stop.cancel(); self.0.close(); } }
 
 /// A place among the connections.
-struct Seat(Arc<Inner>);
-impl Drop for Seat { fn drop(&mut self) { self.0.room.fetch_sub(1, Ordering::AcqRel); } }
+struct Seat(Arc<Inner>, IpAddr);
+impl Seat {
+    /// None: no room for this one now, or it is not the device the code is for.
+    fn take(of: &Arc<Inner>, ip: IpAddr) -> Option<Seat> {
+        if held(&of.device).is_some_and(|d| d != ip) { return None; }
+        let mut room = held(&of.room);
+        if room.len() >= ROOM || room.iter().filter(|i| **i == ip).count() >= EACH { return None; }
+        room.push(ip);
+        Some(Seat(of.clone(), ip))
+    }
+}
+impl Drop for Seat { fn drop(&mut self) { let mut r = held(&self.0.room); if let Some(i) = r.iter().position(|i| *i == self.1) { r.swap_remove(i); } } }
 
 impl Inner {
     fn tell(&self, step: Step) {
@@ -136,8 +149,7 @@ impl Inner {
             let next = listener.accept();
             if self.closed.load(Ordering::Acquire) { return; }
             let Ok((stream, from)) = next else { if !self.stop.sleep(Duration::from_millis(100)) { return; } continue };
-            if self.room.fetch_add(1, Ordering::AcqRel) >= ROOM { self.room.fetch_sub(1, Ordering::AcqRel); continue; } // busy: a phone asks again
-            let seat = Seat(self.clone());
+            let Some(seat) = Seat::take(&self, from.ip()) else { continue }; // busy: a phone asks again
             let _ = std::thread::Builder::new().name("phone page".into()).stack_size(256 << 10).spawn(move || {
                 let _ = seat.0.serve(&stream, from.ip());
                 let _ = stream.shutdown(Shutdown::Write);
@@ -417,6 +429,23 @@ mod tests {
         assert_eq!(server.step(), Step::Waiting);
         assert!(raw(at, format!("GET /{key}/0.mp4 HTTP/1.1\r\nRange: bytes=9-\r\n\r\n").as_bytes()).starts_with("HTTP/1.1 416"));
         assert!(server.0.admits("127.0.0.1".parse().unwrap()) && !server.0.admits("192.168.1.31".parse().unwrap()), "only the first device");
+        std::fs::remove_dir_all(d).unwrap();
+    }
+    #[test]
+    fn one_that_only_holds_connections_open_leaves_room() {
+        let d = folder("room");
+        let f = d.join("a.mp4");
+        std::fs::write(&f, b"x").unwrap();
+        let server = local(&[&f], "t", LIFE);
+        let (bad, phone): (IpAddr, IpAddr) = ("192.168.1.66".parse().unwrap(), "192.168.1.20".parse().unwrap());
+        let held: Vec<Seat> = std::iter::from_fn(|| Seat::take(&server.0, bad)).take(100).collect();
+        assert_eq!(held.len(), EACH);
+        let seat = Seat::take(&server.0, phone).expect("room for the phone");
+        assert!(server.0.admits(phone) && Seat::take(&server.0, phone).is_some());
+        drop(held);
+        assert!(Seat::take(&server.0, bad).is_none(), "not the phone the code is for");
+        drop(seat);
+        assert!(super::held(&server.0.room).is_empty());
         std::fs::remove_dir_all(d).unwrap();
     }
     #[test]

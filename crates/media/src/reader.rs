@@ -3,6 +3,7 @@ use std::sync::Arc;
 use crate::mft::{self, Free};
 use crate::source::{self, Layout, Pictures};
 use crate::{Colour, Converter, Gpu, PoolTexture, TexturePool};
+use kairos_core::info;
 use kairos_core::packet::Ticks;
 use windows::Win32::Foundation::E_FAIL;
 use windows::Win32::Graphics::Direct3D11::*;
@@ -27,6 +28,8 @@ pub struct VideoInfo {
 pub struct ReadOptions {
     /// Pictures as SDR BGRA (tone mapped, turned upright) instead of the decoder's NV12/P010.
     pub bgra: bool,
+    /// HDR pictures as `bgra`, others as the decoder has them.
+    pub tone: bool,
     /// With `bgra`: scaled down to fit.
     pub fit: Option<(u32, u32)>,
 }
@@ -54,7 +57,7 @@ pub struct VideoReader {
     bgra: Option<Bgra>,
 }
 struct Bgra { from: (DXGI_FORMAT, u32, u32), size: (u32, u32), converter: Converter, pool: TexturePool }
-const KEPT: usize = 8;
+pub(crate) const KEPT: usize = 8;
 
 impl VideoReader {
     pub fn open(gpu: &Arc<Gpu>, path: &Path) -> Result<VideoReader> { VideoReader::open_with(gpu, path, &ReadOptions::default()) }
@@ -70,12 +73,16 @@ impl VideoReader {
             Ok(a)
         };
         let open = |card, views| Pictures::open(path, || attributes(card, views), (&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, Layout::Nv12));
+        // A decoder makes its textures (and shows what it cannot do) only at the first picture: read here, given out later.
+        let tried = |views| { let mut p = open(true, views)?; p.first()?; Ok::<_, windows::core::Error>(p) };
         // Not every driver's decoder textures can be seen by shaders (the converter copies those), and not every card decodes.
-        let pictures = open(true, true).or_else(|_| open(true, false)).or_else(|_| open(false, false))?;
+        let pictures = tried(true).or_else(|_| tried(false)).or_else(|e| { info!("a video is decoded by the CPU: {e}"); open(false, false) })?;
+        let mut options = options.clone();
+        options.bgra |= options.tone && pictures.hdr;
         let mut r = VideoReader {
             gpu: gpu.clone(),
             info: VideoInfo { width: 0, height: 0, rotation: pictures.rotation, fps: pictures.fps, duration: pictures.duration, hdr: pictures.hdr, format: DXGI_FORMAT_UNKNOWN },
-            pictures, options: options.clone(), upload: None, bgra: None,
+            pictures, options, upload: None, bgra: None,
         };
         r.look();
         Ok(r)

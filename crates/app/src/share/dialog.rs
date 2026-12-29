@@ -108,8 +108,8 @@ impl Hub {
     fn panel(&mut self, ui: &mut Ui, ctx: &mut Ctx, open: &mut bool, shut: &mut bool) {
         let Hub { share: Some(s), panel: p, .. } = self else { *shut = true; return };
         if p.away && ctx.front { p.away = false; s.look_again(&ctx.waker); }
-        if s.poll() { p.preview = s.ready().then(|| Preview::new(s, &ctx.waker, ctx.demo)); }
-        if p.preview.is_none() && s.ready() && !ctx.demo { p.preview = Some(Preview::new(s, &ctx.waker, false)); }
+        if s.poll() { p.preview = s.ready().then(|| Preview::new(s, &ctx.waker, ctx.demo())); }
+        if p.preview.is_none() && s.ready() && !ctx.demo() { p.preview = Some(Preview::new(s, &ctx.waker, false)); }
         p.poll(ui, &ctx.waker);
         if let Some(l) = p.phone.as_mut().and_then(Phone::link) { s.link = Some(l); }
         let was = (s.site, s.start, s.end);
@@ -166,7 +166,7 @@ fn start_side(ui: &mut Ui, ctx: &mut Ctx, s: &mut Share, p: &mut Panel, free: bo
         ui.space(14.0);
         return;
     };
-    if v.picture(ui, s, free, &ctx.waker, ctx.demo) {
+    if v.picture(ui, s, free, &ctx.waker, ctx.demo()) {
         // The file is let go of, so that it can be replaced by its edit.
         p.away = true;
         p.preview = None;
@@ -323,7 +323,7 @@ fn kept_link(ui: &mut Ui, ctx: &Ctx, s: &Share, p: &mut Panel) {
 fn now() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) }
 
 fn send_to_phone(ctx: &Ctx, s: &Share, p: &mut Panel) {
-    if ctx.demo { return; }
+    if ctx.demo() { return; }
     if let Some(v) = &mut p.preview { v.pause(); }
     // Whole and playable: the file itself.
     let part = if s.picture || s.is_the_copy(0) { None } else { s.copy(0, To::Phone) };
@@ -375,7 +375,7 @@ fn copy_tile(ui: &mut Ui, ctx: &mut Ctx, s: &mut Share, p: &mut Panel) {
 /// The cut on the clipboard at the size chosen; one too long for it waits for a shorter cut.
 fn copy(ctx: &Ctx, s: &Share, p: &mut Panel) {
     let mb = s.prefs.copy_mb;
-    if ctx.demo || p.copy.is_some() || s.too_long(mb).is_some() { return; }
+    if ctx.demo() || p.copy.is_some() || s.too_long(mb).is_some() { return; }
     if s.is_the_copy(mb) { let f = s.path.clone(); p.put(&ctx.waker, What::Clip, move || files::copy_files(&[f])); return; }
     let Some(m) = s.copy(mb, To::Shared { clips: clips(ctx), mb }) else { return };
     make(ctx, p, What::Clip, prepare::make(m), cut_of(s, mb));
@@ -405,7 +405,7 @@ fn gif_tile(ui: &mut Ui, ctx: &Ctx, s: &Share, p: &mut Panel) {
     }));
     ui.name(r.id, "GIF", Role::Button);
     ui.tip(&r, tf("share.gifTip", &[&(GIF_SECONDS as u32).to_string()]));
-    if !r.clicked || ctx.demo { return; }
+    if !r.clicked || ctx.demo() { return; }
     if k.is_some() { if let Some((_, j, _)) = &p.copy { j.cancel(); } return; }
     make(ctx, p, What::Gif, prepare::gif(&s.path, s.start, s.end, &clips(ctx)), cut_of(s, 0));
 }
@@ -480,7 +480,7 @@ fn caption(ui: &mut Ui, ctx: &Ctx, s: &mut Share, p: &mut Panel) {
         if field.changed { s.edited(); }
         if smiley.clicked { p.emoji.open = !p.emoji.open; }
         if let Some(e) = p.emoji.show(ui, &smiley) {
-            if p.written && !ctx.demo { ui.focus(field.id); emoji::type_into(ui.window(), e); } else { s.caption.push_str(e); }
+            if p.written && !ctx.demo() { ui.focus(field.id); emoji::type_into(ui.window(), e); } else { s.caption.push_str(e); }
             s.edited();
         }
         let done = p.is(What::Words);
@@ -534,7 +534,7 @@ fn choosing(ui: &mut Ui, ctx: &mut Ctx, s: &mut Share, p: &mut Panel) {
         if !words.is_empty() { ui.text(Text::new(words).size(12.0).muted().lines(2)); }
     });
     let words = s.go_label();
-    if Button::new(&words).icon("share-fat").primary().large().enabled(s.can_go()).show(ui).clicked && !ctx.demo {
+    if Button::new(&words).icon("share-fat").primary().large().enabled(s.can_go()).show(ui).clicked && !ctx.demo() {
         if let Some(v) = &mut p.preview { v.pause(); }
         s.go(&ctx.waker);
         remember(s, ctx);

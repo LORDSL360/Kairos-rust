@@ -32,7 +32,7 @@ impl Overlay for Welcome {
                     ui.setting_icon("chats-circle", &t("general.language"), "", |ui| if Dropdown::new(&mut ctx.settings.general.language, &langs).width(200.0).show(ui).changed { ctx.saved(); });
                     ui.divider();
                     let folder = ctx.settings.output.folder.clone();
-                    ui.setting_icon("folder", &t("saving.folder"), &ltr(&folder), |ui| if Button::new(&t("saving.browse")).show(ui).clicked && !ctx.demo { self.picking = pick(ui, Pick::Folder, Some(ctx.settings.clips())); });
+                    ui.setting_icon("folder", &t("saving.folder"), &ltr(&folder), |ui| if Button::new(&t("saving.browse")).show(ui).clicked && !ctx.demo() { self.picking = pick(ui, Pick::Folder, Some(ctx.settings.clips())); });
                     ui.divider();
                     let mut only = ctx.settings.general.only_when_gaming;
                     if ui.setting_icon("game-controller", &t("general.onlyGames"), &t("welcome.onlyGamesTip"), |ui| ui.toggle(&mut only)).changed { ctx.settings.general.only_when_gaming = only; ctx.saved(); }
@@ -55,7 +55,7 @@ impl Overlay for Welcome {
             }));
             ui.row(lay().h(44.0).float(Align::Stretch, Align::Start).justify(Justify::End).drag_window(), |ui| ui.caption_buttons());
         });
-        if !on && !ctx.demo {
+        if !on && !ctx.demo() {
             // Asked once on this PC, whatever becomes of the settings.
             let f = kairos_core::paths::local().join("welcomed");
             if let Err(e) = std::fs::create_dir_all(kairos_core::paths::local()).and_then(|_| std::fs::write(f, "")) { kairos_core::warn!("welcome: {e}"); }

@@ -1,7 +1,6 @@
 //! The editor's window: what the program that shows it gives and gets.
 //! `state` is the edit and every command; the other parts draw it and call those.
 pub mod captions;
-mod cursor;
 mod dialog;
 #[cfg(debug_assertions)]
 pub mod demo;

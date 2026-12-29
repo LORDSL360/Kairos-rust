@@ -60,6 +60,8 @@ pub fn desktop_folder() -> Option<PathBuf> { known(&FOLDERID_Desktop) }
 
 /// Common start of both programs: the log, the real Videos folder. Call once, first.
 pub fn start(name: &str) {
+    // No library is looked for in the folder the program was started in (a clip's, a download's).
+    unsafe { let _ = windows::Win32::System::LibraryLoader::SetDllDirectoryW(w!("")); }
     kairos_core::log::init(name);
     if let Some(v) = videos_folder() { let _ = kairos_core::settings::KNOWN_VIDEOS.set(v); }
 }
@@ -68,13 +70,17 @@ pub fn start(name: &str) {
 pub struct OnlyOne(HANDLE);
 impl OnlyOne {
     pub fn take(name: &str) -> Option<OnlyOne> {
-        let name = match std::env::var("KAIROS_PIPE") { Ok(p) if !p.is_empty() => format!("{name}.{p}"), _ => name.into() };
         unsafe {
-            let h = CreateMutexW(None, true, PCWSTR(wide(&name).as_ptr())).ok()?;
+            let h = CreateMutexW(None, true, PCWSTR(wide(lock_name(name)).as_ptr())).ok()?;
             if GetLastError() == ERROR_ALREADY_EXISTS { let _ = CloseHandle(h); None } else { Some(OnlyOne(h)) }
         }
     }
 }
+/// Whether a process holds the lock `OnlyOne::take(name)` gives, without taking it.
+pub fn is_held(name: &str) -> bool {
+    unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, PCWSTR(wide(lock_name(name)).as_ptr())) }.map(|h| unsafe { let _ = CloseHandle(h); }).is_ok()
+}
+fn lock_name(name: &str) -> String { match std::env::var("KAIROS_PIPE") { Ok(p) if !p.is_empty() => format!("{name}.{p}"), _ => name.into() } }
 impl Drop for OnlyOne { fn drop(&mut self) { unsafe { let _ = ReleaseMutex(self.0); let _ = CloseHandle(self.0); } } }
 
 /// Opens a file, folder or address as a double click would.
@@ -85,11 +91,11 @@ pub fn open(target: impl AsRef<std::ffi::OsStr>) {
 pub fn spawn_beside(exe: &str, args: &[&str]) -> std::io::Result<std::process::Child> {
     std::process::Command::new(kairos_core::paths::program().join(exe)).args(args).spawn()
 }
-/// Moves files to the recycle bin; true when all went.
+/// Moves files to the recycle bin; true when all went. Windows asks first where it could only delete for good.
 pub fn recycle(files: &[PathBuf]) -> bool {
     let mut from: Vec<u16> = vec![];
     for f in files { from.extend(wide(f)); }
     from.push(0);
-    let mut op = SHFILEOPSTRUCTW { wFunc: FO_DELETE, pFrom: PCWSTR(from.as_ptr()), fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT).0 as u16, ..Default::default() };
+    let mut op = SHFILEOPSTRUCTW { wFunc: FO_DELETE, pFrom: PCWSTR(from.as_ptr()), fFlags: (FOF_ALLOWUNDO | FOF_WANTNUKEWARNING | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT).0 as u16, ..Default::default() };
     unsafe { SHFileOperationW(&mut op) == 0 && !op.fAnyOperationsAborted.as_bool() }
 }

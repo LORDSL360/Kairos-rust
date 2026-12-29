@@ -26,7 +26,7 @@
   "toast.recordResumed": "Запись продолжена",
   "toast.recordSaved": "Запись сохранена",
   "toast.notSaved": "Клип не сохранён",
-  "toast.notSaved.off": "Мгновенный повтор выключен: включите его в разделе «Захват»",
+  "toast.notSaved.off": "Мгновенный повтор выключен: включите его в разделе «Качество»",
   "toast.notSaved.paused": "Повтор приостановлен: возобновите его через значок Kairos у часов",
   "toast.notSaved.waiting": "Ожидание игры: мгновенный повтор включится, когда вы начнёте играть",
   "toast.notSaved.starting": "Мгновенный повтор запускается, попробуйте через секунду",
@@ -75,7 +75,7 @@
   "status.record": "Начать запись",
   "status.stopRecord": "Стоп",
   "status.off": "Мгновенный повтор выключен",
-  "status.offHint": "Включите его в разделе «Захват»",
+  "status.offHint": "Включите его в разделе «Качество»",
   "status.recordIdle": "Запись",
   "status.replayOff": "Выкл.",
   "status.openFolder": "Открыть папку",
@@ -1434,5 +1434,7 @@
   "editor.text.hint": "Введите текст…",
   "editor.text.new": "Добавить текст",
   "editor.words.tip": "Каждое слово загорается, когда звучит",
-  "editor.zoom.draw": "Обвести область на картинке"
+  "editor.zoom.draw": "Обвести область на картинке",
+  "viewer.needsCodec": "Чтобы воспроизводить клипы {0}, Windows нужно расширение из Microsoft Store",
+  "viewer.getCodec": "Открыть магазин"
 }

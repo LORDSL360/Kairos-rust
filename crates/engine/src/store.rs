@@ -74,6 +74,19 @@ pub fn places(chosen: Option<&str>, clips: &Path) -> Vec<(PathBuf, bool)> {
     v.push((own, true));
     v
 }
+/// Removes replay files a power cut left (Windows deletes them with the process that made them, however it ends). One in use stays.
+pub fn sweep(chosen: Option<&str>, clips: &Path) {
+    for (folder, own) in places(chosen, clips) { sweep_in(&folder, own); }
+}
+fn sweep_in(folder: &Path, own: bool) {
+    let mut gone = 0;
+    for f in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        // "replay-1234.ring" and its like only.
+        let ours = f.file_name().to_str().and_then(|n| n.strip_suffix(".ring")?.rsplit_once('-')).is_some_and(|(_, pid)| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()));
+        if ours && kairos_core::library::unused(&f.path()) && std::fs::remove_file(f.path()).is_ok() { gone += 1; }
+    }
+    if gone > 0 { kairos_core::info!("replay: {gone} left files removed in {}", folder.display()); if own { let _ = std::fs::remove_dir(folder); } }
+}
 /// Opens the file at the first place with room for `bytes` (less, down to 256 MB, where the drive has less) and a
 /// gigabyte beside it.
 pub fn open(name: &str, chosen: Option<&str>, clips: &Path, bytes: u64) -> Option<WinStore> {
@@ -100,7 +113,7 @@ mod tests {
     #[test]
     fn blocks_come_back_and_the_file_goes() {
         let dir = std::env::temp_dir().join(format!("kairos-store-{}", std::process::id()));
-        let path = dir.join("a.ring");
+        let path = dir.join("replay-1.ring");
         let mut s = WinStore::new(&path, 4 * BLOCK as u64, true).unwrap();
         let mut b: Box<Page> = unsafe { Box::new_zeroed().assume_init() };
         b.0.fill(7);
@@ -110,6 +123,11 @@ mod tests {
         s.read(3 * BLOCK as u64, &mut b.0).unwrap();
         assert!(b.0.iter().all(|&x| x == 7));
         assert!(path.exists());
+        for n in ["replay-12.ring", "mine.ring", "x-1.mp4"] { std::fs::write(dir.join(n), "x").unwrap(); }
+        std::fs::rename(dir.join("x-1.mp4"), dir.join("notes.txt")).unwrap();
+        sweep_in(&dir, true);
+        assert!(path.exists() && !dir.join("replay-12.ring").exists() && dir.join("mine.ring").exists() && dir.join("notes.txt").exists());
+        for n in ["mine.ring", "notes.txt"] { std::fs::remove_file(dir.join(n)).unwrap(); }
         drop(s);
         assert!(!path.exists() && !dir.exists());
     }

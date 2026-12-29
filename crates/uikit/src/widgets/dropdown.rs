@@ -30,8 +30,10 @@ impl<'a, T: PartialEq + Clone> Dropdown<'a, T> {
     pub fn show(self, ui: &mut Ui) -> Response { let id = ui.id(); let on = self.on; ui.enabled(on, |ui| self.draw(ui, id)) }
     fn draw(self, ui: &mut Ui, id: Id) -> Response {
         let sense = Sense::CLICK | Sense::FOCUS;
-        let mut r = ui.respond(id, sense);
         let mut s: State = ui.take(id);
+        // While the list is open these are its own: the focused box under it would only shut it.
+        let enter = s.open && !self.search && (ui.take_key(vk::RETURN, Mods::NONE) || ui.take_key(vk::SPACE, Mods::NONE));
+        let mut r = ui.respond(id, sense);
         let chosen = self.items.iter().position(|i| i.0 == *self.v);
         if r.focused && !s.open {
             let by = ui.take_key(vk::DOWN, Mods::NONE) as i32 - ui.take_key(vk::UP, Mods::NONE) as i32;
@@ -53,7 +55,7 @@ impl<'a, T: PartialEq + Clone> Dropdown<'a, T> {
         });
         if s.open {
             let mut open = true;
-            let pick = ui.popup(&r, &mut open, crate::PopupOptions { match_width: true, ..Default::default() }, |ui| list(ui, id, &self.items, chosen, &mut s, self.search)).flatten();
+            let pick = ui.popup(&r, &mut open, crate::PopupOptions { match_width: true, ..Default::default() }, |ui| list(ui, id, &self.items, chosen, &mut s, self.search, enter)).flatten();
             if let Some(i) = pick { if chosen != Some(i) { *self.v = self.items[i].0.clone(); r.changed = true; } open = false; }
             if s.open && !open && self.search { ui.focus(id); }
             s.open = open;
@@ -62,8 +64,7 @@ impl<'a, T: PartialEq + Clone> Dropdown<'a, T> {
         r
     }
 }
-fn list<T>(ui: &mut Ui, id: Id, items: &[(T, &str, &str)], chosen: Option<usize>, s: &mut State, search: bool) -> Option<usize> {
-    let mut enter = false;
+fn list<T>(ui: &mut Ui, id: Id, items: &[(T, &str, &str)], chosen: Option<usize>, s: &mut State, search: bool, mut enter: bool) -> Option<usize> {
     if search {
         let f = id.with("find");
         let r = crate::TextField::new(&mut s.find).search().hint(&t("picker.search")).show_id(ui, f);
@@ -80,7 +81,7 @@ fn list<T>(ui: &mut Ui, id: Id, items: &[(T, &str, &str)], chosen: Option<usize>
     let by = ui.take_key(vk::DOWN, Mods::NONE) as i32 - ui.take_key(vk::UP, Mods::NONE) as i32;
     if by != 0 && !shown.is_empty() { s.at = Some(s.at.map_or(0, |a| (a as i32 + by).rem_euclid(shown.len() as i32) as usize)); }
     let mut pick = None;
-    if enter || ui.take_key(vk::RETURN, Mods::NONE) || (!search && ui.take_key(vk::SPACE, Mods::NONE)) { pick = s.at.and_then(|a| shown.get(a).copied()); }
+    if enter || ui.take_key(vk::RETURN, Mods::NONE) { pick = s.at.and_then(|a| shown.get(a).copied()); }
     if shown.is_empty() { ui.row(lay().h(44.0).center(), |ui| { ui.text(Text::new(t("picker.noResults")).size(12.0).muted()); }); return None; }
     // Wide enough for the widest line, as only the ones in sight are written.
     let wide = shown.iter().take(400).max_by_key(|&&i| items[i].1.chars().count().max(items[i].2.chars().count())).map_or(0.0, |&i| ui.measure(items[i].1).x.max(ui.measure(Text::new(items[i].2).size(11.5)).x));

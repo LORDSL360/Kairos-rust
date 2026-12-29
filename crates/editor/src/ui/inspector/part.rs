@@ -59,7 +59,7 @@ pub fn speed(ui: &mut Ui, st: &mut EditorState) {
         let mut on = which.iter().any(|i| p.parts[*i].ramp);
         if switch(ui, &t("editor.part.ramp"), &t("editor.part.rampTip"), &mut on).changed { set(st, "ramp", &|k| k.ramp = on); st.settle(); }
     }
-    if p.parts.len() > 1 { curve(ui, st, which[0]); }
+    if p.parts.len() > 1 && !whole { curve(ui, st, which[0]); }
     if p.sources.iter().any(|s| !s.tracks.is_empty()) { hint(ui, &t("editor.speed.pitchKept")); }
 }
 /// How fast it plays, from a little of the part before to a little of the one after; the playhead moves on it.

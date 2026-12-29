@@ -107,6 +107,18 @@ pub fn known(codec: Codec, decoders: bool) -> Vec<String> {
     };
     all.iter().map(|a| text(a, &MFT_FRIENDLY_NAME_Attribute).unwrap_or_else(|| "nameless".into()) + &vendor(a).map(|v| format!(" ({v:04X})")).unwrap_or_default()).collect()
 }
+/// What Windows lacks to show a codec's pictures: HEVC and AV1 are extensions from its store, not on every PC.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Extension { pub codec: &'static str, /** Opens its page in the store. */ pub store: &'static str }
+/// None: Windows can read it.
+pub fn missing_extension(codec: Codec) -> Option<Extension> {
+    let e = match codec {
+        Codec::Hevc => Extension { codec: "HEVC", store: "ms-windows-store://pdp/?ProductId=9N4WGH0Z6VHQ" },
+        Codec::Av1 => Extension { codec: "AV1", store: "ms-windows-store://pdp/?ProductId=9MVZQVXJBQ9V" },
+        _ => return None,
+    };
+    known(codec, true).is_empty().then_some(e)
+}
 /// Takes over a list Media Foundation allocated.
 pub unsafe fn take_list(list: *mut Option<IMFActivate>, n: u32) -> Vec<IMFActivate> {
     if list.is_null() { return vec![]; }

@@ -166,7 +166,7 @@ pub fn part(target: &Path) -> PathBuf {
 /// "<clip>.mp4.<32 hex>.part": left by a program that ended while it wrote one.
 pub fn is_part(name: &str) -> bool {
     !name.starts_with('.') && name.strip_suffix(".part").and_then(|n| n.rsplit_once('.')).is_some_and(|(clip, id)| {
-        id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) && (clip.ends_with(".mp4") || clip.ends_with(".mp4.faststart"))
+        id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) && [".mp4", ".mp4.faststart", ".png"].iter().any(|e| clip.ends_with(e))
     })
 }
 

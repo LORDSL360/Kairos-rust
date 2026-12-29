@@ -1,11 +1,11 @@
 //! The picture: the player's newest frame, and on it what is chosen with its handles, the crop box and the zoom's area.
-use super::cursor::wish;
 use super::library::{self, Drag};
 use super::state::{EditorState, Mode, Place, Tool, View};
 use kairos_core::edit::{Corner, Frame, FrameKind, Id, Item, Matrix, Part, Point, Project, Prop, Rect as Share, What, cover, lim, resize, turned, zoom};
 use kairos_core::text::t;
 use kairos_uikit::{Align, Color, Cursor, Dropdown, Id as Name, Painter, Rect, Response, Sense, Text, Texture, Ui, Vec2, lay, rect, vec2};
-use std::sync::Arc;
+use crate::render::Target;
+use std::sync::{Arc, Weak};
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 
 const HANDLE: f32 = 10.0;
@@ -33,8 +33,9 @@ pub struct State {
     pan: Vec2,
     /// What platforms lay over a 9:16 clip is marked.
     pub safe: bool,
-    /// The player's textures opened on the window's device; which device that was.
-    opened: Vec<(usize, ID3D11Texture2D)>,
+    /// The player's textures opened on the window's device; which device that was. (A weak hold keeps another texture from
+    /// getting a gone one's address.)
+    opened: Vec<(Weak<Target>, ID3D11Texture2D)>,
     epoch: u64,
     /// Held while they are on the screen (and the one before, which the card may still be reading).
     held: [Option<crate::playback::Shown>; 2],
@@ -53,7 +54,7 @@ pub struct State {
 
 impl State {
     #[cfg(test)]
-    pub(super) fn shows(&self) -> bool { self.held[0].as_ref().is_some_and(|s| self.still.is_some() || self.opened.iter().any(|o| o.0 == Arc::as_ptr(&s.target) as usize)) }
+    pub(super) fn shows(&self) -> bool { self.held[0].as_ref().is_some_and(|s| self.still.is_some() || self.opened.iter().any(|o| o.0.as_ptr() == Arc::as_ptr(&s.target))) }
     /// Everything of the player's is let go of.
     pub fn let_go(&mut self) { self.held = [None, None]; self.opened.clear(); self.still = None; }
 }
@@ -111,7 +112,7 @@ pub fn show(ui: &mut Ui, st: &mut EditorState, bare: bool) {
         ui.canvas_id(id, lay().over(), sense, |q, r| {
             let round = if bare || v.zoom > 1. { 0. } else { 8. };
             let whole = Rect::of_size(q.size());
-            if let Some(s) = &v.held[0] && let Some((_, x)) = v.opened.iter().find(|o| o.0 == Arc::as_ptr(&s.target) as usize) {
+            if let Some(s) = &v.held[0] && let Some((_, x)) = v.opened.iter().find(|o| o.0.as_ptr() == Arc::as_ptr(&s.target)) {
                 q.video(&Texture { texture: x.clone(), slice: 0, serial: s.serial, hdr: false }, None, picture, round);
             } else if let Some(i) = &v.still { q.image(i, picture, round, 1.); } else { q.fill(picture, round, Color::BLACK); }
             if bare { return; }
@@ -165,17 +166,14 @@ fn newest(ui: &mut Ui, st: &mut EditorState, v: &mut State, shown: &Arc<Project>
     }
     if v.epoch != ui.device_epoch() { v.opened.clear(); v.copies = false; v.held = [None, None]; v.epoch = ui.device_epoch(); }
     let Some(s) = st.player.as_ref().and_then(|p| p.shown()) else { return };
-    let key = Arc::as_ptr(&s.target) as usize;
-    if v.held[0].as_ref().is_some_and(|h| h.serial == s.serial) { return; }
-    if !v.copies && !v.opened.iter().any(|o| o.0 == key) {
+    if v.held[0].as_ref().is_some_and(|h| h.serial == s.serial && Arc::ptr_eq(&h.target, &s.target)) { return; }
+    // What the player let go of is let go here, too.
+    v.opened.retain(|o| o.0.strong_count() > 0);
+    if !v.copies && !v.opened.iter().any(|o| o.0.as_ptr() == Arc::as_ptr(&s.target)) {
         let mut x: Option<ID3D11Texture2D> = None;
         let made = s.target.handle().and_then(|h| match ui.d3d() { Some(d) => unsafe { d.OpenSharedResource(h, &mut x) }, None => Ok(()) });
         match (made, x) {
-            (Ok(()), Some(x)) => {
-                // The player keeps four at most; what it let go of is let go here, too.
-                if v.opened.len() >= 6 { v.opened.remove(0); }
-                v.opened.push((key, x));
-            }
+            (Ok(()), Some(x)) => v.opened.push((Arc::downgrade(&s.target), x)),
             // The window is drawn by another graphics card than the player's: its pictures come through memory.
             (e, _) => { kairos_core::warn!("the preview's pictures are copied: {e:?}"); v.copies = true; }
         }
@@ -276,7 +274,7 @@ fn under(st: &EditorState, view: &View, at: Vec2) -> Option<Id> {
 fn hand(ui: &mut Ui, st: &mut EditorState, v: &mut State, r: &Response, view: &View) {
     if !matches!(st.tool, Tool::Select | Tool::Transitions | Tool::Crop | Tool::Zoom) || st.typing.is_some() && !r.pressed && !r.right_clicked { return; }
     let at = r.local();
-    if r.hovered && !r.down { wish(cursor(st, view, at)); }
+    if r.hovered && !r.down { ui.cursor(cursor(st, view, at)); }
     if r.right_clicked && let Some(id) = under(st, view, at) && !st.chosen.items.contains(&id) { st.choose(id, false); }
     if r.pressed {
         let (ctrl, shift) = (ui.mods().ctrl, ui.mods().shift);
@@ -311,7 +309,7 @@ fn hand(ui: &mut Ui, st: &mut EditorState, v: &mut State, r: &Response, view: &V
     (v.guides.0, v.guides.1) = (None, None);
     if r.dragged {
         drag(ui, st, v, &g, view, at);
-        wish(match g.hold { Hold::Move | Hold::Box | Hold::Pan => Cursor::SizeAll, Hold::Slide => Cursor::SizeX, Hold::BoxNew => Cursor::Cross, _ => cursor(st, view, g.at) });
+        ui.cursor(match g.hold { Hold::Move | Hold::Box | Hold::Pan => Cursor::SizeAll, Hold::Slide => Cursor::SizeX, Hold::BoxNew => Cursor::Cross, _ => cursor(st, view, g.at) });
     }
     if r.down { v.grab = Some(g); } else { st.settle(); (v.guides.0, v.guides.1) = (None, None); ui.repaint(); }
 }

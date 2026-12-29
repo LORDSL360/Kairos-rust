@@ -70,7 +70,7 @@ impl EngineLink {
     /// How the recorder is; None: it does not run (or did not answer yet: `known`).
     pub fn status(&self) -> Option<&Status> { self.status.as_ref() }
     pub fn known(&self) -> bool { self.known }
-    /// What this PC has, after `ask_caps`.
+    /// What this PC has, once `Request::Caps` was answered.
     pub fn caps(&self) -> Option<&Caps> { self.caps.as_ref() }
     pub fn levels(&self) -> &[(String, f32)] { &self.levels }
     pub fn load(&self) -> Option<Load> { self.load }
@@ -84,7 +84,6 @@ impl EngineLink {
     pub fn send(&self, r: Request) { self.job(Job::Ask(r)); }
     /// "save", "quick", "toggle", "record", "pauseRecord", "screenshot", "mark", "length1"..."length3".
     pub fn action(&self, id: &str) { self.send(Request::Action { id: id.into() }); }
-    pub fn ask_caps(&self) { self.send(Request::Caps); }
     pub fn save(&self, s: &Settings) { self.job(Job::Save(Box::new(s.clone()))); }
     /// A hotkey box listens: said in every frame meanwhile, so keys typed there run nothing.
     pub fn typing(&mut self, ui: &mut Ui) {
@@ -112,7 +111,7 @@ impl EngineLink {
     }
     pub fn poll(&mut self) {
         let i = std::mem::take(&mut *self.shared.inbox());
-        if let Some(s) = i.status { self.known = true; self.status = s.map(|b| *b); if self.status.is_none() { self.load = None; } }
+        if let Some(s) = i.status { self.known = true; self.status = s.map(|b| *b); if self.status.is_none() { self.load = None; self.levels.clear(); } }
         if let Some(c) = i.caps { self.caps = Some(*c); }
         if let Some(l) = i.levels { self.levels = l; }
         if let Some(l) = i.load { self.load = l; }

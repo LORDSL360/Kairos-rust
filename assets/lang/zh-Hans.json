@@ -26,7 +26,7 @@
   "toast.recordResumed": "录制已继续",
   "toast.recordSaved": "录制已保存",
   "toast.notSaved": "片段未保存",
-  "toast.notSaved.off": "即时回放已关闭：请在“捕获”中开启",
+  "toast.notSaved.off": "即时回放已关闭：请在“画质”中开启",
   "toast.notSaved.paused": "即时回放已暂停：请通过时钟旁的 Kairos 图标继续",
   "toast.notSaved.waiting": "正在等待游戏：开始游戏后即时回放会自动启动",
   "toast.notSaved.starting": "即时回放正在启动，请稍后再试",
@@ -75,7 +75,7 @@
   "status.record": "开始录制",
   "status.stopRecord": "停止",
   "status.off": "即时回放已关闭",
-  "status.offHint": "在“捕获”中开启",
+  "status.offHint": "在“画质”中开启",
   "status.recordIdle": "录制",
   "status.replayOff": "已关闭",
   "status.openFolder": "打开文件夹",
@@ -1413,5 +1413,7 @@
   "editor.text.hint": "输入文字…",
   "editor.text.new": "添加文字",
   "editor.words.tip": "每个词在说出时亮起",
-  "editor.zoom.draw": "在画面上框选区域"
+  "editor.zoom.draw": "在画面上框选区域",
+  "viewer.needsCodec": "Windows 需要从 Microsoft Store 安装扩展才能播放 {0} 片段",
+  "viewer.getCodec": "打开商店"
 }

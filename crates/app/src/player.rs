@@ -4,13 +4,15 @@ use crate::pages::status::reveal;
 use crate::playback::Playback;
 use crate::shell::{CAPTION, Ctx, Overlay, Task};
 use kairos_core::library::{Item, Kind};
-use kairos_core::packet::{SECOND, Ticks, TrackKind};
+use kairos_core::packet::{Codec, SECOND, Ticks, TrackKind};
 use kairos_core::text::{duration, ltr, t, tf};
 use kairos_core::{info, mp4, names};
+use kairos_media::{Extension, missing_extension};
 use kairos_uikit::*;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
+use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
 
 pub fn open(path: PathBuf) -> Box<dyn Overlay> { Box::new(Player::new(path)) }
 
@@ -24,6 +26,8 @@ impl Strip {
         let (s, path) = (shared.clone(), path.to_path_buf());
         let work = move || {
             kairos_win::com(true);
+            // The clip that plays comes first.
+            unsafe { let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL); }
             clips::media();
             let Ok(mut th) = kairos_media::Thumbnailer::open(&path, 240).inspect_err(|e| info!("strip: {e}")) else { return };
             let long = th.duration();
@@ -59,6 +63,9 @@ struct Player {
     strip: Option<Strip>,
     /// Names of the sound tracks, the full mix first.
     tracks: Vec<String>,
+    /// What its pictures are stored as, and what Windows lacks to show them (looked for once it could not).
+    codec: Option<Codec>,
+    missing: Option<Option<Extension>>,
     looping: bool,
     started: bool,
     /// It played when something took it away (a drag on the bar): goes on after.
@@ -82,7 +89,7 @@ fn speed_words(s: f64) -> String { ltr(&format!("{s}×")) }
 
 impl Player {
     fn new(path: PathBuf) -> Player {
-        Player { path, item: None, play: None, epoch: 0, strip: None, tracks: vec![], looping: false, started: false, resume: false, dragging: None, trim: None, trimming: Task::default(), shot: Task::default(), speed_open: false, sound_open: false, more_open: false,
+        Player { path, item: None, play: None, epoch: 0, strip: None, tracks: vec![], codec: None, missing: None, looping: false, started: false, resume: false, dragging: None, trim: None, trimming: Task::default(), shot: Task::default(), speed_open: false, sound_open: false, more_open: false,
             moved: 0.0, pointer: Vec2::ZERO, said: None }
     }
     fn start(&mut self, ui: &Ui, ctx: &mut Ctx) {
@@ -90,9 +97,10 @@ impl Player {
         ctx.clips.watch(&ctx.settings.clips());
         self.item = ctx.clips.get(&self.path).cloned().or_else(|| clips::item_of(&self.path));
         self.moved = ui.time();
-        if ctx.demo { return; }
-        self.tracks = std::fs::File::open(&self.path).ok().and_then(|f| mp4::Demuxer::open(std::io::BufReader::new(f)).ok())
-            .map(|d| d.tracks().iter().filter(|t| matches!(t.kind, TrackKind::Audio { .. })).map(|t| t.name.clone()).collect()).unwrap_or_default();
+        if ctx.demo() { return; }
+        let file = std::fs::File::open(&self.path).ok().and_then(|f| mp4::Demuxer::open(std::io::BufReader::new(f)).ok());
+        self.codec = file.as_ref().and_then(|d| Some(d.tracks()[d.video()?].codec));
+        self.tracks = file.map(|d| d.tracks().iter().filter(|t| matches!(t.kind, TrackKind::Audio { .. })).map(|t| t.name.clone()).collect()).unwrap_or_default();
         self.strip = Some(Strip::read(&self.path, ctx.waker.clone()));
         self.make(ui, ctx);
         if let Some(p) = &mut self.play { p.play(); }
@@ -142,7 +150,7 @@ impl Player {
         let none = Mods::NONE;
         let full = ui.window().fullscreen;
         if ui.shortcut(vk::ESCAPE, none) { if full { ui.command(Cmd::Fullscreen(false)); } else if self.trim.take().is_none() { return false; } }
-        if ui.shortcut(vk::SPACE, none) || ui.shortcut(b'K' as u16, none) { self.toggle(); let on = self.playing(); self.say(ui, String::new(), if on { "play" } else { "pause" }); }
+        if ui.shortcut(vk::SPACE, none) || ui.shortcut(b'K' as u16, none) { self.toggle(); let on = self.playing(); if self.play.as_ref().is_some_and(|p| !p.failed()) { self.say(ui, String::new(), if on { "play" } else { "pause" }); } }
         if ui.shortcut(b'F' as u16, none) { ui.command(Cmd::Fullscreen(!full)); }
         if ui.shortcut(b'M' as u16, none) { ctx.settings.share.preview_muted ^= true; ctx.saved(); self.volume_changed(ui, ctx); }
         let v = ctx.settings.share.preview_volume;
@@ -177,8 +185,8 @@ impl Player {
         // Closed first, so the file can go.
         self.play = None;
         self.strip = None;
-        ctx.clips.delete(vec![self.path.clone()]);
-        ui.toast(Toast::new(tf("clips.recycled", &[&kairos_core::text::count("count.items", 1)])));
+        let n = ctx.clips.delete(vec![self.path.clone()]);
+        ui.toast(Toast::new(tf("clips.recycled", &[&kairos_core::text::count("count.items", 1)])).action(t("editor.undo"), clips::UNDO_CODE + n));
         match next { Some(p) => { self.to(p, ui, ctx); true } None => false }
     }
     fn save_trim(&mut self, ctx: &Ctx) {
@@ -191,8 +199,8 @@ impl Player {
 
     fn picture(&mut self, ui: &mut Ui) {
         let (tex, next) = self.play.as_mut().map_or((None, None), |p| p.picture());
-        // A frame for each picture, and no more: a 60 fps clip does not draw a 240 Hz screen full.
-        if let Some(ms) = next { if ms <= 1.5 { ui.repaint(); } else { ui.repaint_after(ms.min(1000.0) as u32); } }
+        // A frame for each picture, and no more: a 60 fps clip does not draw a 240 Hz screen full. (A hair late: then it is surely due.)
+        if let Some(ms) = next { ui.repaint_in((ms + 0.3).min(1000.0) / 1000.0); }
         let info = self.play.as_ref().and_then(|p| p.info());
         let failed = self.play.as_ref().is_some_and(|p| p.failed());
         let still = if tex.is_none() && !failed { self.item.clone().map(|i| ui.thumb(("thumb", i.path.clone(), i.time, i.size), move || clips::thumb(&i)).0).flatten() } else { None };
@@ -215,9 +223,12 @@ impl Player {
         if r.double_clicked { let f = ui.window().fullscreen; ui.command(Cmd::Fullscreen(!f)); self.toggle(); } else if r.clicked { self.toggle(); }
         if failed {
             let path = self.path.clone();
+            let codec = self.codec;
+            let missing = *self.missing.get_or_insert_with(|| codec.and_then(missing_extension));
             ui.col(lay().fit().float(Align::Center, Align::Center).shift(0.0, 40.0).align(Align::Center).gap(14.0), |ui| {
-                ui.text(Text::new(t("viewer.cantPlay")).size(15.0).color(ink));
-                if ui.primary(&t("viewer.openOther")).clicked { kairos_win::open(&path); }
+                ui.text(Text::new(missing.map_or_else(|| t("viewer.cantPlay"), |m| tf("viewer.needsCodec", &[m.codec]))).size(15.0).color(ink));
+                if let Some(m) = missing { if ui.primary(&t("viewer.getCodec")).clicked { kairos_win::open(m.store); } }
+                else if ui.primary(&t("viewer.openOther")).clicked { kairos_win::open(&path); }
             });
         }
         if let Some((words, icon, at)) = &self.said {
@@ -447,7 +458,7 @@ impl Overlay for Player {
     fn show(&mut self, ui: &mut Ui, ctx: &mut Ctx) -> bool {
         if !self.started { self.start(ui, ctx); }
         // Another graphics device: the pictures are of the old one.
-        if !ctx.demo && self.epoch != ui.device_epoch() { let at = self.time(); self.play = None; self.make(ui, ctx); self.seek(at); }
+        if !ctx.demo() && self.epoch != ui.device_epoch() { let at = self.time(); self.play = None; self.make(ui, ctx); self.seek(at); }
         let failed = self.play.as_ref().is_some_and(|p| p.failed());
         if (failed || !ctx.front) && self.playing() { if let Some(p) = &mut self.play { p.pause(); } }
         if self.item.as_ref().is_none_or(|i| i.seconds.is_none()) && let Some(i) = ctx.clips.get(&self.path) { self.item = Some(i.clone()); }
