@@ -2,7 +2,7 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
-use crate::{AacEncoder, CHANNELS, EncoderConfig, Gpu, Picture, RATE, VideoEncoder};
+use crate::{AacEncoder, CHANNELS, EncoderConfig, Gpu, How, Picture, RATE, VideoEncoder};
 use kairos_core::mp4::{FileMeta, Muxer};
 use kairos_core::packet::{Packet, SECOND, Ticks};
 use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG};
@@ -43,7 +43,7 @@ impl FileExport {
     pub fn new(gpu: &Arc<Gpu>, path: &Path, config: &ExportConfig) -> Result<FileExport> {
         let output = Shared::default();
         let to = output.clone();
-        let video = VideoEncoder::start(gpu, &config.video, Box::new(move |p| lock(&to).write(&p)))?;
+        let video = VideoEncoder::start_with(gpu, &config.video, How { leisure: true, ..Default::default() }, Box::new(move |p| lock(&to).write(&p)))?;
         video.fill_every_hole();
         let mut tracks = vec![video.track()];
         let mut audio = vec![];

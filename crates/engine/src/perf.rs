@@ -63,8 +63,26 @@ pub fn hardware_scheduling(luid: LUID) -> bool {
     }
 }
 
-/// Gives Windows back the memory of the start or of a session that ended.
-pub fn trim() { unsafe { let _ = K32EmptyWorkingSet(GetCurrentProcess()); } }
+/// Gives Windows back the memory of the start or of a session that ended: the heaps' reserves, then every page nobody uses now.
+pub fn trim() {
+    use windows::Win32::System::Memory::{HeapOptimizeResources, HeapSetInformation};
+    use windows::Win32::System::SystemServices::{HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION, HEAP_OPTIMIZE_RESOURCES_INFORMATION};
+    unsafe {
+        let all = HEAP_OPTIMIZE_RESOURCES_INFORMATION { Version: HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION, Flags: 0 };
+        let _ = HeapSetInformation(None, HeapOptimizeResources, Some(&all as *const _ as _), size_of_val(&all));
+        let _ = K32EmptyWorkingSet(GetCurrentProcess());
+    }
+}
+/// `trim` for a thread that must not stand still meanwhile.
+pub fn trim_aside() {
+    let _ = std::thread::Builder::new().name("Trim".into()).stack_size(64 << 10).spawn(|| {
+        unsafe { let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST); }
+        let before = used();
+        trim();
+        let after = used();
+        info!("memory: {} MB private, {} MB of it in use, {} after giving back", after.private >> 20, before.working >> 20, after.working >> 20);
+    });
+}
 
 fn ticks(t: FILETIME) -> u64 { (t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64 }
 fn times(h: HANDLE) -> Option<(u64, u64)> {
@@ -75,11 +93,7 @@ fn times(h: HANDLE) -> Option<(u64, u64)> {
 }
 /// CPU time this process has used, all its threads, in 100 ns.
 pub fn cpu_used() -> u64 { times(unsafe { GetCurrentProcess() }).map_or(0, |t| t.1) }
-pub fn private_bytes() -> u64 {
-    let mut m = PROCESS_MEMORY_COUNTERS_EX { cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32, ..Default::default() };
-    unsafe { let _ = K32GetProcessMemoryInfo(GetCurrentProcess(), &mut m as *mut _ as _, m.cb); }
-    m.PrivateUsage as u64
-}
+pub use kairos_win::memory as used;
 /// When a process started, or None when it cannot be opened.
 pub fn started(pid: u32) -> Option<u64> {
     unsafe {

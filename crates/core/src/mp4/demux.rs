@@ -56,6 +56,8 @@ pub struct Demuxer<R: Read + Seek> {
     infos: Vec<TrackInfo>,
     duration: Ticks,
     meta: FileMeta,
+    /// Sound tracks in the file, of any format.
+    sounds: usize,
 }
 
 struct Head { kind: [u8; 4], body: u64, end: u64 }
@@ -134,7 +136,7 @@ impl<R: Read + Seek> Demuxer<R> {
             at = h.end;
         }
         let index = index.ok_or_else(|| bad("no index: not an MP4 file, or one never finished"))?;
-        let mut d = Demuxer { r, len, index, scale: 0, tracks: vec![], infos: vec![], duration: 0, meta: FileMeta::default() };
+        let mut d = Demuxer { r, len, index, scale: 0, tracks: vec![], infos: vec![], duration: 0, meta: FileMeta::default(), sounds: 0 };
         d.read_index();
         if d.scale == 0 { return Err(bad("an index without a clock")); }
         let mut room = MAX_SAMPLES;
@@ -159,6 +161,11 @@ impl<R: Read + Seek> Demuxer<R> {
     pub fn meta(&self) -> &FileMeta { &self.meta }
     /// The picture's track.
     pub fn video(&self) -> Option<usize> { self.infos.iter().position(|t| matches!(t.kind, TrackKind::Video { .. })) }
+    /// The sound tracks in the file's order, as indices of `tracks`; None when one of them is in a format not read here.
+    pub fn sounds(&self) -> Option<Vec<usize>> {
+        let all: Vec<usize> = (0..self.infos.len()).filter(|&i| matches!(self.infos[i].kind, TrackKind::Audio { .. })).collect();
+        (all.len() == self.sounds).then_some(all)
+    }
     /// A track's packets, in the order they are decoded.
     pub fn samples(&self, track: usize) -> &[Sample] {
         let t = &self.tracks[track];
@@ -220,6 +227,7 @@ impl<R: Read + Seek> Demuxer<R> {
             self.meta.created_unix = if date > EPOCH as u64 { (date as i64).saturating_sub(EPOCH).max(0) } else { 0 };
         }
         for (_, r) in boxes(&d, all.clone()).filter(|b| b.0 == *b"trak").take(256) {
+            self.sounds += find(&d, r.clone(), &[b"mdia", b"hdlr"]).is_some_and(|h| d.get(h.start + 8..h.start + 12) == Some(b"soun")) as usize;
             if let Some(t) = Track::read(&d, r) { self.tracks.push(t); }
         }
         usual(&d, &mut self.tracks);
@@ -556,7 +564,7 @@ pub(super) fn probe_in<R: Read + Seek>(r: &mut R) -> io::Result<Option<Probe>> {
     if let Some(h) = last {
         // The last fragment says when it starts and how long it is.
         let d = load(r, &h)?;
-        let mut one = Demuxer { r, len: u64::MAX, index: vec![], scale, tracks: clocks, infos: vec![], duration: 0, meta: FileMeta::default() };
+        let mut one = Demuxer { r, len: u64::MAX, index: vec![], scale, tracks: clocks, infos: vec![], duration: 0, meta: FileMeta::default(), sounds: 0 };
         let _ = one.read_piece(0, &d, &mut { MAX_FREE_SAMPLES });
         for t in &one.tracks { if !t.parts.is_empty() { seconds = seconds.max((t.next - t.skip) as f64 / t.scale as f64); } }
     }

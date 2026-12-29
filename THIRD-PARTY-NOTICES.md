@@ -85,6 +85,12 @@ stb (MIT or public domain), glad (MIT), utfcpp (Boost), SPIRV-Headers (MIT), Vul
 ship as `licenses/ReShade-LICENSES.txt`. Kairos is not made or endorsed by ReShade's author. The effect file
 `filters\Kairos.fx` is Kairos's own.
 
+The interface to NVIDIA's encoder (`crates/media/src/nvenc/api.rs`, compiled into `Kairos.exe` and `KairosStudio.exe`) is the part Kairos uses of
+**nvEncodeAPI.h** from the NVIDIA Video Codec SDK 12.1, MIT License, Copyright (c) 2010-2023 NVIDIA Corporation, taken from the
+bindings in **nvidia-video-codec-sdk** 0.4.0, MIT License, Copyright 2023 Viliam Vadocz,
+<https://github.com/ViliamVadocz/nvidia-video-codec-sdk>, cut down and written without bindgen's helpers. The encoder itself
+(`nvEncodeAPI64.dll`) is part of NVIDIA's driver and not shipped. The license texts ship as `licenses/NVENC-MIT.txt`.
+
 ## Wordmark fonts (in the name images only)
 
 The name in the sidebar (`assets/brand/wordmark-en.png`, `wordmark-ar.png`) is drawn from

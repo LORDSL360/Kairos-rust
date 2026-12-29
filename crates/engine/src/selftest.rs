@@ -39,10 +39,10 @@ impl Report {
 }
 
 /// Name, the most seconds it may take beside the recording's own, what it is.
-const STEPS: [(&str, u64, &str); 11] = [
+const STEPS: [(&str, u64, &str); 12] = [
     ("system", 60, "this PC"), ("desktop", 180, "the screen and the sound with the chosen settings"), ("window", 90, "one window"), ("sound", 90, "one program's sound"), ("hdr", 150, "HDR"),
     ("rates", 300, "every codec at the screen's size and higher rates"),
-    ("colours", 90, "codecs and colours"), ("h264", 400, "the H.264 encoder"), ("hevc", 400, "the HEVC encoder"), ("av1", 400, "the AV1 encoder"), ("cpu", 300, "the CPU's encoder"),
+    ("colours", 90, "codecs and colours"), ("memory", 90, "what each part takes of the memory"), ("h264", 400, "the H.264 encoder"), ("hevc", 400, "the HEVC encoder"), ("av1", 400, "the AV1 encoder"), ("cpu", 300, "the CPU's encoder"),
 ];
 
 /// 0: everything passed.
@@ -62,7 +62,7 @@ pub fn run(settings: Settings, args: &[String]) -> i32 {
     let _job = end_together();
     let born = kairos_core::log::stamp(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64));
     put(&format!("Kairos {} self-test, {born} (UTC), {seconds} s, in {}", kairos_core::info::VERSION, folder.display()));
-    let steps: Vec<_> = STEPS.into_iter().filter(|s| only.as_ref().is_none_or(|o| o.contains(&s.0)) && !(args.iter().any(|a| a == "--no-codecs") && ["colours", "h264", "hevc", "av1", "cpu"].contains(&s.0))).collect();
+    let steps: Vec<_> = STEPS.into_iter().filter(|s| only.as_ref().is_none_or(|o| o.contains(&s.0)) && !(args.iter().any(|a| a == "--no-codecs") && ["colours", "memory", "h264", "hevc", "av1", "cpu"].contains(&s.0))).collect();
     let mut read = 0;
     let mut times = vec![];
     for (i, (name, most, what)) in steps.iter().enumerate() {
@@ -208,21 +208,30 @@ fn cores() -> usize { std::thread::available_parallelism().map_or(1, |n| n.get()
 fn memory() -> String {
     use windows::Win32::System::Memory::*;
     // What it is made of: large pieces are the drivers' and the ring's own, small ones heaps and stacks.
-    let (mut at, mut large, mut small, mut images) = (0usize, vec![], 0usize, 0usize);
+    let (mut at, mut large, mut small, mut images) = (0usize, vec![], 0usize, std::collections::BTreeMap::<usize, usize>::new());
     unsafe {
         let mut m = MEMORY_BASIC_INFORMATION::default();
         while VirtualQuery(Some(at as _), &mut m, size_of_val(&m)) != 0 {
             let here = m.Protect.0 & (PAGE_READWRITE.0 | PAGE_WRITECOPY.0 | PAGE_EXECUTE_READWRITE.0) != 0;
             if m.State == MEM_COMMIT && m.Type == MEM_PRIVATE { if m.RegionSize >= 1 << 20 { large.push(m.RegionSize); } else { small += m.RegionSize; } }
-            else if m.State == MEM_COMMIT && m.Type == MEM_IMAGE && here { images += m.RegionSize; }
+            else if m.State == MEM_COMMIT && m.Type == MEM_IMAGE && here { *images.entry(m.AllocationBase as usize).or_default() += m.RegionSize; }
             let Some(next) = (m.BaseAddress as usize).checked_add(m.RegionSize) else { break };
             at = next;
         }
     }
     large.sort_unstable_by(|a, b| b.cmp(a));
     let mb = |n: usize| n as f64 / 1_048_576.0;
-    format!("{:.1} MB private: {:.1} MB in {} pieces over 1 MB (the largest {}), {:.1} MB in small ones, {:.1} MB of programs' data", mb(perf::private_bytes() as usize), mb(large.iter().sum()), large.len(),
-        large.iter().take(8).map(|n| format!("{:.1}", mb(*n))).collect::<Vec<_>>().join(" "), mb(small), mb(images))
+    let mut own: Vec<(usize, usize)> = images.into_iter().map(|(at, n)| (n, at)).collect();
+    own.sort_unstable_by(|a, b| b.cmp(a));
+    let name = |at: usize| unsafe {
+        let mut name = [0u16; 260];
+        windows::Win32::System::ProcessStatus::K32GetModuleBaseNameW(GetCurrentProcess(), Some(HMODULE(at as _)), &mut name);
+        kairos_win::from_wide(&name)
+    };
+    let used = perf::used();
+    format!("{:.1} MB in use (the Task Manager's number), {:.1} MB private: {:.1} MB in {} pieces over 1 MB (the largest {}), {:.1} MB in small ones, {:.1} MB of programs' data ({})", mb(used.working as usize), mb(used.private as usize),
+        mb(large.iter().sum()), large.len(), large.iter().take(12).map(|n| format!("{:.1}", mb(*n))).collect::<Vec<_>>().join(" "), mb(small), mb(own.iter().map(|o| o.0).sum()),
+        own.iter().take(4).map(|&(n, at)| format!("{} {:.1}", name(at), mb(n))).collect::<Vec<_>>().join(", "))
 }
 /// The loaded libraries, the largest first.
 fn modules() -> String {
@@ -340,7 +349,7 @@ impl Session {
         let made = now() - begun;
         // The first picture out of the encoder.
         while p.newest() == 0 && now() - begun < 8 * SECOND { std::thread::sleep(Duration::from_millis(5)); }
-        r.line(format!("started in {} ms, first picture after {} ms: {} on {}{}", made / 10_000, (now() - begun) / 10_000, p.facts.encoder, p.facts.gpu, p.facts.notice.as_ref().map(|n| format!(" ({n})")).unwrap_or_default()));
+        r.line(format!("started in {} ms, first picture after {} ms: {} on {}, through {}{}", made / 10_000, (now() - begun) / 10_000, p.facts.encoder, p.facts.gpu, p.facts.detail, p.facts.notice.as_ref().map(|n| format!(" ({n})")).unwrap_or_default()));
         let s = Session { p, ended };
         s.alive()?;
         if s.p.newest() == 0 { return Err("no picture comes out of the encoder".into()); }
@@ -382,7 +391,7 @@ fn desktop(r: &mut Report, mut s: Settings, seconds: u32, folder: &Path) -> Resu
     let screen = screen_of(&s)?;
     let size = pipeline::size_of(&v, &s.camera, screen.size());
     let rate = pipeline::rate(&v, size);
-    r.line(format!("chosen: {} {}x{} at {} FPS, {}", Codec::from(v.codec).label(), size.0, size.1, v.fps, match rate { RateMode::Quality { cq, max_kbps } => format!("quality {cq} up to {max_kbps} kbps"), RateMode::Bitrate { kbps } => format!("{kbps} kbps") }));
+    r.line(format!("chosen: {} {}x{} at {} FPS, encoder speed {}, {}", Codec::from(v.codec).label(), size.0, size.1, v.fps, v.preset, match rate { RateMode::Quality { cq, max_kbps } => format!("quality {cq} up to {max_kbps} kbps"), RateMode::Bitrate { kbps } => format!("{kbps} kbps") }));
     r.check(size == quality::output_size(v.resolution, screen.size().0, screen.size().1) || s.camera.enabled, "the size is the chosen one");
     let stage = Stage::start(folder);
     if let Err(e) = &stage { r.check(false, e); }
@@ -442,7 +451,11 @@ fn desktop(r: &mut Report, mut s: Settings, seconds: u32, folder: &Path) -> Resu
     let begun = now();
     drop(x);
     perf::busy(false);
-    r.line(format!("ended in {} ms; memory after it: {}", (now() - begun) / 10_000, memory()));
+    let took = (now() - begun) / 10_000;
+    r.line(format!("ended in {took} ms; memory after it: {}", memory()));
+    // As the engine does once nothing records.
+    perf::trim();
+    r.line(format!("and what is in use once it is given back: {:.1} MB", perf::used().working as f64 / 1_048_576.0));
     let begun = now();
     let alone = shot::alone(&screen, None).map(|i| (i.width, i.height)).map_err(|e| e.to_string());
     r.check(alone.as_ref().is_ok_and(|a| *a == screen.size()), format!("a screenshot with nothing recording, in {} ms: {alone:?}", (now() - begun) / 10_000));
@@ -598,7 +611,9 @@ fn check(r: &mut Report, path: &Path, a: &Asked, seconds: f64, slack: f64) -> Re
 
     // The pictures shown; those before the start (a clip begins inside a group) are in the file but hidden.
     let shown: Vec<usize> = (0..d.samples(v).len()).filter(|&i| { let t = d.pts(v, i); t > -SECOND / 2000 && t < length - SECOND / 2000 }).collect();
-    let want = long * a.fps as f64;
+    // The picture's own length: the sound may go on for a few hundredths.
+    let own = d.range(v).1.min(length) as f64 / SECOND as f64;
+    let want = own * a.fps as f64;
     r.check((shown.len() as f64 - want).abs() <= 1.0, format!("{} pictures, {want:.1} at {} FPS", shown.len(), a.fps));
     let mut times: Vec<i64> = shown.iter().map(|&i| d.pts(v, i)).collect();
     times.sort_unstable();
@@ -607,7 +622,7 @@ fn check(r: &mut Report, path: &Path, a: &Asked, seconds: f64, slack: f64) -> Re
     r.check(uneven == 0, format!("constant frame rate ({uneven} uneven steps)"));
 
     let bytes: u64 = shown.iter().map(|&i| d.samples(v)[i].size as u64).sum();
-    let kbps = bytes as f64 * 8.0 / 1000.0 / long.max(0.001);
+    let kbps = bytes as f64 * 8.0 / 1000.0 / own.max(0.001);
     match a.rate {
         RateMode::Quality { cq, max_kbps } => r.check(kbps <= max_kbps as f64 * 1.1, format!("bitrate {kbps:.0} kbps, quality {cq} under its limit of {max_kbps}")),
         RateMode::Bitrate { kbps: want } => {

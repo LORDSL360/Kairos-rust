@@ -74,11 +74,16 @@ pub fn lengths(mut data: &[u8]) -> impl Iterator<Item = &[u8]> {
 /// The stream starts with a start code (and is no length-prefixed sample).
 pub fn is_annexb(d: &[u8]) -> bool { d.starts_with(&[0, 0, 1]) || d.starts_with(&[0, 0, 0, 1]) }
 
-fn units(codec: Codec, data: &[u8]) -> Vec<(u8, &[u8])> {
-    let kind = |n: &[u8]| match codec { Codec::Hevc => n[0] >> 1 & 63, _ => n[0] & 31 };
-    // A sample whose first unit is 256 to 511 bytes long starts like a start code: its lengths then lead to its very end.
+fn unit_kind(codec: Codec, unit: &[u8]) -> u8 { match codec { Codec::Hevc => unit[0] >> 1 & 63, _ => unit[0] & 31 } }
+/// `is_annexb`, and not a stored sample: one whose first unit is 256 to 511 bytes long starts like a start code, but its lengths
+/// lead to its very end.
+fn in_annexb(data: &[u8]) -> bool {
     let stored = || { let mut rest = data; while let Some((n, r)) = rest.split_first_chunk::<4>() { match r.get(u32::from_be_bytes(*n) as usize..) { Some(r) => rest = r, None => return false } } rest.is_empty() };
-    if is_annexb(data) && !stored() { annexb(data).map(|n| (kind(n), n)).collect() } else { lengths(data).map(|n| (kind(n), n)).collect() }
+    is_annexb(data) && !stored()
+}
+fn units(codec: Codec, data: &[u8]) -> Vec<(u8, &[u8])> {
+    let with_kind = |n| (unit_kind(codec, n), n);
+    if in_annexb(data) { annexb(data).map(with_kind).collect() } else { lengths(data).map(with_kind).collect() }
 }
 
 /// OBUs of an AV1 temporal unit: (type, the whole OBU, its payload).
@@ -110,22 +115,26 @@ pub fn obus(mut data: &[u8]) -> impl Iterator<Item = (u8, &[u8], &[u8])> {
 /// filler go; parameter sets stay (a decoder that starts here may want them).
 pub fn to_sample(codec: Codec, data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len() + 16);
+    to_sample_in(codec, data, &mut out);
+    out
+}
+/// `to_sample` behind what is in `out` already: a caller with a picture sixty times a second keeps one buffer for all.
+pub fn to_sample_in(codec: Codec, data: &[u8], out: &mut Vec<u8>) {
     match codec {
         Codec::Aac => out.extend_from_slice(data),
         Codec::Av1 => for (kind, whole, payload) in obus(data) {
             if matches!(kind, 2 | 15) { continue; }
             if whole[0] & 2 != 0 { out.extend_from_slice(whole); continue; }
-            sized_obu(&mut out, whole, payload);
+            sized_obu(out, whole, payload);
         },
-        Codec::H264 | Codec::Hevc => for (kind, unit) in units(codec, data) {
-            let idle = if codec == Codec::H264 { matches!(kind, 9 | 12) } else { matches!(kind, 35 | 38) };
-            if !idle {
+        Codec::H264 | Codec::Hevc => {
+            let mut put = |unit: &[u8]| if !if codec == Codec::H264 { matches!(unit_kind(codec, unit), 9 | 12) } else { matches!(unit_kind(codec, unit), 35 | 38) } {
                 out.extend_from_slice(&(unit.len() as u32).to_be_bytes());
                 out.extend_from_slice(unit);
-            }
-        },
+            };
+            if in_annexb(data) { annexb(data).for_each(&mut put); } else { lengths(data).for_each(&mut put); }
+        }
     }
-    out
 }
 fn sized_obu(out: &mut Vec<u8>, whole: &[u8], payload: &[u8]) {
     out.push(whole[0] | 2);

@@ -1,22 +1,51 @@
+use std::fs::File;
+use std::io::BufReader;
 use std::path::Path;
+use crate::aac::AacDecoder;
 use crate::mft::{self, Free};
 use crate::resample::{Resampler, SampleFormat};
 use crate::source::{self, Read};
-use kairos_core::packet::{SECOND, Ticks};
+use kairos_core::bits;
+use kairos_core::mp4::Demuxer;
+use kairos_core::packet::{Codec, SECOND, Ticks, TrackKind};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::core::Result;
 
 /// A file's sound as 48 kHz stereo f32.
 pub struct AudioReader {
-    reader: Free<IMFSourceReader>,
-    stream: u32,
+    from: From,
     duration: Ticks,
     resampler: Resampler,
+    place: Place,
+    ended: bool,
+}
+enum From {
+    /// An MP4 with AAC-LC, clips above all. Read here, for Windows's reader gives the tracks of a file in an order of its own.
+    Own { file: Demuxer<BufReader<File>>, track: usize, next: usize, decoder: AacDecoder },
+    Windows { reader: Free<IMFSourceReader>, stream: u32 },
+}
+struct Place {
     /// The time the next sample given is to have (after opening and seeks).
     want: Option<Ticks>,
     /// Frames (at 48 kHz) to drop to get there.
     skip: usize,
-    ended: bool,
+}
+impl Place {
+    fn take(&mut self, bytes: &[u8], time: Ticks, resample: &mut Resampler, out: &mut Vec<f32>) {
+        if let Some(want) = self.want.take() {
+            let frames = ((time - want) as i128 * crate::RATE as i128 / SECOND as i128) as i64;
+            // A track that starts later is silent until then (no longer than the file).
+            if frames > 0 { out.resize(out.len() + (frames as usize).min(crate::RATE as usize * 3600) * 2, 0.0); } else { self.skip = -frames as usize; }
+        }
+        let at = out.len();
+        resample.push(bytes, out);
+        self.drop_from(at, out);
+    }
+    fn drop_from(&mut self, at: usize, out: &mut Vec<f32>) {
+        let n = self.skip.min((out.len() - at) / 2);
+        out.drain(at..at + n * 2);
+        self.skip -= n;
+    }
 }
 /// Decoders need a run-up: the first frames after a jump are not whole.
 const RUN_UP: Ticks = SECOND / 10;
@@ -24,6 +53,7 @@ const RUN_UP: Ticks = SECOND / 10;
 impl AudioReader {
     /// `track`: the n-th sound track, from 0.
     pub fn open(path: &Path, track: usize) -> Result<AudioReader> {
+        if let Some(own) = Self::own(path, track) { return Ok(own); }
         let r = source::open(path, &mft::attributes(1)?)?;
         let stream = streams(&r).nth(track).ok_or(MF_E_INVALIDSTREAMNUMBER)?;
         unsafe {
@@ -36,47 +66,72 @@ impl AudioReader {
             };
             ask(&MFAudioFormat_Float).or_else(|_| ask(&MFAudioFormat_PCM))?;
         }
-        Ok(AudioReader { resampler: resampler(&r, stream)?, duration: source::duration(&r), reader: Free(r), stream, want: Some(0), skip: 0, ended: false })
+        Ok(AudioReader { resampler: resampler(&r, stream)?, duration: source::duration(&r), from: From::Windows { reader: Free(r), stream }, place: Place { want: Some(0), skip: 0 }, ended: false })
+    }
+    fn own(path: &Path, track: usize) -> Option<AudioReader> {
+        let file = Demuxer::open(BufReader::with_capacity(1 << 16, File::open(path).ok()?)).ok()?;
+        let track = *file.sounds()?.get(track)?;
+        let info = &file.tracks()[track];
+        let TrackKind::Audio { rate, channels } = info.kind else { return None };
+        // Plain AAC-LC only: more than these two bytes may say HE-AAC, whose rate is another.
+        if info.codec != Codec::Aac || info.config.len() != 2 || info.config[0] >> 3 != 2 || !(32_000..=48_000).contains(&rate) || !matches!(channels, 1 | 2)
+            || bits::aac_sequence(&info.config) != Some((rate, channels)) { return None; }
+        let decoder = AacDecoder::new(&info.config, rate, channels as u32).ok()?;
+        let resampler = Resampler::new(SampleFormat::I16, rate, channels);
+        Some(AudioReader { duration: file.duration(), from: From::Own { file, track, next: 0, decoder }, resampler, place: Place { want: Some(0), skip: 0 }, ended: false })
     }
     pub fn duration(&self) -> Ticks { self.duration }
     /// The next sample read is the one at `t`.
     pub fn seek(&mut self, t: Ticks) -> Result<()> {
         let t = t.max(0);
-        source::go_to(&self.reader, t - RUN_UP)?;
+        match &mut self.from {
+            From::Own { file, track, next, decoder } => { decoder.flush()?; *next = file.seek(*track, t - RUN_UP); }
+            From::Windows { reader, .. } => source::go_to(reader, t - RUN_UP)?,
+        }
         self.resampler.reset();
-        (self.want, self.skip, self.ended) = (Some(t), 0, false);
+        (self.place, self.ended) = (Place { want: Some(t), skip: 0 }, false);
         Ok(())
     }
     /// Adds the next piece to `out` (some 20 ms); false at the end.
     pub fn read(&mut self, out: &mut Vec<f32>) -> Result<bool> {
         let start = out.len();
+        let AudioReader { from, resampler: resample, place, ended, .. } = self;
         while out.len() == start {
-            if self.ended { return Ok(false); }
-            let mut changed = false;
-            let read = source::read(&self.reader, self.stream, &mut changed)?;
-            if changed { self.resampler.flush(out); self.resampler = resampler(&self.reader, self.stream)?; }
-            match read {
-                Read::Sample(sample, time) => {
-                    if let Some(want) = self.want.take() {
-                        let frames = ((time - want) as i128 * crate::RATE as i128 / SECOND as i128) as i64;
-                        // A track that starts later is silent until then (no longer than the file).
-                        if frames > 0 { out.resize(out.len() + (frames as usize).min(crate::RATE as usize * 3600) * 2, 0.0); } else { self.skip = -frames as usize; }
+            if *ended { return Ok(false); }
+            match from {
+                From::Own { file, track, next, decoder } => {
+                    if *next < file.samples(*track).len() {
+                        // A damaged frame is a gap of its own length; a file cut off ends there.
+                        match file.read(*track, *next) {
+                            Ok(p) => if let Err(e) = decoder.push(&p.data, p.pts, &mut |b, t| place.take(b, t, resample, out)) {
+                                if *next == 0 { return Err(e); }
+                                decoder.flush()?;
+                            },
+                            Err(_) => *ended = true,
+                        }
+                        *next += 1;
+                    } else {
+                        decoder.finish(&mut |b, t| place.take(b, t, resample, out))?;
+                        *ended = true;
                     }
-                    let from = out.len();
-                    let buffer = unsafe { sample.ConvertToContiguousBuffer()? };
-                    mft::with_bytes(&buffer, |b| self.resampler.push(b, out))?;
-                    self.drop_skipped(from, out);
                 }
-                Read::Nothing => {}
-                Read::End => { let from = out.len(); self.resampler.flush(out); self.drop_skipped(from, out); self.ended = true; }
+                From::Windows { reader, stream } => {
+                    let mut changed = false;
+                    let read = source::read(reader, *stream, &mut changed)?;
+                    if changed { resample.flush(out); *resample = resampler(reader, *stream)?; }
+                    match read {
+                        Read::Sample(sample, time) => {
+                            let buffer = unsafe { sample.ConvertToContiguousBuffer()? };
+                            mft::with_bytes(&buffer, |b| place.take(b, time, resample, out))?;
+                        }
+                        Read::Nothing => {}
+                        Read::End => *ended = true,
+                    }
+                }
             }
+            if *ended { let at = out.len(); resample.flush(out); place.drop_from(at, out); }
         }
         Ok(true)
-    }
-    fn drop_skipped(&mut self, from: usize, out: &mut Vec<f32>) {
-        let n = self.skip.min((out.len() - from) / 2);
-        out.drain(from..from + n * 2);
-        self.skip -= n;
     }
 }
 fn resampler(r: &IMFSourceReader, stream: u32) -> Result<Resampler> {
@@ -105,5 +160,27 @@ fn streams(r: &IMFSourceReader) -> impl Iterator<Item = u32> + '_ {
     }).filter(|s| s.1).map(|s| s.0)
 }
 pub fn track_count(path: &Path) -> usize {
+    let own = File::open(path).ok().and_then(|f| Demuxer::open(BufReader::new(f)).ok()).and_then(|d| d.sounds());
+    if let Some(all) = own { return all.len(); }
     mft::attributes(1).and_then(|a| source::open(path, &a)).map_or(0, |r| streams(&r).count())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// KAIROS_TEST_CLIP: a clip with several sound tracks, where Windows's decoder is.
+    #[test]
+    #[ignore = "needs Windows's AAC decoder and a clip"]
+    fn reads_every_track_of_a_clip() {
+        kairos_win::com(true);
+        crate::startup().unwrap();
+        let clip = std::path::PathBuf::from(std::env::var("KAIROS_TEST_CLIP").unwrap());
+        for t in 0..track_count(&clip) {
+            let mut r = AudioReader::open(&clip, t).unwrap();
+            let mut all = vec![];
+            while r.read(&mut all).unwrap() {}
+            let level = (all.iter().map(|v| (v * v) as f64).sum::<f64>() / all.len().max(1) as f64).sqrt();
+            println!("track {t}: own {}, {:.3} s of {:.3}, level {level:.4}", matches!(r.from, From::Own { .. }), all.len() as f64 / 96_000.0, r.duration() as f64 / SECOND as f64);
+        }
+    }
 }

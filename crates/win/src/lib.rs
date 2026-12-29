@@ -47,6 +47,20 @@ pub fn now() -> i64 {
     unsafe { let _ = QueryPerformanceCounter(&mut c); }
     (c as i128 * 10_000_000 / f as i128) as i64
 }
+/// This process's memory in bytes: all it asked for alone, and how much of that lies in RAM now (the Task Manager's number).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Memory { pub private: u64, pub working: u64 }
+pub fn memory() -> Memory {
+    use windows::Win32::System::ProcessStatus::*;
+    let mut m = PROCESS_MEMORY_COUNTERS_EX2 { cb: size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32, ..Default::default() };
+    unsafe {
+        if K32GetProcessMemoryInfo(GetCurrentProcess(), &mut m as *mut _ as _, m.cb).as_bool() && m.PrivateWorkingSetSize > 0 { return Memory { private: m.PrivateUsage as u64, working: m.PrivateWorkingSetSize as u64 }; }
+        // Before Windows 10 22H2: everything in RAM, shared libraries as well.
+        let mut m = PROCESS_MEMORY_COUNTERS_EX { cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32, ..Default::default() };
+        let _ = K32GetProcessMemoryInfo(GetCurrentProcess(), &mut m as *mut _ as _, m.cb);
+        Memory { private: m.PrivateUsage as u64, working: m.WorkingSetSize as u64 }
+    }
+}
 fn known(id: &GUID) -> Option<PathBuf> {
     unsafe {
         let p = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;

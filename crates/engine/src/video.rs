@@ -11,7 +11,7 @@ use crate::shot;
 use kairos_core::packet::{Packet, SECOND, Ticks, TrackInfo};
 use kairos_core::settings::{self, CameraLayout, CameraShape};
 use kairos_core::{info, warn};
-use kairos_media::{Colour, Converter, EncoderConfig, Gpu, PoolTexture, TexturePool, VideoEncoder};
+use kairos_media::{Colour, Converter, EncoderConfig, Gpu, How, PoolTexture, TexturePool, VideoEncoder};
 use kairos_win::now;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, mpsc};
@@ -32,6 +32,8 @@ pub struct Config {
     pub camera: settings::Camera,
     /// The same encoding asked for in different words, the best first; the first that starts is used.
     pub encoders: Vec<EncoderConfig>,
+    /// The chosen encoder speed: NVENC's p1 to p5.
+    pub preset: u8,
     /// The camera's own file, when it is asked for: its size comes with its first picture.
     pub camera_file: Option<EncoderConfig>,
 }
@@ -77,6 +79,8 @@ impl Drop for Shared { fn drop(&mut self) { unsafe { let _ = CloseHandle(self.wa
 #[derive(Clone, Debug)]
 pub struct Started {
     pub encoder: String,
+    /// Which way to it, and how it works.
+    pub detail: String,
     pub config: EncoderConfig,
 }
 
@@ -87,13 +91,14 @@ impl Video {
         let shared = Arc::new(Shared { wake: unsafe { CreateEventW(None, false, false, None)? }, cmds: Mutex::default(), stats: Stats::default() });
         let (tx, rx) = mpsc::channel();
         let s = shared.clone();
-        let thread = std::thread::Builder::new().name("Picture".into()).stack_size(512 << 10).spawn(move || {
+        // A whole stack: the driver sets its encoder up on this thread.
+        let thread = std::thread::Builder::new().name("Picture".into()).spawn(move || {
             kairos_win::com(true);
-            perf::video_thread();
             // Without it Windows refuses DuplicateOutput1.
             unsafe { windows::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2); }
             let done = match Stage::new(gpu, config, out, s) {
-                Ok((mut stage, started)) => { let _ = tx.send(Ok(started)); stage.run() }
+                // Ahead of the game only now: the start takes its time.
+                Ok((mut stage, started)) => { perf::video_thread(); let _ = tx.send(Ok(started)); stage.run() }
                 Err(e) => { let _ = tx.send(Err(e)); Ok(()) }
             };
             if let Err(e) = done { warn!("picture: ended: {e}"); ended(e); }
@@ -121,6 +126,8 @@ struct Shape { size: (u32, u32), part: Option<(i32, i32, i32, i32)>, format: DXG
 
 /// An encoder this far behind (100 ns) is not caught up with.
 const BEHIND: Ticks = 2 * SECOND;
+/// A session runs steadily after this long.
+const SETTLED: Ticks = 8 * SECOND;
 
 struct Stage {
     gpu: Arc<Gpu>, shared: Arc<Shared>, screen: Screen, window: Option<isize>, cursor: bool, colours: f32, look: settings::Camera,
@@ -145,8 +152,8 @@ impl Stage {
         let mut last = Error::from(E_FAIL);
         let mut found = None;
         for e in &c.encoders {
-            match Encoder::start(&gpu, e, &out, Which::Main) {
-                Ok(v) => { found = Some((Started { encoder: v.name(), config: e.clone() }, v)); break; }
+            match Encoder::start(&gpu, e, Some(c.preset), &out, Which::Main) {
+                Ok(v) => { found = Some((Started { encoder: v.name(), detail: v.detail(), config: e.clone() }, v)); break; }
                 Err(err) => { warn!("encoder: {:?}{} {}x{} did not start at speed {}: {err}", e.codec, if e.hdr { " HDR" } else { "" }, e.width, e.height, e.speed); last = err; }
             }
         }
@@ -171,6 +178,8 @@ impl Stage {
         // The clock starts with the first picture. `next`: the picture to send next; `from_key`: how many since a key one.
         let (mut start, mut next, mut from_key) = (now(), 0u64, 0u64);
         let (mut second, mut sent_then) = (start, 0u64);
+        // What the start needed and the work does not goes back to the game once.
+        let mut settled = Some(start + SETTLED);
         let interval = self.interval;
         let at = |start: Ticks, n: u64| start + (n as f64 * interval).round() as i64;
         loop {
@@ -219,13 +228,14 @@ impl Stage {
                 self.shared.stats.fps_milli.store(((sent - sent_then) as f64 * SECOND as f64 * 1000.0 / (due - second) as f64) as u32, Relaxed);
                 (second, sent_then) = (due, sent);
                 self.gpu.check()?;
+                if settled.is_some_and(|t| due >= t) { settled = None; perf::trim_aside(); }
                 self.shared.stats.camera_silent.store(self.camera.as_ref().is_some_and(Camera::silent), Relaxed);
             }
         }
     }
-    /// A picture that goes to the encoder once more while it still reads it goes as a copy: NVENC maps a texture once at a time.
+    /// A picture that goes to the encoder once more while it still reads it goes as a copy, where the encoder cannot take it twice.
     fn renew(&mut self) -> Result<()> {
-        if let Some(last) = &self.last && last.in_use() && let Some(to) = self.pool.get()? {
+        if !self.encoder.takes_again() && let Some(last) = &self.last && last.in_use() && let Some(to) = self.pool.get()? {
             unsafe { self.gpu.context.CopyResource(&*to, &**last); }
             self.last = Some(to);
         }
@@ -392,7 +402,7 @@ impl Stage {
         if self.camera_failed { return; }
         if self.camera_encoder.is_none() {
             let e = EncoderConfig { width: c.size.0, height: c.size.1, ..want.clone() };
-            match Encoder::start(&self.gpu, &e, &self.out, Which::Camera) {
+            match Encoder::start(&self.gpu, &e, None, &self.out, Which::Camera) {
                 Ok(v) => self.camera_encoder = Some((v, TexturePool::new(&self.gpu, c.size.0, c.size.1, DXGI_FORMAT_NV12, 12))),
                 Err(e) => { warn!("camera file: no encoder: {e}"); self.camera_failed = true; return; }
             }
@@ -435,12 +445,12 @@ enum Encoder {
 }
 impl Encoder {
     /// Nothing comes out before the first picture is given, so the way out is there in time.
-    fn start(gpu: &Arc<Gpu>, e: &EncoderConfig, out: &MakeOut, which: Which) -> Result<Encoder> {
+    fn start(gpu: &Arc<Gpu>, e: &EncoderConfig, preset: Option<u8>, out: &MakeOut, which: Which) -> Result<Encoder> {
         #[cfg(debug_assertions)]
         if crate::fake() { let c = e.clone(); return Ok(Encoder::Fake(crate::fake::Video::new(e, out(Box::new(move || crate::fake::Video::track(&c)), which)))); }
         let way: Arc<Mutex<Option<Out>>> = Arc::default();
         let w = way.clone();
-        let v = VideoEncoder::start(gpu, e, Box::new(move |p| if let Some(w) = w.lock().unwrap_or_else(|e| e.into_inner()).as_mut() { w(p) }))?;
+        let v = VideoEncoder::start_with(gpu, e, How { preset, ..Default::default() }, Box::new(move |p| if let Some(w) = w.lock().unwrap_or_else(|e| e.into_inner()).as_mut() { w(p) }))?;
         let track = v.track_handle();
         *way.lock().unwrap_or_else(|e| e.into_inner()) = Some(out(Box::new(move || track.get()), which));
         for n in v.notes() { info!("encoder: {n}"); }
@@ -472,6 +482,20 @@ impl Encoder {
             Encoder::Card(v) => v.name(),
             #[cfg(debug_assertions)]
             Encoder::Fake(_) => "Stand-in".into(),
+        }
+    }
+    fn detail(&self) -> String {
+        match self {
+            Encoder::Card(v) => v.detail(),
+            #[cfg(debug_assertions)]
+            Encoder::Fake(_) => String::new(),
+        }
+    }
+    fn takes_again(&self) -> bool {
+        match self {
+            Encoder::Card(v) => v.takes_again(),
+            #[cfg(debug_assertions)]
+            Encoder::Fake(_) => true,
         }
     }
 }

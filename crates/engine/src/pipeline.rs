@@ -37,7 +37,7 @@ pub struct Want {
 /// What the status page shows of it.
 #[derive(Clone, Debug, Default)]
 pub struct Facts {
-    pub encoder: String, pub gpu: String, pub size: (u32, u32), pub fps: u32, pub on_disk: bool,
+    pub encoder: String, /** Which way to it, and how it works. */ pub detail: String, pub gpu: String, pub size: (u32, u32), pub fps: u32, pub on_disk: bool,
     /// What did not go as chosen, in words.
     pub notice: Option<String>,
 }
@@ -69,14 +69,15 @@ pub fn rate(v: &VideoSettings, size: (u32, u32)) -> RateMode {
 }
 /// Seconds between key pictures: what a save starts at.
 const KEY_SECONDS: u32 = 1;
-/// What the encoder is asked for: exactly what was chosen. Only its speed gives way when it does not start so.
+/// The chosen encoder speed, 1 to 5.
+fn preset(v: &VideoSettings) -> u8 { v.preset.trim_start_matches(['p', 'P']).parse().unwrap_or(5u8).clamp(1, 5) }
+/// What the encoder is asked for: exactly what was chosen. Only its speed gives way when it does not start so. B pictures only where
+/// the card's own interface has them.
 fn encoders(v: &VideoSettings, size: (u32, u32), hdr: bool) -> Vec<EncoderConfig> {
-    let level: u32 = v.preset.trim_start_matches('p').parse().unwrap_or(5);
-    let speed = match level { 0..=2 => 0, 3 | 4 => 1, _ => 2 };
+    let speed = match preset(v) { 0..=2 => 0, 3 | 4 => 1, _ => 2 };
     (0..=speed).rev().map(|speed| EncoderConfig {
         codec: v.codec.into(), width: size.0, height: size.1, fps: (v.fps, 1), rate: rate(v, size),
-        gop_frames: KEY_SECONDS * v.fps, b_frames: 0, hdr,
- software: false, speed,
+        gop_frames: KEY_SECONDS * v.fps, b_frames: 2, hdr, software: false, speed,
     }).collect()
 }
 /// "2560×1440, 60 FPS".
@@ -111,7 +112,7 @@ impl Pipeline {
         let lost = Arc::new(Mutex::new(Some(hooks.lost)));
         let r = router.clone();
         let (video, started) = Video::start(gpu.clone(), video::Config {
-            screen: want.screen.clone(), window: want.window, cursor: s.capture.capture_cursor, colours: want.colours as f32, camera: s.camera.clone(), encoders: encoders(v, size, hdr),
+            screen: want.screen.clone(), window: want.window, cursor: s.capture.capture_cursor, colours: want.colours as f32, camera: s.camera.clone(), encoders: encoders(v, size, hdr), preset: preset(v),
             // The camera's file has the camera's own size and rate.
             camera_file: camera_file.then(|| EncoderConfig { codec: Codec::H264, fps: (v.fps.min(30), 1), rate: RateMode::Quality { cq: 21, max_kbps: 16_000 }, gop_frames: v.fps.min(30), speed: 0, ..Default::default() }),
         }, Box::new(move |track, which| r.video(track, which == Which::Camera)), Box::new(move |e: Error| {
@@ -123,8 +124,8 @@ impl Pipeline {
             text::tf("status.encoderCant", &[&name, &shape(size, v.fps)])
         })?;
         let e = &started.config;
-        let facts = Facts { encoder: format!("{} {}", started.encoder, e.codec.label()), gpu: gpu.name.clone(), size: (e.width, e.height), fps: e.fps.0, on_disk: false, notice: None };
-        info!("pipeline: {} on {}, {}x{} at {}{}, in {} ms", facts.encoder, facts.gpu, e.width, e.height, e.fps.0, if e.hdr { " HDR" } else { "" }, (now() - begun) / 10_000);
+        let facts = Facts { encoder: format!("{} {}", started.encoder, e.codec.label()), detail: started.detail.clone(), gpu: gpu.name.clone(), size: (e.width, e.height), fps: e.fps.0, on_disk: false, notice: None };
+        info!("pipeline: {} ({}) on {}, {}x{} at {}{}, in {} ms", facts.encoder, facts.detail, facts.gpu, e.width, e.height, e.fps.0, if e.hdr { " HDR" } else { "" }, (now() - begun) / 10_000);
         let audio = router.sound_track_list().len() as u32 * s.audio.bitrate_kbps;
         let mut p = Pipeline { video, sound, router, facts, seconds_kbps: e.rate.max_kbps() + audio, camera_file, disk_failed: false, sound_config, hdr: e.hdr, codec: e.codec, want: want.clone(), _gpu: gpu, _media: media };
         p.replay(want.replay);

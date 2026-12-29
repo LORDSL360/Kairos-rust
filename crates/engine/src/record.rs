@@ -75,9 +75,9 @@ fn run(s: &Shared, muxer: Muxer<File>, path: PathBuf, sound: bool) -> Done {
         let stuck = q.bytes > STUCK;
         q.bytes = 0;
         drop(q);
-        for p in &packets { let s = &mut seen[(p.track > 0) as usize]; *s = (*s).max(p.pts + p.duration); }
+        for p in &packets { let s = &mut seen[(p.track > 0) as usize]; *s = (*s).max(p.dts + p.duration); }
         if let Some(at) = pause { w.pause(at); }
-        let failed = packets.iter().try_for_each(|p| if stop.is_some_and(|t| p.pts >= t) { Ok(()) } else { w.packet(p) }).err();
+        let failed = packets.iter().try_for_each(|p| if stop.is_some_and(|t| w.after(p, t)) { Ok(()) } else { w.packet(p) }).err();
         if let Some(from) = resume { w.resume(from); }
         marks.extend(new_marks.iter().filter_map(|&m| w.place(m)));
         s.bytes.store(w.muxer.bytes(), Relaxed);
@@ -112,12 +112,18 @@ impl Writer {
         if self.offset == 0 { return self.muxer.write(p); }
         self.muxer.write(&Packet { pts: p.pts - self.offset, dts: p.dts - self.offset, ..p.clone() })
     }
+    /// Whether a packet belongs to what comes after `t`. Pictures are cut only where nothing before the cut needs one behind it: a
+    /// picture that B pictures from before `t` build on comes along with them, so the file may end a picture or two later.
+    fn after(&self, p: &Packet, t: Ticks) -> bool {
+        // Lengths are rounded: a picture's end is not always to the tick where the next one starts.
+        if p.track == 0 { p.pts >= self.end && (self.end + p.duration / 4 >= t || p.dts >= t) } else { p.pts >= t }
+    }
     fn packet(&mut self, p: &Packet) -> io::Result<()> {
+        if let State::Paused(at) | State::Resuming { at, .. } = self.state && !self.after(p, at) { return self.write(p); }
         match &mut self.state {
             State::Run => self.write(p),
-            State::Paused(at) => if p.pts < *at { self.write(p) } else { Ok(()) },
-            State::Resuming { at, from, held } => {
-                if p.pts < *at { return self.write(p); }
+            State::Paused(_) => Ok(()),
+            State::Resuming { from, held, .. } => {
                 if p.track != 0 { held.push(p.clone()); return Ok(()); }
                 if !p.key || p.pts < *from { return Ok(()); }
                 let held = std::mem::take(held);
@@ -182,5 +188,37 @@ mod tests {
         for i in 1..n { let step = d.pts(0, i) - d.pts(0, i - 1); assert!(step < SECOND / 25, "{i} {step}"); }
         drop(d);
         let _ = std::fs::remove_dir_all(dir);
+    }
+    /// The same pictures as an encoder with two B pictures gives them: 0, 3, 1, 2, 6, 4, 5..., a key one every ten.
+    fn reordered(from: Ticks, count: i64) -> Vec<Packet> {
+        let at = |i: i64| from + i * SECOND / 60;
+        let mut order = vec![];
+        for g in 0..count / 10 { order.extend([0, 3, 1, 2, 6, 4, 5, 9, 7, 8].map(|i| g * 10 + i)); }
+        order.iter().enumerate().map(|(n, &i)| Packet { track: 0, pts: at(i), dts: at(n as i64 - 2), duration: SECOND / 60, key: i % 10 == 0, data: vec![0, 0, 0, 2, 0x65, 0x88].into() }).collect()
+    }
+    #[test]
+    fn a_cut_leaves_no_b_picture_without_its_references() {
+        // Everywhere a pause and an end can fall.
+        let track = TrackInfo { codec: Codec::H264, name: "x".into(), kind: TrackKind::Video { width: 64, height: 64, fps: (60, 1), hdr: false }, bitrate: 1000, config: vec![1, 100, 0, 10, 255, 225, 0, 4, 0x67, 100, 0, 10, 1, 0, 2, 0x68, 0xEE] };
+        let path = std::env::temp_dir().join(format!("kairos-cut-{}.mp4", std::process::id()));
+        for half in 45..70i64 {
+            let t = 7 * SECOND + half * SECOND / 120;
+            let file = std::fs::OpenOptions::new().write(true).read(true).create(true).truncate(true).open(&path).unwrap();
+            let mut w = Writer { muxer: Muxer::new(file, vec![track.clone()], FileMeta::default()).unwrap(), state: State::Run, offset: 0, end: 0, floor: Ticks::MIN, first: None };
+            w.pause(t);
+            for p in reordered(7 * SECOND, 100) { w.packet(&p).unwrap(); }
+            // Half pictures: all up to there, and two whole ones more at most.
+            let first = ((w.end - 7 * SECOND) as f64 * 120.0 / SECOND as f64).round() as i64;
+            assert!((half..=half + 5).contains(&first), "{half} {first}");
+            w.resume(20 * SECOND);
+            let stop = 20 * SECOND + half * SECOND / 120;
+            for p in reordered(20 * SECOND, 100) { if !w.after(&p, stop) { w.packet(&p).unwrap(); } }
+            w.muxer.finish().unwrap();
+            let d = Demuxer::open(File::open(&path).unwrap()).unwrap();
+            let mut shown: Vec<_> = (0..d.samples(0).len()).map(|i| d.pts(0, i)).collect();
+            shown.sort_unstable();
+            assert!(shown.len() as i64 >= half && shown.windows(2).all(|w| (w[1] - w[0] - SECOND / 60).abs() < SECOND / 2000), "{half}: {shown:?}");
+        }
+        std::fs::remove_file(path).unwrap();
     }
 }

@@ -20,7 +20,7 @@ const MIX: u16 = 1;
 struct Ways {
     ring: Option<Arc<Ring>>, camera_ring: Option<Arc<Ring>>, record: Option<Arc<Recorder>>, camera_record: Option<Arc<Recorder>>,
     video: Option<TrackInfo>, camera: Option<TrackInfo>, sound: Vec<TrackInfo>,
-    /// The end of the newest picture and of the newest sound that came.
+    /// How far the picture and the sound have come without a hole.
     seen: (Ticks, Ticks),
 }
 #[derive(Default)]
@@ -67,7 +67,7 @@ impl Router {
         let all = |v: &TrackInfo, sound: &[TrackInfo]| std::iter::once(v.clone()).chain(sound.iter().cloned()).collect::<Vec<_>>();
         Some((all(w.video.as_ref()?, &w.sound), w.camera.as_ref().map(|c| all(c, &w.sound[..w.sound.len().min(1)]))))
     }
-    /// The end of the newest picture that came.
+    /// The end of the newest picture that came, with all before it.
     pub fn newest(&self) -> Ticks { self.ways().seen.0 }
 
     /// The way of an encoder's packets.
@@ -86,7 +86,8 @@ impl Router {
             let (ring, record) = if camera { (&w.camera_ring, &w.camera_record) } else { (&w.ring, &w.record) };
             if let Some(ring) = ring { ring.push(&p); }
             if let Some(record) = record { record.push(&p); }
-            if !camera { w.seen.0 = p.pts + p.duration; drop(w); r.came.notify_all(); }
+            // By its decode time: a picture may come before the B pictures shown before it, and what is shown up to its decode time is there.
+            if !camera { w.seen.0 = p.dts + p.duration; drop(w); r.came.notify_all(); }
         })
     }
     pub fn sound(self: &Arc<Self>) -> Box<dyn FnMut(Packet) + Send> {

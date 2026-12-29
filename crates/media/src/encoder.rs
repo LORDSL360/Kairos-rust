@@ -3,11 +3,11 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use crate::mft::{self, Free, HELD, Hold, Props, told};
-use crate::{Gpu, Picture};
+use crate::{Gpu, Picture, nvenc, probe};
 use kairos_core::bits;
 use kairos_core::packet::{Codec, Packet, SECOND, Ticks, TrackInfo, TrackKind};
 use kairos_core::{info, warn};
-use windows::Win32::Foundation::{E_ABORT, E_INVALIDARG, E_OUTOFMEMORY, S_OK};
+use windows::Win32::Foundation::{E_ABORT, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, S_OK};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_HUNG;
@@ -52,10 +52,44 @@ impl Default for EncoderConfig {
     }
 }
 
+/// The way to the card's encoder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Backend { /** The maker's own interface (NVIDIA's NVENC). */ Direct, /** Windows's Media Foundation: every maker, and the CPU. */ Foundation }
+impl std::fmt::Display for Backend {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str(match self { Backend::Direct => "NVENC directly", Backend::Foundation => "Media Foundation" }) }
+}
+/// Which way to take, and how hard the encoder may work.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct How {
+    /// None: the best that works, and the other when it does not.
+    pub backend: Option<Backend>,
+    /// NVENC's p1 (fastest) to p5; None: what `EncoderConfig::speed` comes to.
+    pub preset: Option<u8>,
+    /// Nothing to keep up with (an export): nobody measures, and nothing is made faster.
+    pub leisure: bool,
+}
+pub(crate) type Out = Box<dyn FnMut(Packet) + Send>;
+
 /// Reads the encoder's track from anywhere, its packet callback too (filled before the first packet comes).
 #[derive(Clone)]
 pub struct TrackHandle(Arc<Mutex<TrackInfo>>);
 impl TrackHandle { pub fn get(&self) -> TrackInfo { lock(&self.0).clone() } }
+
+pub(crate) fn track_of(c: &EncoderConfig) -> TrackHandle {
+    let kind = TrackKind::Video { width: c.width, height: c.height, fps: c.fps, hdr: c.hdr };
+    TrackHandle(Arc::new(Mutex::new(TrackInfo { codec: c.codec, name: "Video".into(), kind, bitrate: bps(c.rate.max_kbps()), config: vec![] })))
+}
+/// Fills the track's decoder record from a stream's header or key picture; false: there is none in it. What it says of the
+/// pictures is what is recorded: another size or depth than asked for is a failure.
+pub(crate) fn take_header(c: &EncoderConfig, track: &TrackHandle, data: &[u8]) -> Result<bool> {
+    let Some(config) = bits::config(c.codec, data) else { return Ok(false) };
+    if let Some(s) = bits::sequence(c.codec, &config) && ((s.width, s.height) != (c.width, c.height) || (s.depth == 10) != c.hdr) {
+        warn!("the encoder writes {}x{} {} bit instead of {}x{} {} bit", s.width, s.height, s.depth, c.width, c.height, if c.hdr { 10 } else { 8 });
+        return Err(MF_E_TRANSFORM_STREAM_INVALID_RESOLUTION.into());
+    }
+    lock(&track.0).config = config;
+    Ok(true)
+}
 
 /// The codecs this adapter's hardware encodes.
 pub fn encoders(gpu: &Gpu) -> Vec<Codec> {
@@ -63,13 +97,13 @@ pub fn encoders(gpu: &Gpu) -> Vec<Codec> {
 }
 
 /// Pictures that wait in line beyond what the encoder itself holds.
-const WAITING: usize = 4;
+pub(crate) const WAITING: usize = 4;
 /// No sign of life for this long with work to do: the driver hangs.
-const STALLED: Duration = Duration::from_secs(4);
+pub(crate) const STALLED: Duration = Duration::from_secs(4);
 /// Our own event in the encoder's queue: something waits in line.
 const WAKE: GUID = GUID::from_u128(0x0f1d8a52_7c0b_4be5_a6f3_2d2a7b9c4e10);
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> { m.lock().unwrap_or_else(|e| e.into_inner()) }
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> { m.lock().unwrap_or_else(|e| e.into_inner()) }
 
 /// An encoder ready for pictures.
 struct Opened {
@@ -141,18 +175,92 @@ struct Core {
 unsafe impl Send for Core {}
 unsafe impl Sync for Core {}
 
-pub struct VideoEncoder { core: Arc<Core>, track: TrackHandle, name: String, b_frames: u32, notes: Vec<String>, thread: Option<std::thread::JoinHandle<()>> }
+enum Way { Direct(nvenc::Direct), Foundation(Foundation) }
+/// An encoder at work: the card's own interface where it has one, else Media Foundation's way to it.
+pub struct VideoEncoder { way: Way, notes: Vec<String> }
+/// The same call on whichever it is.
+macro_rules! either { ($self:ident, $e:ident => $x:expr) => { match &$self.way { Way::Direct($e) => $x, Way::Foundation($e) => $x } } }
 
 impl VideoEncoder {
-    /// `on_packet` runs on the encoder's own thread. An error: this codec does not work here exactly as asked. Only B pictures and
-    /// helper settings are ever given up (`notes`); size, frame rate, codec and quality never.
-    pub fn start(gpu: &Arc<Gpu>, config: &EncoderConfig, on_packet: Box<dyn FnMut(Packet) + Send>) -> Result<VideoEncoder> {
+    /// `on_packet` runs on the encoder's own thread. An error: this codec does not work here exactly as asked. Only B pictures,
+    /// helper settings and the encoder's speed are ever given up (`notes`); size, frame rate, codec and quality never.
+    pub fn start(gpu: &Arc<Gpu>, config: &EncoderConfig, on_packet: Box<dyn FnMut(Packet) + Send>) -> Result<VideoEncoder> { Self::start_with(gpu, config, How::default(), on_packet) }
+    pub fn start_with(gpu: &Arc<Gpu>, config: &EncoderConfig, how: How, on_packet: Box<dyn FnMut(Packet) + Send>) -> Result<VideoEncoder> {
+        let mut out = Some(on_packet);
+        let own = gpu.vendor == nvenc::VENDOR && !config.software;
+        let mut failed = false;
+        if how.backend == Some(Backend::Direct) {
+            if !own { return Err(E_NOTIMPL.into()); }
+            return nvenc::start(gpu, config, &how, &mut out).map(Self::direct);
+        }
+        if own && how.backend.is_none() && nvenc::may(gpu) {
+            match nvenc::start(gpu, config, &how, &mut out) {
+                Ok(d) => return Ok(Self::direct(d)),
+                Err(e) => { warn!("encoder: NVENC itself does not start: {e}; through Media Foundation"); failed = true; }
+            }
+        }
+        let Some(on_packet) = out else { return Err(E_OUTOFMEMORY.into()) };
+        let (mut c, mut note) = (config.clone(), None);
+        if how.backend.is_none() && !how.leisure && !c.software {
+            // A recording's settings as they are proven on this way: no B pictures.
+            c.b_frames = 0;
+            (c.speed, note) = probe::speed(gpu, &c);
+        }
+        let f = Foundation::start(gpu, &c, on_packet)?;
+        // This way works where the other did not: it is not tried at every start.
+        if failed { nvenc::avoid(); }
+        let mut notes = f.notes.clone();
+        if let Some(n) = note { info!("encoder: {n}"); notes.push(n); }
+        Ok(VideoEncoder { way: Way::Foundation(f), notes })
+    }
+    /// At exactly this speed, for measuring.
+    pub(crate) fn start_at(gpu: &Arc<Gpu>, config: &EncoderConfig, rung: nvenc::Rung, out: Out) -> Result<VideoEncoder> { nvenc::start_at(gpu, config, rung, out).map(Self::direct) }
+    pub(crate) fn direct(d: nvenc::Direct) -> VideoEncoder { let notes = d.notes.clone(); VideoEncoder { way: Way::Direct(d), notes } }
+
+    pub fn track(&self) -> TrackInfo { self.track_handle().get() }
+    pub fn track_handle(&self) -> TrackHandle { either!(self, e => e.track().clone()) }
+    /// "NVIDIA NVENC", "AMD AMF", "Intel Quick Sync", "CPU".
+    pub fn name(&self) -> String { match &self.way { Way::Direct(_) => mft::encoder_name(Some(nvenc::VENDOR), "", false), Way::Foundation(f) => f.name.clone() } }
+    pub fn backend(&self) -> Backend { match &self.way { Way::Direct(_) => Backend::Direct, Way::Foundation(_) => Backend::Foundation } }
+    /// How it works, for the log: "NVENC directly, p5, two passes, 2 B pictures".
+    pub fn detail(&self) -> String {
+        match &self.way { Way::Direct(d) => format!("{}, {}, {} B pictures", self.backend(), d.rung, d.b_frames()), Way::Foundation(f) => format!("{}, speed {} of 2, {} B pictures", self.backend(), f.core.config.speed, f.b_frames) }
+    }
+    /// B pictures in a row it was opened with (0: refused, or not asked for).
+    pub fn b_frames(&self) -> u32 { match &self.way { Way::Direct(d) => d.b_frames(), Way::Foundation(f) => f.b_frames } }
+    /// What was asked for and is done otherwise, or not known to be done.
+    pub fn notes(&self) -> Vec<String> { self.notes.clone() }
+    /// The lowest and highest QP used so far, on the encoder's own scale; None: it does not say.
+    pub fn qp_used(&self) -> Option<(u32, u32)> { either!(self, e => e.qp_used()) }
+    /// A texture it still reads may be given again as it is (its picture unchanged); else a copy must be.
+    pub fn takes_again(&self) -> bool { self.backend() == Backend::Direct }
+
+    /// Never waits for the encoder. Ok(false): it is full, the picture was skipped. Err: it has failed, start another.
+    /// Every picture gets its place on the exact grid of the frame rate, which starts at the first `pts`: one more within the same
+    /// place is left out (Ok(true)), and a hole of up to a quarter of a second is filled with this picture.
+    pub fn submit(&self, picture: impl Into<Picture>, pts: Ticks, _duration: Ticks) -> Result<bool> { let p = picture.into(); either!(self, e => e.submit(p, pts)) }
+    /// Waits until `submit` has room (exports); Ok(false) after `timeout`.
+    pub fn wait_room(&self, timeout: Duration) -> Result<bool> { either!(self, e => e.wait_room(timeout)) }
+    /// A file made at leisure has a picture in every place, however long the hole.
+    pub(crate) fn fill_every_hole(&self) { either!(self, e => e.fill_every_hole()) }
+    /// The next picture given is one a file can start with.
+    pub fn request_key(&self) { either!(self, e => e.request_key()) }
+    /// Other numbers for the same mode, from the next picture on.
+    pub fn set_rate(&self, rate: RateMode) { either!(self, e => e.set_rate(rate)) }
+    /// Encodes what was given, hands out the last packets and stops. Dropping stops at once.
+    pub fn finish(self) -> Result<()> { match self.way { Way::Direct(e) => e.finish(), Way::Foundation(e) => e.finish() } }
+}
+
+/// The encoder through Media Foundation.
+pub(crate) struct Foundation { core: Arc<Core>, track: TrackHandle, name: String, b_frames: u32, notes: Vec<String>, thread: Option<std::thread::JoinHandle<()>> }
+
+impl Foundation {
+    fn start(gpu: &Arc<Gpu>, config: &EncoderConfig, on_packet: Out) -> Result<Foundation> {
         let (g, c) = (gpu.clone(), config.clone());
         Self::start_on(gpu, config, on_packet, move || open(&g, &c))
     }
-    fn start_on(gpu: &Arc<Gpu>, config: &EncoderConfig, on_packet: Box<dyn FnMut(Packet) + Send>, make: impl FnOnce() -> Result<Opened> + Send + 'static) -> Result<VideoEncoder> {
-        let kind = TrackKind::Video { width: config.width, height: config.height, fps: config.fps, hdr: config.hdr };
-        let track = TrackHandle(Arc::new(Mutex::new(TrackInfo { codec: config.codec, name: "Video".into(), kind, bitrate: bps(config.rate.max_kbps()), config: vec![] })));
+    fn start_on(gpu: &Arc<Gpu>, config: &EncoderConfig, on_packet: Out, make: impl FnOnce() -> Result<Opened> + Send + 'static) -> Result<Foundation> {
+        let track = track_of(config);
         let (ready, started) = std::sync::mpsc::sync_channel(1);
         let (t, gpu, config) = (track.clone(), gpu.clone(), config.clone());
         let thread = std::thread::Builder::new().name("encoder".into()).spawn(move || {
@@ -192,27 +300,13 @@ impl VideoEncoder {
             core.changed.notify_all();
         }).map_err(|_| Error::from(E_OUTOFMEMORY))?;
         let (core, name, b_frames, notes) = started.recv().map_err(|_| Error::from(E_ABORT))??;
-        Ok(VideoEncoder { core, track, name, b_frames, notes, thread: Some(thread) })
+        Ok(Foundation { core, track, name, b_frames, notes, thread: Some(thread) })
     }
 
-    pub fn track(&self) -> TrackInfo { self.track.get() }
-    pub fn track_handle(&self) -> TrackHandle { self.track.clone() }
-    /// "NVIDIA NVENC", "AMD AMF", "Intel Quick Sync", "CPU".
-    pub fn name(&self) -> String { self.name.clone() }
-    /// B pictures in a row it was opened with (0: refused, or not asked for).
-    pub fn b_frames(&self) -> u32 { self.b_frames }
-    /// What was asked for and is done otherwise, or not known to be done.
-    pub fn notes(&self) -> Vec<String> { self.notes.clone() }
-
-    /// The lowest and highest QP used so far, on the encoder's own scale; None: it does not say.
-    pub fn qp_used(&self) -> Option<(u32, u32)> { lock(&self.core.state).used }
-
-    /// Never waits for the encoder. Ok(false): it is full, the picture was skipped. Err: it has failed, start another.
-    /// Every picture gets its place on the exact grid of the frame rate, which starts at the first `pts`: one more within the same
-    /// place is left out (Ok(true)), and a hole of up to a quarter of a second is filled with this picture.
-    pub fn submit(&self, picture: impl Into<Picture>, pts: Ticks, _duration: Ticks) -> Result<bool> { self.core.submit(picture.into(), pts) }
-    /// Waits until `submit` has room (exports); Ok(false) after `timeout`.
-    pub fn wait_room(&self, timeout: Duration) -> Result<bool> {
+    fn track(&self) -> &TrackHandle { &self.track }
+    fn qp_used(&self) -> Option<(u32, u32)> { lock(&self.core.state).used }
+    fn submit(&self, picture: Picture, pts: Ticks) -> Result<bool> { self.core.submit(picture, pts) }
+    fn wait_room(&self, timeout: Duration) -> Result<bool> {
         let until = Instant::now() + timeout;
         let mut s = lock(&self.core.state);
         loop {
@@ -223,17 +317,13 @@ impl VideoEncoder {
             s = self.core.changed.wait_timeout(s, left).unwrap_or_else(|e| e.into_inner()).0;
         }
     }
-    /// A file made at leisure has a picture in every place, however long the hole.
-    pub(crate) fn fill_every_hole(&self) { lock(&self.core.state).grid.fill = u32::MAX as i64 / 2; }
-    /// The next picture given is one a file can start with.
-    pub fn request_key(&self) { self.core.key.store(true, Relaxed); }
-    /// Other numbers for the same mode, from the next picture on.
-    pub fn set_rate(&self, rate: RateMode) {
+    fn fill_every_hole(&self) { lock(&self.core.state).grid.fill_all(); }
+    fn request_key(&self) { self.core.key.store(true, Relaxed); }
+    fn set_rate(&self, rate: RateMode) {
         if std::mem::discriminant(&rate) == std::mem::discriminant(&self.core.config.rate) { lock(&self.core.state).rate = Some(rate); }
     }
 
-    /// Encodes what was given, hands out the last packets and stops. Dropping stops at once.
-    pub fn finish(self) -> Result<()> {
+    fn finish(self) -> Result<()> {
         {
             let mut s = lock(&self.core.state);
             // Not every encoder answers a drain when it never saw a picture.
@@ -250,7 +340,7 @@ impl VideoEncoder {
         }
     }
 }
-impl Drop for VideoEncoder {
+impl Drop for Foundation {
     fn drop(&mut self) {
         let Some(thread) = self.thread.take() else { return };
         let wakes = {
@@ -527,31 +617,20 @@ fn card_sample(picture: &Picture) -> Result<IMFSample> {
 }
 
 /// Turns the encoder's samples into packets, on its thread.
-struct Sink { core: Arc<Core>, track: TrackHandle, on_packet: Box<dyn FnMut(Packet) + Send>, ready: bool, clock: Clock, meter: Meter, usual: Ticks, capped: bool }
+struct Sink { core: Arc<Core>, track: TrackHandle, on_packet: Out, ready: bool, clock: Clock, meter: Meter, usual: Ticks, capped: bool }
 impl Sink {
-    fn new(core: Arc<Core>, track: TrackHandle, on_packet: Box<dyn FnMut(Packet) + Send>, b_frames: u32) -> Sink {
+    fn new(core: Arc<Core>, track: TrackHandle, on_packet: Out, b_frames: u32) -> Sink {
         let c = &core.config;
         let usual = SECOND * c.fps.1.max(1) as i64 / c.fps.0.max(1) as i64;
         let meter = Meter::new(c.rate);
-        Sink { track, on_packet, ready: false, clock: Clock { last: None, late: b_frames.min(2) as i64 * usual }, meter, usual, capped: false, core }
+        Sink { track, on_packet, ready: false, clock: Clock::new(b_frames.min(2) as i64 * usual), meter, usual, capped: false, core }
     }
     /// The decoder's configuration, when the encoder knows it before the first picture.
     fn header(&mut self) -> Result<()> {
         let head = unsafe { self.core.mft.GetOutputCurrentType(0) }.ok().and_then(|t| mft::blob(&t, &MF_MT_MPEG_SEQUENCE_HEADER));
         match head { Some(h) => self.configure(&h), None => Ok(()) }
     }
-    fn configure(&mut self, data: &[u8]) -> Result<()> {
-        let c = &self.core.config;
-        let Some(config) = bits::config(c.codec, data) else { return Ok(()) };
-        // The stream itself says what is recorded; another size than asked for is a failure.
-        if let Some(s) = bits::sequence(c.codec, &config) && ((s.width, s.height) != (c.width, c.height) || (s.depth == 10) != c.hdr) {
-            warn!("the encoder writes {}x{} {} bit instead of {}x{} {} bit", s.width, s.height, s.depth, c.width, c.height, if c.hdr { 10 } else { 8 });
-            return Err(MF_E_TRANSFORM_STREAM_INVALID_RESOLUTION.into());
-        }
-        lock(&self.track.0).config = config;
-        self.ready = true;
-        Ok(())
-    }
+    fn configure(&mut self, data: &[u8]) -> Result<()> { if take_header(&self.core.config, &self.track, data)? { self.ready = true; } Ok(()) }
     fn take(&mut self, sample: &IMFSample) -> Result<()> {
         let codec = self.core.config.codec;
         let (pts, duration, dts, clean, buffer) = unsafe {
@@ -591,9 +670,11 @@ impl Sink {
 }
 
 /// Decode times: the encoder's own, or worked out from the order pictures went in; always rising.
-struct Clock { last: Option<Ticks>, late: Ticks }
+pub(crate) struct Clock { last: Option<Ticks>, late: Ticks }
 impl Clock {
-    fn dts(&mut self, pts: Ticks, own: Option<Ticks>, went_in: Option<Ticks>) -> Ticks {
+    /// `late`: how far the decode times lie before the times pictures went in, for the B pictures.
+    pub fn new(late: Ticks) -> Clock { Clock { last: None, late } }
+    pub fn dts(&mut self, pts: Ticks, own: Option<Ticks>, went_in: Option<Ticks>) -> Ticks {
         let dts = match (own, went_in) { (Some(d), _) => d, (None, Some(t)) if self.late > 0 => t - self.late, _ => pts };
         let dts = match self.last { Some(l) if dts.min(pts) <= l => l + 1, _ => dts.min(pts) };
         self.last = Some(dts);
@@ -602,12 +683,14 @@ impl Clock {
 }
 
 /// The frame rate's exact grid: picture n is at `base + n / fps`, wherever its own time wobbles.
-struct Grid { fps: (u32, u32), base: Option<Ticks>, last: i64,
+pub(crate) struct Grid { fps: (u32, u32), base: Option<Ticks>, last: i64,
     /// The longest hole that is filled, in places.
     fill: i64 }
 impl Grid {
-    fn new(fps: (u32, u32)) -> Grid { let fps = (fps.0.max(1), fps.1.max(1)); Grid { fps, base: None, last: -1, fill: fps.0 as i64 / fps.1 as i64 / 4 } }
-    fn time(&self, slot: i64) -> Ticks { self.base.unwrap_or(0) + (slot as i128 * self.fps.1 as i128 * SECOND as i128 / self.fps.0 as i128) as i64 }
+    pub fn new(fps: (u32, u32)) -> Grid { let fps = (fps.0.max(1), fps.1.max(1)); Grid { fps, base: None, last: -1, fill: fps.0 as i64 / fps.1 as i64 / 4 } }
+    /// However long the hole.
+    pub fn fill_all(&mut self) { self.fill = u32::MAX as i64 / 2; }
+    pub fn time(&self, slot: i64) -> Ticks { self.base.unwrap_or(0) + (slot as i128 * self.fps.1 as i128 * SECOND as i128 / self.fps.0 as i128) as i64 }
     /// The place for a picture of this time, and how many places before it are empty. None: its place is taken.
     fn place(&self, pts: Ticks) -> Option<(i64, i64)> {
         let Some(base) = self.base else { return Some((0, 0)) };
@@ -619,7 +702,7 @@ impl Grid {
         Some((slot, slot - next))
     }
     /// The first place and how many from there on the picture fills.
-    fn take(&mut self, pts: Ticks) -> Option<(i64, u32)> {
+    pub fn take(&mut self, pts: Ticks) -> Option<(i64, u32)> {
         let (slot, empty) = self.place(pts)?;
         self.base.get_or_insert(pts);
         self.last = slot;
@@ -633,15 +716,15 @@ impl Grid {
 
 /// Watches what the encoder really writes. Quality: a scene too rich for the cap gets a coarser QP until it calms down.
 /// Bitrate: the average asked of the encoder is trimmed until the measured one is the chosen one.
-struct Meter { rate: RateMode, since: Option<Ticks>, bits: f64, extra: u32,
+pub(crate) struct Meter { rate: RateMode, since: Option<Ticks>, bits: f64, extra: u32,
     /// How much more than it writes the encoder must be asked for, lastingly; and what was asked last.
     gain: f64, trim: f64, all: f64, spans: u32 }
 #[derive(Debug, PartialEq)]
-enum Turn { Coarser { cq: u32, extra: u32 }, Mean(u32) }
+pub(crate) enum Turn { Coarser { cq: u32, extra: u32 }, Mean(u32) }
 impl Meter {
-    fn new(rate: RateMode) -> Meter { Meter { rate, since: None, bits: 0.0, extra: 0, gain: 1.0, trim: 1.0, all: 0.0, spans: 0 } }
-    fn set(&mut self, rate: RateMode) { if rate != self.rate { *self = Meter::new(rate); } }
-    fn add(&mut self, at: Ticks, bytes: usize) -> Option<Turn> {
+    pub fn new(rate: RateMode) -> Meter { Meter { rate, since: None, bits: 0.0, extra: 0, gain: 1.0, trim: 1.0, all: 0.0, spans: 0 } }
+    pub fn set(&mut self, rate: RateMode) { if rate != self.rate { *self = Meter::new(rate); } }
+    pub fn add(&mut self, at: Ticks, bytes: usize) -> Option<Turn> {
         let since = *self.since.get_or_insert(at);
         let span = at - since;
         // The span ends before this packet: its bits belong to the next one.
@@ -916,7 +999,7 @@ mod tests {
     //! No hardware encoder runs under Wine: a stand-in with the same manners shows that the pump keeps to them.
     use super::*;
     use crate::TexturePool;
-    use windows::Win32::Foundation::{E_FAIL, E_NOTIMPL};
+    use windows::Win32::Foundation::{E_FAIL};
     use windows::Win32::System::Com::IStream;
     use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
     use windows::Win32::System::Variant::VARIANT;
@@ -1034,14 +1117,14 @@ mod tests {
     }
 
     type Got = Arc<Mutex<Vec<Packet>>>;
-    fn start(how: Manners) -> (Arc<Gpu>, VideoEncoder, Got) {
+    fn start(how: Manners) -> (Arc<Gpu>, Foundation, Got) {
         kairos_win::com(true);
         crate::startup().unwrap();
         let gpu = Gpu::new(None).unwrap();
         let got = Got::default();
         let to = got.clone();
         let config = EncoderConfig { width: 1280, height: 720, b_frames: how.reorder as u32, ..Default::default() };
-        let e = VideoEncoder::start_on(&gpu, &config, Box::new(move |p| lock(&to).push(p)), move || {
+        let e = Foundation::start_on(&gpu, &config, Box::new(move |p| lock(&to).push(p)), move || {
             let fake = Fake { events: Free(unsafe { MFCreateEventQueue()? }), how, inside: Mutex::default() };
             for _ in 0..how.credits { fake.say(METransformNeedInput); }
             let mft: IMFTransform = fake.into();
@@ -1049,13 +1132,13 @@ mod tests {
         }).unwrap();
         (gpu, e, got)
     }
-    fn feed(gpu: &Arc<Gpu>, e: &VideoEncoder, n: i64) {
+    fn feed(gpu: &Arc<Gpu>, e: &Foundation, n: i64) {
         let pool = TexturePool::new(gpu, 64, 64, DXGI_FORMAT_B8G8R8A8_UNORM, 12);
         for i in 0..n {
             assert!(e.wait_room(Duration::from_secs(5)).unwrap());
             let t = loop { if let Some(t) = pool.get().unwrap() { break t; } std::thread::sleep(Duration::from_millis(1)); };
             // Times that wobble by a third of a picture.
-            assert!(e.submit(&t, i * SECOND / 60 + [0, 50_000, -50_000][i as usize % 3], 1).unwrap());
+            assert!(e.submit((&t).into(), i * SECOND / 60 + [0, 50_000, -50_000][i as usize % 3]).unwrap());
         }
     }
 
@@ -1064,7 +1147,7 @@ mod tests {
         for own_events in [true, false] {
             let (gpu, e, got) = start(Manners { credits: 2, own_events, ..Default::default() });
             feed(&gpu, &e, 200);
-            let track = e.track();
+            let track = e.track().get();
             e.finish().unwrap();
             let got = lock(&got);
             assert_eq!(got.iter().map(|p| p.pts).collect::<Vec<_>>(), (0..200).map(|i| i * SECOND / 60).collect::<Vec<_>>());
@@ -1109,11 +1192,11 @@ mod tests {
         let config = EncoderConfig { width: 1280, height: 720, software: true, fps: (30, 1), ..Default::default() };
         let got = Got::default();
         let (to, g, c) = (got.clone(), gpu.clone(), config.clone());
-        let e = VideoEncoder::start_on(&gpu, &config, Box::new(move |p| lock(&to).push(p)), move || set_up(&g, Manners::default(), &c, eAVEncCommonRateControlMode_Quality).map(|o| o.0)).unwrap();
+        let e = Foundation::start_on(&gpu, &config, Box::new(move |p| lock(&to).push(p)), move || set_up(&g, Manners::default(), &c, eAVEncCommonRateControlMode_Quality).map(|o| o.0)).unwrap();
         let t = TexturePool::new(&gpu, 1280, 720, DXGI_FORMAT_B8G8R8A8_UNORM, 1).get().unwrap().unwrap();
         // The fourth picture is missing: the fifth fills its place.
         for i in (0..12).filter(|i| *i != 3) {
-            assert!(e.wait_room(Duration::from_secs(5)).unwrap() && e.submit(&t, 7000 + i * SECOND / 30, 0).unwrap());
+            assert!(e.wait_room(Duration::from_secs(5)).unwrap() && e.submit((&t).into(), 7000 + i * SECOND / 30).unwrap());
         }
         e.finish().unwrap();
         assert_eq!(lock(&got).iter().map(|p| p.pts).collect::<Vec<_>>(), (0..12).map(|i| 7000 + i * SECOND / 30).collect::<Vec<_>>());
@@ -1123,9 +1206,9 @@ mod tests {
     fn e_size_refused(gpu: &Arc<Gpu>) -> bool {
         let config = EncoderConfig { width: 640, height: 360, software: true, ..Default::default() };
         let (g, c) = (gpu.clone(), config.clone());
-        let e = VideoEncoder::start_on(gpu, &config, Box::new(|_| panic!("a packet of the wrong size")), move || set_up(&g, Manners::default(), &c, eAVEncCommonRateControlMode_Quality).map(|o| o.0)).unwrap();
+        let e = Foundation::start_on(gpu, &config, Box::new(|_| panic!("a packet of the wrong size")), move || set_up(&g, Manners::default(), &c, eAVEncCommonRateControlMode_Quality).map(|o| o.0)).unwrap();
         let t = TexturePool::new(gpu, 640, 360, DXGI_FORMAT_B8G8R8A8_UNORM, 1).get().unwrap().unwrap();
-        e.submit(&t, 0, 0).unwrap();
+        e.submit((&t).into(), 0).unwrap();
         e.finish().is_err()
     }
     #[test]
@@ -1144,7 +1227,7 @@ mod tests {
         let t = TexturePool::new(&gpu, 64, 64, DXGI_FORMAT_B8G8R8A8_UNORM, 1).get().unwrap().unwrap();
         let until = Instant::now() + Duration::from_secs(5);
         let mut i = 0;
-        while e.submit(&t, i * SECOND / 60, 1).is_ok() { i += 1; assert!(Instant::now() < until); std::thread::sleep(Duration::from_millis(1)); }
+        while e.submit((&t).into(), i * SECOND / 60).is_ok() { i += 1; assert!(Instant::now() < until); std::thread::sleep(Duration::from_millis(1)); }
         drop(e);
     }
     #[test]
@@ -1153,7 +1236,7 @@ mod tests {
             let (gpu, e, _) = start(Manners { credits: 2, own_events, hang: true, ..Default::default() });
             let pool = TexturePool::new(&gpu, 64, 64, DXGI_FORMAT_B8G8R8A8_UNORM, 12);
             let mut taken = 0;
-            while e.submit(pool.get().unwrap().unwrap(), taken * SECOND / 60, 1).unwrap() { taken += 1; std::thread::sleep(Duration::from_millis(5)); }
+            while e.submit(pool.get().unwrap().unwrap().into(), taken * SECOND / 60).unwrap() { taken += 1; std::thread::sleep(Duration::from_millis(5)); }
             assert_eq!(taken as usize, 2 + WAITING);
             let free = std::iter::from_fn(|| pool.get().unwrap()).collect::<Vec<_>>().len();
             assert_eq!(free, 12 - taken as usize);
@@ -1198,7 +1281,7 @@ mod tests {
         // Four times the cap: 12 steps; then calm.
         assert_eq!(m.add(SECOND, 10), Some(Turn::Coarser { cq: 20, extra: 12 }));
         assert_eq!(m.add(2 * SECOND, 10), Some(Turn::Coarser { cq: 20, extra: 11 }));
-        let mut c = Clock { last: None, late: 0 };
+        let mut c = Clock::new(0);
         assert_eq!([c.dts(5, None, Some(5)), c.dts(5, None, None), c.dts(9, Some(3), None)], [5, 6, 7]);
     }
 }
