@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::{SIZE_MINIMIZED, WM_SIZE};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PageId { Status, Library, Capture, Quality, Audio, Gaming, Hotkeys, SmartSave, Accounts, General, About }
@@ -42,6 +43,8 @@ pub trait Overlay {
     fn covers(&self) -> bool { true }
     /// The window is asked to close; false keeps it, and the next frames ask the user.
     fn closing(&mut self, _ui: &mut Ui, _ctx: &mut Ctx) -> bool { true }
+    /// The window was minimised: nothing goes on (a player pauses).
+    fn hidden(&mut self) {}
 }
 
 /// What the program was started with, or another start of it handed over.
@@ -85,11 +88,12 @@ pub struct Ctx {
     asks: Vec<Ask>,
     dirty: bool,
     save_at: Option<f64>,
+    first_frame: bool,
     bag: HashMap<TypeId, Box<dyn Any>>,
 }
 impl Ctx {
     pub fn new(settings: Settings, first_run: bool, waker: Waker, demo: bool) -> Ctx {
-        Ctx { engine: EngineLink::new(waker.clone(), demo), clips: Clips::new(waker.clone(), demo), settings, waker, first_run, front: true, demo, asks: vec![], dirty: false, save_at: None, bag: HashMap::new() }
+        Ctx { engine: EngineLink::new(waker.clone(), demo), clips: Clips::new(waker.clone(), demo), settings, waker, first_run, front: true, demo, asks: vec![], dirty: false, save_at: None, first_frame: !demo, bag: HashMap::new() }
     }
     /// The settings were changed: they are written, and the engine told, once nothing changed for 300 ms.
     pub fn saved(&mut self) { self.dirty = true; self.save_at = None; }
@@ -171,15 +175,13 @@ pub fn size_words(bytes: u64) -> String {
     if bytes as f64 >= GB { format!("{:.1} {}", bytes as f64 / GB, t("unit.gb")) } else if bytes >= 1 << 20 { format!("{} {}", bytes >> 20, t("unit.mb")) } else { format!("{} {}", bytes.div_ceil(1024), t("unit.kb")) }
 }
 
-pub struct Shell { pub ctx: Ctx, pages: Vec<Box<dyn Page>>, page: PageId, overlays: Vec<Box<dyn Overlay>>, marks: [Option<Image>; 2], look: kairos_core::settings::Appearance, started: bool }
+pub struct Shell { pub ctx: Ctx, pages: Vec<Box<dyn Page>>, page: PageId, overlays: Vec<Box<dyn Overlay>>, look: kairos_core::settings::Appearance, started: bool }
 
 impl Shell {
     pub fn new(ui: &mut Ui, ctx: Ctx, args: Args, page: PageId) -> Shell {
         let look = ctx.settings.appearance.clone();
         ui.theme = Theme::from(&look);
-        let mark = |b: &[u8]| kairos_media::images::load_bytes(b, 900, 400).ok().and_then(|i| Image::from_bgra(i.width, i.height, i.pixels));
-        let marks = [mark(include_bytes!("../../../assets/brand/wordmark-ar.png")), mark(include_bytes!("../../../assets/brand/wordmark-en.png"))];
-        let mut s = Shell { ctx, pages: PAGES.iter().map(|p| pages::make(p.0)).collect(), page, overlays: vec![], marks, look, started: false };
+        let mut s = Shell { ctx, pages: PAGES.iter().map(|p| pages::make(p.0)).collect(), page, overlays: vec![], look, started: false };
         if s.ctx.first_run { s.overlays.push(crate::welcome::open()); }
         s.told(args);
         s
@@ -232,18 +234,15 @@ impl Shell {
         let wide = ui.anim(Id::new("side"), if narrow { 62.0 } else { 208.0 }, 200.0);
         let icons_only = wide < 130.0;
         ui.col(lay().w(wide).tall().pad(8.0).radius(24.0).bg(bg).clip(), |ui| {
-            let mark = self.marks[if text::language() == "ar" { 0 } else { 1 }].clone();
-            ui.canvas(lay().h(50.0).drag_window(), Sense::NONE, |p, _| {
-                let Some(m) = &mark else { return };
-                let s = p.size();
-                // The wordmark begins with the round mark: alone when there is no room for the letters.
-                let h = 27.0;
-                let w = h * m.aspect();
-                if icons_only {
-                    let px = m.size();
-                    let part = if text::language() == "ar" { rect(px.x - px.y * 0.52, px.y * 0.24, px.y * 0.52, px.y * 0.52) } else { rect(0.0, px.y * 0.24, px.y * 0.52, px.y * 0.52) };
-                    p.image_part(m, part, Rect::around(vec2(s.x / 2.0, 22.0), 22.0, 22.0), 0.0, 1.0);
-                } else { let r = p.flip(rect(12.0, 22.0 - h / 2.0, w, h)); p.image(m, r, 0.0, 1.0); }
+            ui.row(lay().h(50.0).pads(if icons_only { 0.0 } else { 12.0 }, 0.0, 0.0, 6.0).justify(if icons_only { Justify::Center } else { Justify::Start }).drag_window(), |ui| {
+                if !icons_only { ui.wordmark(27.0); return; }
+                // Only its round mark, where there is no room for the letters.
+                let c = ui.theme.accent_text;
+                ui.canvas(lay().size(24.0, 24.0), Sense::NONE, |p, _| {
+                    let m = p.rect().center();
+                    for n in 0..3 { p.arc(m, 9.5, n as f32 / 3.0 + 0.04, 0.25, 2.6, c); }
+                    p.circle(m, 4.0, c);
+                });
             });
             ui.scroll(lay().grow(), |ui| {
                 let y = ui.spring(Id::new("nav-pill"), self.page as usize as f32 * 40.0);
@@ -286,6 +285,7 @@ impl Shell {
 impl App for Shell {
     fn frame(&mut self, ui: &mut Ui) {
         if !self.started { let p = self.page; self.go(p); }
+        if self.ctx.first_frame { self.ctx.first_frame = false; crate::instance::claim(ui.window().handle()); }
         self.ctx.engine.frame(ui);
         self.ctx.clips.frame(ui);
         if self.ctx.engine.save_failed() { ui.toast(Toast::bad(t("bar.notSaved"))); }
@@ -335,7 +335,8 @@ impl App for Shell {
         self.overlays.clear();
         true
     }
-    fn message(&mut self, _hwnd: HWND, msg: u32, _w: WPARAM, l: LPARAM) -> Option<LRESULT> {
+    fn message(&mut self, _hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
+        if msg == WM_SIZE && w.0 as u32 == SIZE_MINIMIZED { for o in &mut self.overlays { o.hidden(); } }
         let args = crate::instance::received(msg, l)?;
         self.told(Args::parse(&args));
         self.ctx.waker.wake();

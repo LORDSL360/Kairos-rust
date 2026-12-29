@@ -188,6 +188,9 @@ impl Item {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TextStyle { #[default] Plain, Box, Shadow, Outline, Glow, Neon, Pill, Words }
+/// Where a text's lines stand in its box: its start is the right for one written right to left.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TextAlign { #[default] Center, Start, End }
 /// How a text comes in or goes out.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Motion { #[default] None, Fade, Rise, Side, Pop, Type, Bounce }
@@ -203,6 +206,11 @@ pub struct Text {
     pub size: f64,
     #[serde(default, skip_serializing_if = "default")]
     pub style: TextStyle,
+    /// The colour of its style's other part: the box or pill, the outline, the shadow, the word being said. None: the style's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub second: Option<String>,
+    #[serde(default, skip_serializing_if = "default")]
+    pub align: TextAlign,
     /// The key of one of [`FONTS`].
     #[serde(default)]
     pub font: String,
@@ -219,6 +227,13 @@ pub struct Text {
     /// The sound track a caption was heard in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+}
+
+impl Default for Text {
+    fn default() -> Text {
+        Text { text: String::new(), rect: Rect::default(), color: "#FFFFFF".into(), size: 0.08, style: TextStyle::Plain, second: None, align: TextAlign::Center, font: String::new(),
+            come: Motion::None, go: Motion::None, group: None, words: None, source: None }
+    }
 }
 
 /// What a text's coming in and going out make of it: to multiply (opacity, scale) and to add (dx, dy).

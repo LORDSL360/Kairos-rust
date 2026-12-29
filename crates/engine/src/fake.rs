@@ -36,7 +36,7 @@ impl Video {
         let key = self.key.swap(false, Relaxed) || s.since_key >= self.config.gop_frames;
         s.since_key = if key { 1 } else { s.since_key + 1 };
         s.n += 1;
-        let size = (self.config.rate.max_kbps() as usize * 125 * self.config.fps.1 as usize / self.config.fps.0.max(1) as usize * 9 / 10).max(16);
+        let size = (self.config.rate.max_kbps() as usize * 125 * self.config.fps.1 as usize / self.config.fps.0.max(1) as usize * 97 / 100).max(16);
         let mut data = ((size - 4) as u32).to_be_bytes().to_vec();
         data.push(if key { 0x65 } else { 0x41 });
         while data.len() < size { s.seed ^= s.seed << 13; s.seed ^= s.seed >> 7; s.seed ^= s.seed << 17; let b = s.seed.to_le_bytes(); data.extend(&b[..b.len().min(size - data.len())]); }

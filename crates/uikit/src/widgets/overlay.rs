@@ -175,10 +175,10 @@ impl Ui {
     }
     pub(crate) fn show_dragged(&mut self) {
         let Some(d) = &self.drag else { return };
-        let (words, icon, at) = (d.label.clone(), d.icon, self.pos + vec2(if self.rtl { -12.0 } else { 12.0 }, 12.0));
+        let (words, at) = (d.label.clone(), self.pos + vec2(if self.rtl { -12.0 } else { 12.0 }, 12.0));
         let t = &self.theme;
         let l = lay().pad_xy(12.0, 6.0).gap(8.0).radius(14.0).bg(t.flyout_raised).stroke(t.accent, 1.0).shadow(16.0).fade(0.94);
-        self.layer(Id::new("dragged"), Place::At(at), false, Kind::Row, l, Sense::NONE, |ui| { let c = ui.theme.accent_text; if let Some(i) = icon { ui.icon(i, 16.0, c); } if !words.is_empty() { ui.text(Text::new(words).medium()); } });
+        self.layer(Id::new("dragged"), Place::At(at), false, Kind::Row, l, Sense::NONE, |ui| { if !words.is_empty() { ui.text(Text::new(words).medium()); } });
     }
     pub(crate) fn show_toasts(&mut self) {
         if self.toasts.is_empty() { return; }

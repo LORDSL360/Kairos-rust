@@ -31,10 +31,11 @@ impl Recorder {
     pub fn start(path: PathBuf, tracks: Vec<TrackInfo>, meta: FileMeta, done: impl FnOnce(Done) + Send + 'static) -> io::Result<Recorder> {
         if let Some(dir) = path.parent() { std::fs::create_dir_all(dir)?; }
         let file = std::fs::OpenOptions::new().write(true).read(true).create_new(true).open(&path)?;
+        let sound = tracks.len() > 1;
         let muxer = Muxer::new(file, tracks, meta)?;
         let shared = Arc::new(Shared { queue: Mutex::default(), more: Condvar::new(), bytes: AtomicU64::new(0), length: AtomicU64::new(0) });
         let (s, p) = (shared.clone(), path.clone());
-        std::thread::Builder::new().name("Recording".into()).stack_size(256 << 10).spawn(move || done(run(&s, muxer, p)))?;
+        std::thread::Builder::new().name("Recording".into()).stack_size(256 << 10).spawn(move || done(run(&s, muxer, p, sound)))?;
         Ok(Recorder { shared, path })
     }
     fn change(&self, f: impl FnOnce(&mut Queue)) { f(&mut self.shared.queue.lock().unwrap_or_else(|e| e.into_inner())); self.shared.more.notify_one(); }
@@ -55,10 +56,12 @@ impl Recorder {
     pub fn seconds(&self) -> f64 { self.shared.length.load(Relaxed) as f64 / 1000.0 }
 }
 
-fn run(s: &Shared, muxer: Muxer<File>, path: PathBuf) -> Done {
+fn run(s: &Shared, muxer: Muxer<File>, path: PathBuf, sound: bool) -> Done {
     unsafe { let _ = windows::Win32::System::Threading::SetThreadPriority(windows::Win32::System::Threading::GetCurrentThread(), windows::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL); }
     let mut w = Writer { muxer, state: State::Run, offset: 0, end: 0, floor: Ticks::MIN, first: None };
     let mut marks: Vec<Ticks> = vec![];
+    // How far the picture and the sound have come.
+    let mut seen = [Ticks::MIN; 2];
     let error = loop {
         let mut q = s.queue.lock().unwrap_or_else(|e| e.into_inner());
         if q.packets.len() < MANY && q.bytes < LOTS && q.stop.is_none() {
@@ -72,6 +75,7 @@ fn run(s: &Shared, muxer: Muxer<File>, path: PathBuf) -> Done {
         let stuck = q.bytes > STUCK;
         q.bytes = 0;
         drop(q);
+        for p in &packets { let s = &mut seen[(p.track > 0) as usize]; *s = (*s).max(p.pts + p.duration); }
         if let Some(at) = pause { w.pause(at); }
         let failed = packets.iter().try_for_each(|p| if stop.is_some_and(|t| p.pts >= t) { Ok(()) } else { w.packet(p) }).err();
         if let Some(from) = resume { w.resume(from); }
@@ -82,7 +86,7 @@ fn run(s: &Shared, muxer: Muxer<File>, path: PathBuf) -> Done {
         if let Some(e) = failed { break Some(e); }
         if let Some(t) = stop {
             // The picture and the sound of its last moment are still on their way.
-            if packets.iter().any(|p| p.track == 0 && p.pts >= t) || now() - t > SECOND * 3 / 2 { break None; }
+            if seen[0] >= t && (!sound || seen[1] >= t) || now() - t > SECOND * 3 / 2 { break None; }
             std::thread::sleep(Duration::from_millis(20));
         }
     };

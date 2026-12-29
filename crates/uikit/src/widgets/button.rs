@@ -107,7 +107,7 @@ impl Ui {
         let (h, p, lit) = (self.fade(id.with("h"), r.hovered), self.anim(id.with("p"), (r.down && r.hovered) as u8 as f32, 90.0), self.fade(id.with("on"), on));
         let t = &self.theme;
         let bg = Color::CLEAR.mix(t.icon_hover, h).mix(t.press_fill, p).mix(t.accent_chosen, lit);
-        let ink = t.text2.mix(t.text, h).mix(if t.light { t.accent_text } else { t.accent_text }, lit);
+        let ink = t.text2.mix(t.text, h).mix(t.accent_text, lit);
         self.canvas_id(id, lay().size(size, size).radius(size / 2.0).bg(bg).zoom(1.0 - 0.04 * p), sense, |c, _| {
             let s = if size >= 32.0 { 18.0 } else { (size * 0.58).round() };
             c.icon(icon, Rect::around(c.rect().center(), s, s), ink);

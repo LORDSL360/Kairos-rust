@@ -276,7 +276,7 @@ impl Tree {
         let kids = self.flow(i);
         match kind {
             Kind::Row => {
-                let items: Vec<Item> = kids.iter().map(|&k| { let c = &self.nodes[k as usize]; Item::new(c.wlen(kind), c.min_w, c.pref_w, c.lay.min.x, c.lay.max.x, inner, true) }).collect();
+                let items: Vec<Item> = kids.iter().map(|&k| { let c = &self.nodes[k as usize]; Item::new(c.wlen(kind), c.min_w, c.pref_w, c.lay.min.x, c.lay.max.x, inner) }).collect();
                 for (&k, w) in kids.iter().zip(share(items, inner - l.gap.x * (kids.len() as f32 - 1.0).max(0.0))) { self.set_w(k, w, f); }
             }
             Kind::Grid(..) => {
@@ -366,7 +366,7 @@ impl Tree {
                 let c = &self.nodes[k as usize];
                 // Only what scrolls gives way when there is no room.
                 let least = if c.scroll.is_some() && !c.scroll_x { 0.0 } else { self.least_h(k) };
-                Item::new(c.hlen(kind), least, c.pref_h, c.lay.min.y, c.lay.max.y, inner, false)
+                Item::new(c.hlen(kind), least, c.pref_h, c.lay.min.y, c.lay.max.y, inner)
             }).collect();
             let room = inner - l.gap.y * (kids.len() as f32 - 1.0).max(0.0);
             if scroll {
@@ -517,7 +517,7 @@ fn start(j: Justify, room: f32, sum: f32, gap: f32, n: usize) -> (f32, f32) {
 
 struct Item { grow: f32, min: f32, pref: f32, max: f32 }
 impl Item {
-    fn new(l: Len, min: f32, pref: f32, own_min: f32, own_max: f32, inner: f32, _wide: bool) -> Item {
+    fn new(l: Len, min: f32, pref: f32, own_min: f32, own_max: f32, inner: f32) -> Item {
         let fixed = |v: f32| { let v = v.max(own_min).min(own_max); Item { grow: 0.0, min: v, pref: v, max: v } };
         match l {
             Len::Px(p) => fixed(p),
@@ -586,9 +586,9 @@ fn spot(p: Place, s: Vec2, window: Vec2, edge: f32, rtl: bool) -> (Vec2, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn px(p: f32) -> Item { Item::new(Len::Px(p), 0.0, 0.0, 0.0, f32::INFINITY, 100.0, true) }
-    fn grow(g: f32, min: f32, max: f32) -> Item { Item::new(Len::Grow(g), min, min, 0.0, max, 100.0, true) }
-    fn auto(min: f32, pref: f32) -> Item { Item::new(Len::Auto, min, pref, 0.0, f32::INFINITY, 100.0, true) }
+    fn px(p: f32) -> Item { Item::new(Len::Px(p), 0.0, 0.0, 0.0, f32::INFINITY, 100.0) }
+    fn grow(g: f32, min: f32, max: f32) -> Item { Item::new(Len::Grow(g), min, min, 0.0, max, 100.0) }
+    fn auto(min: f32, pref: f32) -> Item { Item::new(Len::Auto, min, pref, 0.0, f32::INFINITY, 100.0) }
     #[test]
     fn shares() {
         assert_eq!(share(vec![px(20.0), grow(1.0, 0.0, 1e9), grow(3.0, 0.0, 1e9)], 100.0), [20.0, 20.0, 60.0]);

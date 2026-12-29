@@ -29,7 +29,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{Interface, PCWSTR, Result, w};
+use windows::core::{Interface, PCWSTR, Result};
 use windows_core::implement;
 
 /// A program's window. Only `frame` must be written; it runs when something happened, never on its own.
@@ -474,7 +474,8 @@ fn frame_px(hwnd: HWND) -> i32 { unsafe { let d = GetDpiForWindow(hwnd); GetSyst
 unsafe extern "system" fn proc<A: App>(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         let outer = GetWindowLongPtrW(h, GWLP_USERDATA) as *const Outer<A>;
-        if msg == WM_NCCALCSIZE && wp.0 != 0 {
+        // (A window without a title bar, as under Wine, has nothing to take over.)
+        if msg == WM_NCCALCSIZE && wp.0 != 0 && (GetWindowLongPtrW(h, GWL_STYLE) as u32 & WS_CAPTION.0 == WS_CAPTION.0 || (!outer.is_null() && (*outer).full.get())) {
             // Windows keeps its edges (resizing, shadow, round corners); only the title bar's strip becomes ours.
             let r = &mut (*(lp.0 as *mut NCCALCSIZE_PARAMS)).rgrc[0];
             if !outer.is_null() && (*outer).full.get() { return LRESULT(0); }
@@ -795,5 +796,3 @@ pub fn paste_text() -> Option<String> {
         s
     }
 }
-#[allow(dead_code)]
-const _: PCWSTR = w!("");

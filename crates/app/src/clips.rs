@@ -87,6 +87,8 @@ impl Clips {
         self.change(|v| for i in v { if files.contains(&i.path) { i.starred = on; } });
         self.job(Job::Star(files, on));
     }
+    /// Reads the folder again (a file came from here, or a drive came back).
+    pub fn look(&self) { self.job(Job::Look); }
     pub fn rename(&mut self, file: PathBuf, name: String) { self.job(Job::Rename(file, name)); }
     /// Gone from the list now, from the disk after `UNDO_MS`; `undo` with this number takes it back.
     pub fn delete(&mut self, files: Vec<PathBuf>) -> u64 {
@@ -241,10 +243,12 @@ fn rename(lib: &mut Library, from: &Path, name: &str) -> std::io::Result<()> {
     if let Some(c) = camera && let Err(e) = std::fs::rename(&c, library::camera_of(&to)) { warn!("camera file: {e}"); }
     lib.renamed(from, &to)
 }
+/// GetDriveType's answer for a disk of the PC.
+const FIXED: u32 = 3;
 /// Whether what is deleted there goes to a recycle bin (a network or removable drive has none).
 pub fn has_bin(file: &Path) -> bool {
     let root: PathBuf = file.components().take(2).collect();
-    !file.to_string_lossy().starts_with(r"\\") && unsafe { GetDriveTypeW(PCWSTR(wide(root.join("")).as_ptr())) } == windows::Win32::System::WindowsProgramming_DRIVE_FIXED
+    !file.to_string_lossy().starts_with(r"\\") && unsafe { GetDriveTypeW(PCWSTR(wide(root.join("")).as_ptr())) } == FIXED
 }
 fn delete(files: &[PathBuf]) -> bool {
     let all: Vec<PathBuf> = files.iter().flat_map(|f| library::files_of(f)).filter(|f| f.exists()).collect();
@@ -277,6 +281,8 @@ fn pixels(i: images::Image) -> Pixels { Pixels { w: i.width, h: i.height, bgra: 
 pub const THUMB_W: u32 = 480;
 /// Reads a clip's or screenshot's small picture (any thread): from the disk when it was read before.
 pub fn thumb(i: &Item) -> Option<Pixels> {
+    #[cfg(debug_assertions)]
+    if i.path.starts_with(r"C:\demo") { return crate::demo::picture(&i.path, THUMB_W); }
     let file = thumbs().join(thumb_name(i));
     if let Ok(p) = images::load_fit(&file, THUMB_W, THUMB_W * 2) { return Some(pixels(p)); }
     if !i.local { return None; }
@@ -293,6 +299,8 @@ pub fn thumb(i: &Item) -> Option<Pixels> {
 pub const MOMENTS: u32 = 6;
 /// Some moments of a clip under each other in one picture, for the pointer's preview.
 pub fn moments(path: &Path) -> Option<Pixels> {
+    #[cfg(debug_assertions)]
+    if path.starts_with(r"C:\demo") { let mut p = crate::demo::picture(path, 360)?; let one = p.bgra.clone(); for _ in 1..MOMENTS { p.bgra.extend_from_slice(&one); } p.h *= MOMENTS; return Some(p); }
     media();
     let mut t = kairos_media::Thumbnailer::open(path, 360).ok()?;
     let long = t.duration();
@@ -317,14 +325,19 @@ pub fn item_of(path: &Path) -> Option<Item> {
 }
 /// A moment (milliseconds since 1970) on the user's clock.
 pub fn local(ms: i64) -> names::Stamp {
-    use windows::Win32::System::Time::*;
+    use windows::Win32::Foundation::SYSTEMTIME;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn FileTimeToSystemTime(from: *const FILETIME, to: *mut SYSTEMTIME) -> i32;
+        fn SystemTimeToTzSpecificLocalTime(zone: *const std::ffi::c_void, utc: *const SYSTEMTIME, to: *mut SYSTEMTIME) -> i32;
+    }
     let secs = ms.div_euclid(1000);
     unsafe {
         let t = (secs + 11_644_473_600) as u64 * 10_000_000;
         let f = FILETIME { dwLowDateTime: t as u32, dwHighDateTime: (t >> 32) as u32 };
-        let (mut utc, mut here) = Default::default();
+        let (mut utc, mut here): (SYSTEMTIME, SYSTEMTIME) = Default::default();
         // By that day's own rule, so a summer's clip keeps its summer time.
-        if FileTimeToSystemTime(&f, &mut utc).is_err() || SystemTimeToTzSpecificLocalTime(None, &utc, &mut here).is_err() { return names::Stamp::new(secs, 0); }
+        if FileTimeToSystemTime(&f, &mut utc) == 0 || SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut here) == 0 { return names::Stamp::new(secs, 0); }
         names::Stamp { year: here.wYear as i32, month: here.wMonth as u8, day: here.wDay as u8, hour: here.wHour as u8, minute: here.wMinute as u8, second: here.wSecond as u8 }
     }
 }

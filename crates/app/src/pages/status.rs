@@ -4,9 +4,9 @@ use crate::shell::{Ctx, Page, PageId, page_head, size_words};
 use kairos_core::ipc::{Request, Status};
 use kairos_core::library::{Item, Kind};
 use kairos_core::text::{duration, ltr, t, tf};
-use kairos_uikit::*;
+use kairos_uikit::{Kind as Look, *};
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 #[derive(Default)]
 struct Here { stamp: u64, last: Option<Item>, only_one: bool, seen: Option<String>, menu: bool }
@@ -157,19 +157,17 @@ impl Here {
         let mut act = None;
         // The keys show where there is room for them.
         let keys = ui.size().x > 1240.0;
-        let k = |s: &str| if keys { s.to_string() } else { String::new() };
         ui.row(lay().gap(10.0), |ui| {
-            if key_tip(ui, big_button(ui, &t("status.saveNow"), "scissors", &k(&h.save), Kind::Primary, ready), &h.save, keys) { act = Some("save"); }
+            if big_button(ui, &t("status.saveNow"), "scissors", &h.save, keys, Look::Primary, ready) { act = Some("save"); }
             if recording {
                 let words = ltr(&format!("{} • {}", duration(time as u64), size_words(bytes)));
-                let r = big_button(ui, &format!("{}  {}", t("status.stopRecord"), words), "stop", "", Kind::Danger, on).tip(ui, format!("{} {}", t("tray.recordStop"), ltr(&h.record)));
-                if r.clicked { act = Some("record"); }
-                if key_tip(ui, big_button(ui, &t(if rec_paused { "tray.resumeRecord" } else { "tray.pauseRecord" }), if rec_paused { "record" } else { "pause" }, "", Kind::Soft, on), &h.effective_pause(), false) { act = Some("pauseRecord"); }
-            } else if key_tip(ui, big_button(ui, &t("status.record"), "record", &k(&h.record), Kind::Soft, on), &h.record, keys) { act = Some("record"); }
-            if key_tip(ui, big_button(ui, &t("status.shot"), "camera", &k(&h.screenshot), Kind::Soft, on), &h.screenshot, keys) { act = Some("screenshot"); }
+                if big_button(ui, &format!("{}  {}", t("status.stopRecord"), words), "stop", &h.record, false, Look::Danger, on) { act = Some("record"); }
+                if big_button(ui, &t(if rec_paused { "tray.resumeRecord" } else { "tray.pauseRecord" }), if rec_paused { "record" } else { "pause" }, &h.effective_pause(), false, Look::Soft, on) { act = Some("pauseRecord"); }
+            } else if big_button(ui, &t("status.record"), "record", &h.record, keys, Look::Soft, on) { act = Some("record"); }
+            if big_button(ui, &t("status.shot"), "camera", &h.screenshot, keys, Look::Soft, on) { act = Some("screenshot"); }
             if !recording {
                 let (words, icon) = if paused { ("status.resume", "play") } else { ("status.pause", "pause") };
-                if key_tip(ui, big_button(ui, &t(words), icon, &k(&h.toggle_buffer), Kind::Soft, on && ctx.settings.replay.enabled), &h.toggle_buffer, keys) { act = Some("toggle"); }
+                if big_button(ui, &t(words), icon, &h.toggle_buffer, keys, Look::Soft, on && ctx.settings.replay.enabled) { act = Some("toggle"); }
             }
             // The other lengths to save: a menu, as each has its own key too.
             let quick = ctx.settings.replay.quick_enabled;
@@ -187,10 +185,12 @@ impl Here {
     }
 }
 
-type Kind2 = kairos_uikit::Kind;
-fn big_button(ui: &mut Ui, words: &str, icon: &str, keys: &str, kind: Kind2, on: bool) -> Response { ui.key(icon, |ui| Button::new(words).icon(icon).keys(keys).kind(kind).large().grow().enabled(on).show(ui)) }
-/// Says the key when the button itself has no room for it. Whether it was pressed.
-fn key_tip(ui: &mut Ui, r: Response, key: &str, shown: bool) -> bool { if !shown && !key.is_empty() { ui.tip(&r, ltr(key)); } r.clicked }
+/// Its key stands in it where there is room, else in its tip. Whether it was pressed.
+fn big_button(ui: &mut Ui, words: &str, icon: &str, key: &str, room: bool, kind: Look, on: bool) -> bool {
+    let r = ui.key(icon, |ui| Button::new(words).icon(icon).keys(if room { key } else { "" }).kind(kind).large().grow().enabled(on).show(ui));
+    if !room && !key.is_empty() { ui.tip(&r, ltr(key)); }
+    r.clicked
+}
 
 /// A round button over a picture.
 pub fn video_button(ui: &mut Ui, icon: &str, name: &str) -> bool {
@@ -212,11 +212,10 @@ pub fn reveal(path: &Path) {
     // Explorer with the file chosen.
     let _ = std::process::Command::new("explorer.exe").raw_arg(format!("/select,\"{}\"", path.display())).spawn();
 }
-use std::os::windows::process::CommandExt;
 
 /// The hero's picture, bigger than a card's.
 fn big(i: &Item) -> Option<Pixels> {
-    if !i.local { return clips::thumb(i); }
+    if !i.local || i.path.starts_with(r"C:\demo") { return clips::thumb(i); }
     clips::media();
     let p = match i.kind { Kind::Picture => kairos_media::images::load_fit(&i.path, 1280, 1280), Kind::Video => kairos_media::Thumbnailer::open(&i.path, 1280).and_then(|mut t| { let at = t.duration() / 2; t.near(at) }) }.ok()?;
     Some(Pixels { w: p.width, h: p.height, bgra: p.pixels })
@@ -287,5 +286,3 @@ fn choose_folder(ui: &Ui, ctx: &mut Ctx) {
     let task = crate::pages::parts::pick(ui, crate::pages::parts::Pick::Folder, Some(ctx.settings.clips()));
     ctx.put(Picking(task));
 }
-#[allow(dead_code)]
-type _Keep = Arc<()>;

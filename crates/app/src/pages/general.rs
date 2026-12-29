@@ -10,6 +10,7 @@ use kairos_share::cloud::{self, Provider};
 use kairos_share::update;
 use kairos_uikit::*;
 use std::io;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 
 #[path = "report.rs"]
@@ -79,7 +80,7 @@ impl GeneralPage {
             match r {
                 Ok(p) => {
                     ui.toast(Toast::good(tf("status.reportSaved", &[&ltr(&p.file_name().unwrap_or_default().to_string_lossy())])));
-                    let _ = std::process::Command::new("explorer.exe").arg(format!("/select,{}", p.display())).spawn();
+                    let _ = std::process::Command::new("explorer.exe").raw_arg(format!("/select,\"{}\"", p.display())).spawn();
                 }
                 Err(e) => { warn!("report: {e}"); ui.toast(Toast::bad(t("error.generic"))); }
             }
@@ -293,7 +294,7 @@ fn swatch(ui: &mut Ui, words: &str, c: Option<Color>, first: bool, on: bool) -> 
 }
 /// Two colours by chance: any hue, the second 40 to 160 degrees from it, rich, never grey.
 fn by_chance() -> (Color, Color) {
-    let b: [u8; 7] = kairos_win::hash::random();
+    let b: [u8; 7] = kairos_win::hash::random().unwrap_or([200, 90, 1, 128, 128, 128, 128]);
     let k = |n: usize| b[n] as f32 / 255.0;
     let hue = k(0) * 360.0;
     let turn = (40.0 + k(1) * 120.0) * if b[2] & 1 == 0 { -1.0 } else { 1.0 };

@@ -144,13 +144,14 @@ impl Painter {
         unsafe {
             let size = (t.size * h).max(1.) as f32;
             let (left, top, bw, bh) = ((t.rect.x * w) as f32, (t.rect.y * h) as f32, (t.rect.w * w) as f32, (t.rect.h * h) as f32);
-            let origin = Vector2 { x: left, y: top + (bh - m.height) / 2. };
+            let origin = Vector2 { x: left + Letters::inset(t, h) as f32, y: top + (bh - m.height) / 2. };
             let own = color(&t.color);
+            let second = t.second.as_deref().and_then(parse_color);
             let brush = |c: D2D1_COLOR_F| self.dc.CreateSolidColorBrush(&c, None);
             let round = match t.style { TextStyle::Box => 0.18, TextStyle::Pill => 0.5, _ => 0. };
             if round > 0. {
                 let r = D2D_RECT_F { left, top, right: left + bw, bottom: top + bh };
-                self.dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: bh.min(bw) * round, radiusY: bh.min(bw) * round }, &brush(BACKING)?);
+                self.dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: bh.min(bw) * round, radiusY: bh.min(bw) * round }, &brush(second.map_or(BACKING, |c| rgb(c, 0.9)))?);
             }
             // Places in the text as DirectWrite counts them.
             let utf16 = |bytes: usize| t.text[..bytes].encode_utf16().count() as u32;
@@ -165,7 +166,8 @@ impl Painter {
                 l.Draw(None, &r, origin.x + dx, origin.y + dx)?;
                 Ok(r.cast_object::<Shapes>()?.made.take())
             };
-            let edge = if is_light(own) { [0; 3] } else { [255; 3] };
+            let word = t.style == TextStyle::Words;
+            let edge = second.filter(|_| !word).unwrap_or(if is_light(own) { [0; 3] } else { [255; 3] });
             let edged = |all: &[ID2D1Geometry], c: D2D1_COLOR_F, width: f32| -> Result<()> {
                 let b = brush(c)?;
                 for g in all { self.dc.DrawGeometry(g, &b, (size * width).max(1.), &self.round); }
@@ -195,7 +197,7 @@ impl Painter {
             }
             if let Some(word) = state.lit.clone().filter(|r| r.end <= state.typed) {
                 let from = utf16(word.start);
-                l.SetDrawingEffect(&brush(rgb(if own == LIT { [255; 3] } else { LIT }, 1.))?, DWRITE_TEXT_RANGE { startPosition: from, length: utf16(word.end) - from })?;
+                l.SetDrawingEffect(&brush(rgb(second.unwrap_or(if own == LIT { [255; 3] } else { LIT }), 1.))?, DWRITE_TEXT_RANGE { startPosition: from, length: utf16(word.end) - from })?;
             }
             self.dc.DrawTextLayout(origin, l, &brush(rgb(own, 1.))?, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
             Ok(())
@@ -270,17 +272,19 @@ impl Letters {
         unsafe {
             let f = self.write.CreateTextFormat(&HSTRING::from(font.family), own, DWRITE_FONT_WEIGHT(font.weight as i32), DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, (t.size * h).max(1.) as f32,
                 &HSTRING::from(if t.rtl() { "ar" } else { "en-us" }))?;
-            f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            f.SetTextAlignment(match t.align { TextAlign::Center => DWRITE_TEXT_ALIGNMENT_CENTER, TextAlign::Start => DWRITE_TEXT_ALIGNMENT_LEADING, TextAlign::End => DWRITE_TEXT_ALIGNMENT_TRAILING })?;
             f.SetReadingDirection(if t.rtl() { DWRITE_READING_DIRECTION_RIGHT_TO_LEFT } else { DWRITE_READING_DIRECTION_LEFT_TO_RIGHT })?;
             let text: Vec<u16> = t.text.encode_utf16().collect();
-            self.write.CreateTextLayout(&text, &f, (t.rect.w * w).max(1.) as f32, 100_000.)
+            self.write.CreateTextLayout(&text, &f, (t.rect.w * w - 2. * Self::inset(t, h)).max(1.) as f32, 100_000.)
         }
     }
+    /// How far from its box's sides (pixels) a text that is not centred stands.
+    pub fn inset(t: &Text, h: f64) -> f64 { if t.align == TextAlign::Center { 0. } else { t.size * h * 0.5 } }
     /// How big a text's box is for its letters on a frame of this size, as shares of it; `most`: no wider than this.
     pub fn text_box(&self, t: &Text, frame: (f64, f64), most: f64) -> Result<(f64, f64)> {
         let (w, h) = frame;
         let pad = t.size * h * 0.5;
-        let mut own = t.clone();
+        let mut own = Text { align: TextAlign::Center, ..t.clone() };
         if own.text.is_empty() { own.text = "Aa".into(); }
         own.rect.w = (most - pad * 2. / w).max(0.01);
         let mut m = DWRITE_TEXT_METRICS::default();
@@ -292,7 +296,7 @@ impl Letters {
 fn hash_of(w: &What, h: &mut DefaultHasher) {
     let bits = |v: &[f64], h: &mut DefaultHasher| v.iter().for_each(|v| v.to_bits().hash(h));
     match w {
-        What::Text(t) => { (0u8, &t.text, &t.color, t.style, &t.font).hash(h); bits(&[t.rect.x, t.rect.y, t.rect.w, t.rect.h, t.size], h); }
+        What::Text(t) => { (0u8, &t.text, &t.color, &t.second, t.align, t.style, &t.font).hash(h); bits(&[t.rect.x, t.rect.y, t.rect.w, t.rect.h, t.size], h); }
         What::Stroke(s) => { (1u8, &s.color, s.strokes.len()).hash(h); bits(&[s.width], h); for l in &s.strokes { l.len().hash(h); l.iter().for_each(|p| bits(&[p.x, p.y], h)); } }
         What::Shape(s) => { (2u8, s.kind, &s.color).hash(h); bits(&[s.from.x, s.from.y, s.to.x, s.to.y, s.width], h); }
         _ => {}

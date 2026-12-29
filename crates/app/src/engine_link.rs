@@ -49,6 +49,7 @@ pub struct EngineLink {
     /// The original Kairos runs too: its keys are the same.
     original: bool,
     started: bool,
+    typed: f64,
     to: Option<Sender<Job>>,
     thread: Option<std::thread::JoinHandle<()>>,
     shared: Arc<Shared>,
@@ -60,7 +61,7 @@ impl EngineLink {
         let (to, jobs) = channel();
         let s = shared.clone();
         let thread = if demo { None } else { std::thread::Builder::new().name("engine link".into()).stack_size(512 << 10).spawn(move || run(&s, &jobs, &waker)).inspect_err(|e| warn!("engine link: {e}")).ok() };
-        EngineLink { status: None, caps: None, levels: vec![], load: None, error: None, save_failed: false, known: demo, original: false, started: demo, to: thread.is_some().then_some(to), thread, shared }
+        EngineLink { status: None, caps: None, levels: vec![], load: None, error: None, save_failed: false, known: demo, original: false, started: demo, typed: -9.0, to: thread.is_some().then_some(to), thread, shared }
     }
     /// For a picture of a page.
     #[cfg(debug_assertions)]
@@ -85,6 +86,12 @@ impl EngineLink {
     pub fn action(&self, id: &str) { self.send(Request::Action { id: id.into() }); }
     pub fn ask_caps(&self) { self.send(Request::Caps); }
     pub fn save(&self, s: &Settings) { self.job(Job::Save(Box::new(s.clone()))); }
+    /// A hotkey box listens: said in every frame meanwhile, so keys typed there run nothing.
+    pub fn typing(&mut self, ui: &mut Ui) {
+        // The recorder forgets it after a few seconds by itself.
+        if ui.time() - self.typed > 1.5 { self.typed = ui.time(); self.send(Request::Typing { on: true }); }
+        ui.repaint_after(1500);
+    }
     pub fn start(&self) { self.job(Job::Start); }
     /// Sound levels, some 15 a second, as long as this is said in every frame.
     pub fn want_levels(&self) {

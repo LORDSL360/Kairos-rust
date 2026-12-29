@@ -86,7 +86,9 @@ pub(crate) struct Fonts {
 }
 impl Fonts {
     pub fn new() -> Result<Fonts> {
-        let f: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
+        // Shared: one cache of glyphs for the whole program. Wine's shared one breaks when two threads use it.
+        let kind = if crate::gpu::under_wine() { DWRITE_FACTORY_TYPE_ISOLATED } else { DWRITE_FACTORY_TYPE_SHARED };
+        let f: IDWriteFactory = unsafe { DWriteCreateFactory(kind)? };
         let own = own_fonts(&f).inspect_err(|e| kairos_core::warn!("own fonts: {e}")).ok();
         // Grey smoothing with a little more contrast than Windows's default: small light words on dark cards stay crisp.
         let params = f.cast::<IDWriteFactory2>().ok().and_then(|f2| unsafe {

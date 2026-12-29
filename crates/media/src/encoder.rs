@@ -605,11 +605,13 @@ impl Grid {
 
 /// Watches what the encoder really writes. Quality: a scene too rich for the cap gets a coarser QP until it calms down.
 /// Bitrate: the average asked of the encoder is trimmed until the measured one is the chosen one.
-struct Meter { rate: RateMode, since: Option<Ticks>, bits: f64, extra: u32, trim: f64, all: f64, spans: u32 }
+struct Meter { rate: RateMode, since: Option<Ticks>, bits: f64, extra: u32,
+    /// How much more than it writes the encoder must be asked for, lastingly; and what was asked last.
+    gain: f64, trim: f64, all: f64, spans: u32 }
 #[derive(Debug, PartialEq)]
 enum Turn { Coarser { cq: u32, extra: u32 }, Mean(u32) }
 impl Meter {
-    fn new(rate: RateMode) -> Meter { Meter { rate, since: None, bits: 0.0, extra: 0, trim: 1.0, all: 0.0, spans: 0 } }
+    fn new(rate: RateMode) -> Meter { Meter { rate, since: None, bits: 0.0, extra: 0, gain: 1.0, trim: 1.0, all: 0.0, spans: 0 } }
     fn set(&mut self, rate: RateMode) { if rate != self.rate { *self = Meter::new(rate); } }
     fn add(&mut self, at: Ticks, bytes: usize) -> Option<Turn> {
         let since = *self.since.get_or_insert(at);
@@ -632,13 +634,18 @@ impl Meter {
             }
             RateMode::Bitrate { kbps } => {
                 let want = kbps as f64 * 1000.0;
+                // A still picture needs no bits and gets none: nothing to make up for afterwards.
+                if rate < want * 0.7 { return None; }
+                // The last minute counts; what is older is done with.
+                if self.spans >= 30 { (self.all, self.spans) = (self.all * 29.0 / 30.0, 29); }
                 (self.all, self.spans) = (self.all + rate, self.spans + 1);
                 let mean = self.all / self.spans as f64;
                 // Encoders settle over their first seconds by themselves.
-                if self.spans < 2 || want <= 0.0 || (mean / want - 1.0).abs() < 0.015 { return None; }
-                // What is off so far, spread over the next ten seconds; within bounds, as a still picture cannot take its bits.
+                if self.spans < 2 || want <= 0.0 || rate <= 0.0 { return None; }
+                self.gain = (self.gain * (want * self.trim / self.gain / rate).powf(0.3)).clamp(0.8, 1.25);
+                // What is off so far goes over the next ten seconds.
                 let owed = (want - mean) * self.spans as f64 / 5.0;
-                let trim = ((want + owed) / want).clamp(0.85, 1.1);
+                let trim = (self.gain + owed / want).clamp(0.8, 1.25);
                 if (trim - self.trim).abs() < 0.01 { return None; }
                 self.trim = trim;
                 Some(Turn::Mean((kbps as f64 * trim).round() as u32))
@@ -737,7 +744,7 @@ fn prepare(gpu: &Gpu, c: &EncoderConfig, mft: IMFTransform, control: eAVEncCommo
             }
             RateMode::Bitrate { kbps } => {
                 // The mean is in the output type as well, for encoders without the property.
-                p.set("MaxBitRate", &CODECAPI_AVEncCommonMaxBitRate, bps(kbps + kbps / 10));
+                p.set("MaxBitRate", &CODECAPI_AVEncCommonMaxBitRate, bps(kbps + kbps / 4));
                 p.set("MeanBitRate", &CODECAPI_AVEncCommonMeanBitRate, bps(kbps));
                 p.set("BufferSize", &CODECAPI_AVEncCommonBufferSize, bps(kbps));
             }
@@ -835,7 +842,7 @@ mod tests {
         fn GetValue(&self, k: *const GUID) -> Result<VARIANT> { let k = unsafe { *k }; lock(&self.inside).set.iter().rev().find(|s| s.0 == k).map(|s| s.1.0.clone()).ok_or_else(|| E_FAIL.into()) }
         fn SetValue(&self, k: *const GUID, v: *const VARIANT) -> Result<()> {
             let (k, mut v) = unsafe { (*k, (*v).clone()) };
-            let n = u32::try_from(&v).unwrap_or(0);
+            let n = mft::number(&v).unwrap_or(0) as u32;
             if self.how.no_b && k == CODECAPI_AVEncMPVDefaultBPictureCount && n > 0 { return Err(E_FAIL.into()); }
             if self.how.no_quality && k == CODECAPI_AVEncCommonRateControlMode && n == 3 { return Err(E_FAIL.into()); }
             if self.how.slow && k == CODECAPI_AVEncCommonMeanBitRate { v = n.min(5_000_000).into(); }

@@ -72,7 +72,7 @@ fn clip() -> Project {
     Project::new(vec![kairos_core::edit::Source { file: "clip.mp4".into(), seconds: 20., width: W, height: H, fps: 60., ..Default::default() }])
 }
 fn text(words: &str, style: TextStyle, font: &str, x: f64, y: f64, w: f64, size: f64) -> Item {
-    Item::new(0., 20., What::Text(Text { text: words.into(), rect: Rect::new(x, y, w, size * 1.7), color: "#FFFFFF".into(), size, style, font: font.into(), come: Motion::None, go: Motion::None, group: None, words: None, source: None }))
+    Item::new(0., 20., What::Text(Text { text: words.into(), rect: Rect::new(x, y, w, size * 1.7), color: "#FFFFFF".into(), size, style, font: font.into(), come: Motion::None, go: Motion::None, group: None, words: None, source: None, ..Text::default() }))
 }
 const RED: [i32; 3] = [229, 38, 26];
 

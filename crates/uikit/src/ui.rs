@@ -74,7 +74,7 @@ pub(crate) struct Acts {
     pub drag_started: Id, pub drag_ended: Id, pub delta: Vec2, pub wheel: Vec2, pub wheel_id: Id,
     pub keys: Vec<Key>, pub text: String, pub released: bool, pub any: bool,
 }
-pub(crate) struct Dragged { pub what: Box<dyn Any>, pub label: String, pub icon: Option<&'static str> }
+pub(crate) struct Dragged { pub what: Box<dyn Any>, pub label: String }
 
 /// A short notice at the window's bottom.
 #[derive(Clone, Debug)]
@@ -752,7 +752,7 @@ impl Ui {
     // ---- Dragging ----
 
     /// Starts dragging `what` when this widget's drag starts (`Sense::DRAG`); `label` follows the pointer.
-    pub fn drag<T: 'static>(&mut self, r: &Response, label: &str, what: impl FnOnce() -> T) { if r.drag_started { self.drag = Some(Dragged { what: Box::new(what()), label: label.into(), icon: None }); } }
+    pub fn drag<T: 'static>(&mut self, r: &Response, label: &str, what: impl FnOnce() -> T) { if r.drag_started { self.drag = Some(Dragged { what: Box::new(what()), label: label.into() }); } }
     /// What is being dragged, if it is a `T`.
     pub fn dragging<T: 'static>(&self) -> Option<&T> { self.drag.as_ref()?.what.downcast_ref() }
     /// A `T` is held over this widget (`Sense::DROP`).

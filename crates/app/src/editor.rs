@@ -18,7 +18,7 @@ impl Overlay for Editor {
             match o {
                 Out::Close => on = false,
                 Out::Share(f) => ctx.open_share(vec![f]),
-                Out::Saved(f) => ctx.clips.saved(&f),
+                Out::Saved(_) => ctx.clips.look(),
                 Out::Play(f) => ctx.open_player(f),
             }
         }

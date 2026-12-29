@@ -4,7 +4,7 @@ use kairos_core::packet::Codec;
 use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{CoTaskMemFree, IAgileObject};
-use windows::Win32::System::Variant::VARIANT;
+use windows::Win32::System::Variant::*;
 use windows::core::{GUID, Interface, PWSTR, Result};
 
 /// A Media Foundation object used from another thread than its maker's: they are all free-threaded, the bindings only do not say so.
@@ -113,6 +113,23 @@ pub fn encoder_name(vendor: Option<u32>, friendly: &str, software: bool) -> Stri
     }
 }
 
+/// A whole number in a VARIANT (read here: Windows's own conversion would load another library for it).
+pub fn number(v: &VARIANT) -> Option<u64> {
+    unsafe {
+        let n = &v.Anonymous.Anonymous.Anonymous;
+        match v.vt() {
+            VT_UI1 => Some(n.bVal as u64),
+            VT_UI2 => Some(n.uiVal as u64),
+            VT_UI4 | VT_UINT => Some(n.ulVal as u64),
+            VT_I4 | VT_INT => u64::try_from(n.lVal).ok(),
+            VT_UI8 => Some(n.ullVal),
+            VT_I8 => u64::try_from(n.llVal).ok(),
+            VT_BOOL => Some(n.boolVal.as_bool() as u64),
+            _ => None,
+        }
+    }
+}
+
 /// Encoder properties. Which exist differs by maker, so each is a wish; what was refused is kept for one log line.
 pub struct Props { api: Option<ICodecAPI>, pub refused: Vec<&'static str> }
 impl Props {
@@ -124,12 +141,12 @@ impl Props {
         done
     }
     /// What a property is now, when the encoder says.
-    pub fn get(&self, key: &GUID) -> Option<u32> { unsafe { self.api.as_ref()?.GetValue(key).ok() }.and_then(|v| u32::try_from(&v).ok()) }
+    pub fn get(&self, key: &GUID) -> Option<u32> { unsafe { self.api.as_ref()?.GetValue(key).ok() }.and_then(|v| number(&v)).map(|v| v.min(u32::MAX as u64) as u32) }
     /// The highest value a property takes, when the encoder says.
     pub fn highest(&self, key: &GUID) -> Option<u64> {
         let (mut low, mut high, mut step) = (VARIANT::default(), VARIANT::default(), VARIANT::default());
         unsafe { self.api.as_ref()?.GetParameterRange(key, &mut low, &mut high, &mut step).ok()?; }
-        u64::try_from(&high).ok().or_else(|| u32::try_from(&high).ok().map(u64::from)).filter(|&v| v > 0)
+        number(&high).filter(|&v| v > 0)
     }
 }
 

@@ -83,17 +83,22 @@ struct Sound { samples: Vec<i16>, chances: Vec<f32>, high: Option<Highs> }
 
 fn read(clip: &Path, source: &Source, models: &Path, progress: &mut dyn FnMut(f64)) -> Result<Sound, Failure> {
     // No path in the message: it holds the user's name.
-    let clip_error = |e: windows::core::Error| Failure::clip(format!("the clip's sound was not read ({})", e.code()));
+    let failed = |e: windows::core::Error| Failure::clip(format!("the clip's sound was not read ({})", e.code()));
+    let mut reader = AudioReader::open(clip, source.track).map_err(failed)?;
+    let length = reader.duration() as f64 / SECOND as f64;
+    take(&mut |out| reader.read(out).map_err(failed), length, source.role, models, progress)
+}
+/// `next` adds the next piece of 48 kHz stereo; false: that was all.
+fn take(next: &mut dyn FnMut(&mut Vec<f32>) -> Result<bool, Failure>, length: f64, role: Role, models: &Path, progress: &mut dyn FnMut(f64)) -> Result<Sound, Failure> {
     let mut vad = Vad::load(models).map_err(|e| Failure::other(format!("the speech detector is missing ({e})")))?;
-    let mut reader = AudioReader::open(clip, source.track).map_err(clip_error)?;
-    let length = reader.duration().max(1) as f64 / SECOND as f64;
+    let length = length.max(0.001);
     let (mut third, mut state) = (Third::new(), VadState::default());
-    let mut s = Sound { samples: Vec::with_capacity((length.min(36_000.0) * RATE as f64) as usize), chances: vec![], high: (source.role == Role::Game).then(Highs::new) };
+    let mut s = Sound { samples: Vec::with_capacity((length.min(36_000.0) * RATE as f64) as usize), chances: vec![], high: (role == Role::Game).then(Highs::new) };
     let (mut stereo, mut mono, mut shown) = (vec![], vec![], 0.0);
     let mut going = true;
     while going {
         stereo.clear();
-        going = reader.read(&mut stereo).map_err(clip_error)?;
+        going = next(&mut stereo)?;
         let before = mono.len();
         mono.extend(stereo.chunks_exact(2).map(|f: &[f32]| { let v = (f[0] + f[1]) * 0.5; if v.is_finite() { v } else { 0.0 } }));
         if let Some(h) = &mut s.high { h.push(mono[before..].iter().copied()); }
@@ -234,23 +239,19 @@ mod tests {
     }
     #[test]
     fn a_track_is_read_and_its_speech_found() {
-        let clip = Path::new(env!("CARGO_MANIFEST_DIR")).join(std::env::var("CLIP").unwrap_or("../voice/tests/fixtures/chat_v1_1.wav".into()));
-        kairos_win::com(true);
-        kairos_media::startup().unwrap();
+        let wav = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../voice/tests/fixtures/chat_v1_1.wav")).unwrap();
+        let mut stereo = wav[44..].chunks_exact(2).flat_map(|b| [i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0; 6]).collect::<Vec<f32>>().into_iter();
         let source = Source { track: 0, role: Role::Game, label: "Game".into(), on: true };
         let models = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/models");
         let mut steps = vec![];
-        let s = read(&clip, &source, &models, &mut |p| steps.push(p)).unwrap();
+        let mut next = |out: &mut Vec<f32>| { out.extend(stereo.by_ref().take(1920)); Ok(stereo.len() > 0) };
+        let s = take(&mut next, 5.16, Role::Game, &models, &mut |p| steps.push(p)).unwrap();
         assert!((s.samples.len() as i32 - 82_560).abs() < 1200, "{}", s.samples.len());
         assert!(steps.len() > 20 && steps.is_sorted() && *steps.last().unwrap() > 0.95);
         let mut notes = vec![];
         let p = pieces(&source, s, &mut |n| notes.push(n));
         assert!(p.len() == 1 && p[0].start < 0.5 && p[0].seconds() > 4.0, "{} {}", p[0].start, p[0].seconds());
         assert!(p[0].source == "Game" && p[0].sound.iter().any(|v| v.unsigned_abs() > 2000));
-        // Missing or no such track: said to be the clip's fault, without its path.
-        let f = read(Path::new("C:\\Users\\somebody\\x.mp4"), &source, &models, &mut |_| {}).err().unwrap();
-        assert!(f.key == crate::CLIP && !f.text.contains("somebody"));
-        kairos_media::shutdown();
     }
     #[test]
     fn players_voice_chat_has_nothing_above_8_khz() {

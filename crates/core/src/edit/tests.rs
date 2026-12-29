@@ -6,7 +6,7 @@ fn clip(seconds: f64) -> Project {
 }
 fn text(start: f64, end: f64) -> Item {
     Item::new(start, end, What::Text(Text { text: "GG".into(), rect: Rect::new(0.1, 0.1, 0.3, 0.1), color: "#FFFFFF".into(), size: 0.06, style: TextStyle::Box, font: "cairo".into(),
-        come: Motion::None, go: Motion::None, group: None, words: None, source: None }))
+        come: Motion::None, go: Motion::None, group: None, words: None, source: None, ..Text::default() }))
 }
 fn sound(start: f64, end: f64) -> Item { Item::new(start, end, What::Sound(Sound { file: "m.wav".into(), ..Sound::default() })) }
 fn spans(p: &Project) -> String { p.parts.iter().map(|k| format!("{}..{}", (k.start * 100.).round() / 100., (k.end * 100.).round() / 100.)).collect::<Vec<_>>().join(", ") }

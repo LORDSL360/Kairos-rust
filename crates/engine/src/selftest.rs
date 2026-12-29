@@ -153,7 +153,7 @@ fn check(r: &mut Report, path: &Path, a: &Asked, seconds: f64, slack: f64) -> Re
         RateMode::Quality { cq, max_kbps } => r.check(kbps <= max_kbps as f64 * 1.1, format!("bitrate {kbps:.0} kbps, quality {cq} under its limit of {max_kbps}")),
         RateMode::Bitrate { kbps: want } => {
             let near = (kbps / want as f64 - 1.0).abs() <= 0.10;
-            r.check(near || a.still && kbps < want as f64, format!("bitrate {kbps:.0} kbps, {want} chosen{}", if near { "" } else { " (a still screen needs less)" }));
+            r.check(near || a.still && kbps < want as f64, format!("bitrate {kbps:.0} kbps, {want} chosen{}", if near || !a.still { "" } else { " (a still screen needs less)" }));
         }
     }
     let ends: Vec<f64> = (0..d.tracks().len()).filter(|&t| t != v).map(|t| d.range(t).1 as f64 / SECOND as f64).collect();
