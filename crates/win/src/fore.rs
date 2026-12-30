@@ -43,6 +43,15 @@ pub fn covers_screen(h: HWND) -> bool {
             && r.left <= m.rcMonitor.left && r.top <= m.rcMonitor.top && r.right >= m.rcMonitor.right && r.bottom >= m.rcMonitor.bottom
     }
 }
+/// Something fills the screen whose middle this is, though another screen's window may be the one in front.
+pub fn filled_at(x: i32, y: i32) -> bool {
+    unsafe {
+        let h = GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT);
+        let mut b = [0u16; 32];
+        let n = GetClassNameW(h, &mut b) as usize;
+        !h.is_invalid() && covers_screen(h) && !matches!(String::from_utf16_lossy(&b[..n]).as_str(), "Progman" | "WorkerW")
+    }
+}
 pub fn path_of(pid: u32) -> Option<PathBuf> {
     unsafe {
         let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;

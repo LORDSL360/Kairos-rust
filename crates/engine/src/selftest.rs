@@ -39,9 +39,9 @@ impl Report {
 }
 
 /// Name, the most seconds it may take beside the recording's own, what it is.
-const STEPS: [(&str, u64, &str); 14] = [
-    // These two only when they are asked for.
-    ("cost", 260, "what recording costs a game that fills the card"), ("oncpu", 180, "the same settings, recorded on the CPU"),
+const STEPS: [(&str, u64, &str); 15] = [
+    // These three only when they are asked for.
+    ("pressure", 60, "a full card for forty seconds, for the Kairos that runs"), ("cost", 260, "what recording costs a game that fills the card"), ("oncpu", 180, "the same settings, recorded on the CPU"),
     ("system", 60, "this PC"), ("desktop", 180, "the screen and the sound with the chosen settings"), ("window", 90, "one window"), ("sound", 90, "one program's sound"), ("hdr", 150, "HDR"),
     ("rates", 300, "every codec at the screen's size and higher rates"),
     ("colours", 90, "codecs and colours"), ("memory", 90, "what each part takes of the memory"), ("h264", 400, "the H.264 encoder"), ("hevc", 400, "the HEVC encoder"), ("av1", 400, "the AV1 encoder"), ("cpu", 300, "the CPU's encoder"),
@@ -64,7 +64,7 @@ pub fn run(settings: Settings, args: &[String]) -> i32 {
     let _job = end_together();
     let born = kairos_core::log::stamp(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64));
     put(&format!("Kairos {} self-test, {born} (UTC), {seconds} s, in {}", kairos_core::info::VERSION, folder.display()));
-    let steps: Vec<_> = STEPS.into_iter().filter(|s| only.as_ref().map_or(!matches!(s.0, "cost" | "oncpu"), |o| o.contains(&s.0)) && !(args.iter().any(|a| a == "--no-codecs") && ["colours", "memory", "h264", "hevc", "av1", "cpu"].contains(&s.0))).collect();
+    let steps: Vec<_> = STEPS.into_iter().filter(|s| only.as_ref().map_or(!matches!(s.0, "cost" | "oncpu" | "pressure"), |o| o.contains(&s.0)) && !(args.iter().any(|a| a == "--no-codecs") && ["colours", "memory", "h264", "hevc", "av1", "cpu"].contains(&s.0))).collect();
     let mut read = 0;
     let mut times = vec![];
     for (i, (name, most, what)) in steps.iter().enumerate() {
@@ -169,6 +169,7 @@ fn step(mut settings: Settings, args: &[String]) -> i32 {
         "system" => { system(&mut r, &settings, &folder); Ok(()) }
         "desktop" => desktop(&mut r, settings, seconds, &folder),
         "oncpu" => { settings.video.on_cpu = true; desktop(&mut r, settings, seconds, &folder) }
+        "pressure" => crate::cost::Load::start().map(|l| { let fps = l.measure(40.0).0; r.check(true, format!("the test game ran at {fps:.0} FPS")); }),
         "cost" => cost(&mut r, settings, &folder),
         "window" => window(&mut r, settings, &folder),
         "sound" => sound(&mut r, settings, &folder),

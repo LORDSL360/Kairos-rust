@@ -24,6 +24,7 @@ it talks to Windows and your graphics card directly.
 - **Pictures stay on the graphics card.** The screen is taken once per recorded frame, converted and encoded on the card's own video encoder (NVIDIA, AMD or Intel). Nothing is copied through RAM.
 - **The replay lives on the disk,** encrypted, not in RAM (RAM is a choice).
 - **It sleeps when there is nothing to do.** With *Only record while gaming* on, everything is released when no game is in front.
+- **The game goes first.** You get exactly the quality you chose. Only when a game needs the whole graphics card does Kairos encode with less effort, and if pictures are still lost, take every other frame; your quality comes back by itself (you can turn this off).
 - **Recording puts nothing into your game.** Only the ReShade looks do, in the folder of a game you add yourself, and they are taken out again when you remove it or uninstall.
 
 ## Measured
@@ -36,7 +37,7 @@ On a Core i7-12700K with an RTX 5070, Windows 11, recording the desktop at 2560Ã
 | Graphics card, 3D | 1.4 % |
 | Graphics card, video encoder | 30 % (a separate part of the card) |
 | Memory in use | 19 MB, after the first seconds (the driver reserves about 400 MB more that it does not keep in use) |
-| A game that already fills the card (some 225 FPS) | runs about 4 % slower at *Best quality*, about 2 % at the two fastest encoder speeds (`--self-test --only cost`) |
+| A game that already fills the card (some 225 FPS) | runs about 4 % slower at *Best quality*, about 3 % while Kairos holds back (`--self-test --only cost`) |
 | Pictures lost | 0 of 602, and 0 of 1,282 in a real game at 100 % of the card |
 | Saving a clip | about 0.2 s, bit for bit what was recorded |
 
@@ -63,7 +64,7 @@ With no game in front and *Only record while gaming* on, nothing is captured or 
 Download **Kairos-Setup.exe** from the [latest release](https://github.com/LORDSL360/Kairos-rust/releases/latest) and run it. No administrator rights needed.
 Windows may warn about an unknown publisher, because the setup is not signed: **More info**, then **Run anyway**.
 
-Needs Windows 10 (2004) or newer, 64-bit, and a graphics card with a video encoder.
+Needs Windows 10 (2004) or newer, 64-bit, and a graphics card with a video encoder. Without one, Kairos offers to record on the CPU, at 1080p and 30 fps at most.
 On the first run your settings, starred clips and Smart Save phrases are carried over from the original Kairos, and your clips stay where they are. Quit the original first, since both use the same keys.
 
 | Key | Does |

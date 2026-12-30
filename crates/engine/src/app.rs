@@ -702,8 +702,11 @@ impl App {
     }
     /// Under pressure the game goes first; the chosen quality comes back with the end of it.
     fn go_easy(&mut self, t: Ticks) {
-        let (on, playing) = (self.settings.video.ease && !self.settings.video.on_cpu, self.playing());
         let Engine::On(p) = &self.engine else { return };
+        // The game goes on when its player looks at another screen for a moment.
+        let r = p.want().screen.rect;
+        let playing = self.playing() || kairos_win::fore::filled_at((r.0 + r.2) / 2, (r.1 + r.3) / 2);
+        let on = self.settings.video.ease && !self.settings.video.on_cpu;
         // The card is looked at only while it matters.
         let card = if on && (playing || self.ease.step() > 0) { self.card.get_or_insert_with(|| perf::CardMeter::new(p.card())).read() } else { self.card = None; None };
         let to = if on { self.ease.look(t, self.guard.share(), card, playing) } else if self.ease.step() > 0 { self.ease = Default::default(); Some(0) } else { None };
