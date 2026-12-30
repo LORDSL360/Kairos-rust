@@ -63,12 +63,17 @@ pub fn hardware_scheduling(luid: LUID) -> bool {
     }
 }
 
+#[cfg(debug_assertions)]
+static STARTED: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
 /// How busy a card is, from two looks: the share of the time its busiest engine worked, as Task Manager shows it.
 pub struct CardMeter { luid: LUID, nodes: Vec<i64>, at: i64 }
 impl CardMeter {
     pub fn new(luid: LUID) -> CardMeter { CardMeter { luid, nodes: vec![], at: 0 } }
     /// 0 to 100; None: the first look, or Windows does not say.
     pub fn read(&mut self) -> Option<u32> {
+        // A development run says how busy it is: KAIROS_FAKE=97 for its first forty seconds.
+        #[cfg(debug_assertions)]
+        if let Some(n) = std::env::var("KAIROS_FAKE").ok().and_then(|v| v.parse().ok()).filter(|n| *n > 1) { return Some(if kairos_win::now() - *STARTED.get_or_init(kairos_win::now) < 40 * 10_000_000 { n } else { 5 }); }
         use windows::Wdk::Graphics::Direct3D::*;
         let ask = |kind, node: u32| {
             let mut q = D3DKMT_QUERYSTATISTICS { Type: kind, AdapterLuid: self.luid, ..Default::default() };

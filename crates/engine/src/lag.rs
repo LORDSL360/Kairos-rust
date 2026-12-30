@@ -30,21 +30,22 @@ impl Guard {
 /// How much Kairos holds back: 0 nothing; 1 the encoder takes its fastest way (the same size, rate and quality number); 2 the
 /// screen is looked at for every other picture only. One look every five seconds.
 #[derive(Default)]
-pub struct Ease { step: u8, full: u32, calm: u32, since: Ticks, back: Option<Ticks>, wait: u32 }
+pub struct Ease { step: u8, full: u32, calm: u32, since: Ticks, back: Option<Ticks>, wait: u32, blind: bool }
 impl Ease {
     /// Percent of the card's time.
-    const FULL: u32 = 95;
-    const FREE: u32 = 85;
+    const FULL: u32 = 92;
+    const FREE: u32 = 80;
     /// Looks in a row until it goes easier, and until it goes back.
     const DOWN: u32 = 3;
     const UP: u32 = 4;
     pub fn step(&self) -> u8 { self.step }
-    /// `lost`: the share of pictures late or lost of late (None: not known yet); `card`: how busy the card is; `playing`: a game
-    /// is in front. Some: the new step.
-    pub fn look(&mut self, t: Ticks, lost: Option<f64>, card: Option<u32>, playing: bool) -> Option<u8> {
+    /// True once: the card's number is missing.
+    pub fn blind(&mut self) -> bool { !std::mem::replace(&mut self.blind, true) }
+    /// `lost`: the share of pictures late or lost of late (None: not known yet); `card`: how busy the card is. Some: the new step.
+    pub fn look(&mut self, t: Ticks, lost: Option<f64>, card: Option<u32>) -> Option<u8> {
         let losing = lost.is_some_and(|l| l > 0.05);
-        self.full = if playing && card.is_some_and(|c| c >= Self::FULL) { self.full + 1 } else { 0 };
-        let calm = !losing && (!playing || card.is_none_or(|c| c < Self::FREE));
+        self.full = if card.is_some_and(|c| c >= Self::FULL) { self.full + 1 } else { self.full.saturating_sub(1) };
+        let calm = !losing && card.is_none_or(|c| c < Self::FREE);
         self.calm = if calm { self.calm + 1 } else { 0 };
         let to = match self.step {
             0 if losing || self.full >= Self::DOWN => 1,
@@ -71,26 +72,25 @@ mod tests {
     fn goes_easier_only_under_pressure_and_back() {
         let mut e = Ease::default();
         let mut t = 0;
-        let mut look = |e: &mut Ease, n: usize, lost: f64, card: u32, playing: bool| { for _ in 0..n { t += 5 * SECOND; e.look(t, Some(lost), Some(card), playing); } e.step() };
-        assert_eq!(look(&mut e, 50, 0.0, 90, true), 0, "a busy card is no full one");
-        assert_eq!(look(&mut e, 50, 0.0, 99, false), 0, "no game");
-        assert_eq!(look(&mut e, 2, 0.0, 99, true), 0);
-        assert_eq!(look(&mut e, 1, 0.0, 99, true), 1);
-        assert_eq!(look(&mut e, 50, 0.0, 99, true), 1, "half the pictures only when some are lost");
-        assert_eq!(look(&mut e, 5, 0.2, 99, true), 2);
-        assert_eq!(look(&mut e, 4, 0.0, 50, true), 1);
-        assert_eq!(look(&mut e, 4, 0.0, 50, true), 0);
+        let mut look = |e: &mut Ease, n: usize, lost: f64, card: u32| { for _ in 0..n { t += 5 * SECOND; e.look(t, Some(lost), Some(card)); } e.step() };
+        assert_eq!(look(&mut e, 50, 0.0, 88), 0, "a busy card is no full one");
+        assert_eq!(look(&mut e, 2, 0.0, 99), 0);
+        assert_eq!(look(&mut e, 1, 0.0, 99), 1);
+        assert_eq!(look(&mut e, 50, 0.0, 99), 1, "half the pictures only when some are lost");
+        assert_eq!(look(&mut e, 5, 0.2, 99), 2);
+        assert_eq!(look(&mut e, 4, 0.0, 50), 1);
+        assert_eq!(look(&mut e, 4, 0.0, 50), 0);
         // The game is left.
-        look(&mut e, 3, 0.0, 99, true);
-        assert_eq!(look(&mut e, 8, 0.0, 99, false), 0);
+        look(&mut e, 3, 0.0, 99);
+        assert_eq!(look(&mut e, 8, 0.0, 5), 0);
         // It comes and goes: the way back takes longer each time.
         let mut ups = vec![];
-        for _ in 0..3 { look(&mut e, 3, 0.0, 99, true); let mut n = 0; while look(&mut e, 1, 0.0, 10, true) > 0 { n += 1; } ups.push(n + 1); }
+        for _ in 0..3 { look(&mut e, 3, 0.0, 99); let mut n = 0; while look(&mut e, 1, 0.0, 10) > 0 { n += 1; } ups.push(n + 1); }
         assert!(ups[0] < ups[1] && ups[1] < ups[2], "{ups:?}");
         // Without a number for the card only lost pictures count.
         let mut e = Ease::default();
-        for i in 1..20 { assert_eq!(e.look(i * 5 * SECOND, None, None, true), None); }
-        assert_eq!(e.look(100 * SECOND, Some(0.3), None, true), Some(1));
+        for i in 1..20 { assert_eq!(e.look(i * 5 * SECOND, None, None), None); }
+        assert_eq!(e.look(100 * SECOND, Some(0.3), None), Some(1));
     }
     #[test]
     fn behind_after_twenty_seconds() {

@@ -169,7 +169,13 @@ fn step(mut settings: Settings, args: &[String]) -> i32 {
         "system" => { system(&mut r, &settings, &folder); Ok(()) }
         "desktop" => desktop(&mut r, settings, seconds, &folder),
         "oncpu" => { settings.video.on_cpu = true; desktop(&mut r, settings, seconds, &folder) }
-        "pressure" => crate::cost::Load::start().map(|l| { let fps = l.measure(40.0).0; r.check(true, format!("the test game ran at {fps:.0} FPS")); }),
+        "pressure" => screen_of(&settings).and_then(|screen| {
+            let l = crate::cost::Load::start()?;
+            let mut meter = perf::CardMeter::new(capture::adapter_of(&screen.device).and_then(|a| unsafe { a.GetDesc1().ok() }).map(|d| d.AdapterLuid).unwrap_or_default());
+            meter.read();
+            for _ in 0..8 { let fps = l.measure(5.0).0; r.line(format!("the test game runs at {fps:.0} FPS, the card is {} % busy", meter.read().map_or("?".into(), |b| b.to_string()))); }
+            Ok(())
+        }),
         "cost" => cost(&mut r, settings, &folder),
         "window" => window(&mut r, settings, &folder),
         "sound" => sound(&mut r, settings, &folder),
