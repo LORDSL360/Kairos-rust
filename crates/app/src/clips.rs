@@ -229,6 +229,9 @@ fn run(s: &Shared, waker: &Waker) {
         // A folder that was not there may be now.
         if watch.as_ref().is_none_or(|w| !w.on) { watch = Watch::new(&folder); }
         let mut items = lib.scan(&folder);
+        // Clips that found no other place: they are the user's all the same.
+        let last = kairos_core::settings::last_clips();
+        if last.is_dir() && !folder.starts_with(&last) && !last.starts_with(&folder) { items.extend(lib.scan(&last)); items.sort_by(|a, b| b.time.cmp(&a.time)); }
         publish(s, waker, &items);
         let mut told = Instant::now();
         let mut news = false;

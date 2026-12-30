@@ -42,6 +42,8 @@ const LATEST: i64 = 28_800;
 #[derive(Clone)]
 pub struct Config { pub audio: Audio, pub game_only: bool, pub voice: bool, pub start: Ticks }
 impl Config {
+    /// Some row is one program's sound alone.
+    pub fn single_programs(&self) -> bool { self.plan().rows.iter().any(|r| matches!(r.source, plan::Source::Programs) && r.kind != kairos_core::settings::AudioSourceKind::OtherSounds && r.gain > 0.0) }
     pub fn plan(&self) -> plan::Plan { plan::plan(&self.audio, processes_supported(), self.game_only, self.voice) }
 }
 pub type Out = Box<dyn FnMut(Packet) + Send>;

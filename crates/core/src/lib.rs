@@ -9,6 +9,7 @@ pub mod keys;
 pub mod library;
 pub mod log;
 pub mod marks;
+pub mod mixers;
 pub mod mp4;
 pub mod names;
 pub mod packet;

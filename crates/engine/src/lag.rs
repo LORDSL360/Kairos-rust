@@ -1,4 +1,5 @@
-//! Whether recording keeps up. It only measures, for the warning: what the user chose is what is recorded.
+//! Whether recording keeps up, and when it goes easier on a game that needs the whole card: what the user chose is what is
+//! recorded, but for the time of the pressure.
 use kairos_core::packet::{SECOND, Ticks};
 use std::collections::VecDeque;
 
@@ -26,9 +27,71 @@ impl Guard {
     pub fn reset(&mut self) { *self = Guard::default(); }
 }
 
+/// How much Kairos holds back: 0 nothing; 1 the encoder takes its fastest way (the same size, rate and quality number); 2 the
+/// screen is looked at for every other picture only. One look every five seconds.
+#[derive(Default)]
+pub struct Ease { step: u8, full: u32, calm: u32, since: Ticks, back: Option<Ticks>, wait: u32 }
+impl Ease {
+    /// Percent of the card's time.
+    const FULL: u32 = 95;
+    const FREE: u32 = 85;
+    /// Looks in a row until it goes easier, and until it goes back.
+    const DOWN: u32 = 3;
+    const UP: u32 = 4;
+    pub fn step(&self) -> u8 { self.step }
+    /// `lost`: the share of pictures late or lost of late (None: not known yet); `card`: how busy the card is; `playing`: a game
+    /// is in front. Some: the new step.
+    pub fn look(&mut self, t: Ticks, lost: Option<f64>, card: Option<u32>, playing: bool) -> Option<u8> {
+        let losing = lost.is_some_and(|l| l > 0.05);
+        self.full = if playing && card.is_some_and(|c| c >= Self::FULL) { self.full + 1 } else { 0 };
+        let calm = !losing && (!playing || card.is_none_or(|c| c < Self::FREE));
+        self.calm = if calm { self.calm + 1 } else { 0 };
+        let to = match self.step {
+            0 if losing || self.full >= Self::DOWN => 1,
+            1 if losing && t - self.since >= 20 * SECOND => 2,
+            1 if self.calm >= self.up() => 0,
+            // At half the pictures nothing is lost even on a full card: whether the step before does as well is tried now and then.
+            2 if !losing && (self.calm >= self.up() || t - self.since >= (60 << self.wait.min(4)) * SECOND) => 1,
+            _ => return None,
+        };
+        if to > self.step {
+            // The pressure came back soon: the next way back takes longer.
+            self.wait = if self.back.is_some_and(|b| t - b < 120 * SECOND) { self.wait + 1 } else { 0 };
+        } else { self.back = Some(t); }
+        (self.step, self.since, self.full, self.calm) = (to, t, 0, 0);
+        Some(to)
+    }
+    fn up(&self) -> u32 { Self::UP << self.wait.min(4) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn goes_easier_only_under_pressure_and_back() {
+        let mut e = Ease::default();
+        let mut t = 0;
+        let mut look = |e: &mut Ease, n: usize, lost: f64, card: u32, playing: bool| { for _ in 0..n { t += 5 * SECOND; e.look(t, Some(lost), Some(card), playing); } e.step() };
+        assert_eq!(look(&mut e, 50, 0.0, 90, true), 0, "a busy card is no full one");
+        assert_eq!(look(&mut e, 50, 0.0, 99, false), 0, "no game");
+        assert_eq!(look(&mut e, 2, 0.0, 99, true), 0);
+        assert_eq!(look(&mut e, 1, 0.0, 99, true), 1);
+        assert_eq!(look(&mut e, 50, 0.0, 99, true), 1, "half the pictures only when some are lost");
+        assert_eq!(look(&mut e, 5, 0.2, 99, true), 2);
+        assert_eq!(look(&mut e, 4, 0.0, 50, true), 1);
+        assert_eq!(look(&mut e, 4, 0.0, 50, true), 0);
+        // The game is left.
+        look(&mut e, 3, 0.0, 99, true);
+        assert_eq!(look(&mut e, 8, 0.0, 99, false), 0);
+        // It comes and goes: the way back takes longer each time.
+        let mut ups = vec![];
+        for _ in 0..3 { look(&mut e, 3, 0.0, 99, true); let mut n = 0; while look(&mut e, 1, 0.0, 10, true) > 0 { n += 1; } ups.push(n + 1); }
+        assert!(ups[0] < ups[1] && ups[1] < ups[2], "{ups:?}");
+        // Without a number for the card only lost pictures count.
+        let mut e = Ease::default();
+        for i in 1..20 { assert_eq!(e.look(i * 5 * SECOND, None, None, true), None); }
+        assert_eq!(e.look(100 * SECOND, Some(0.3), None, true), Some(1));
+    }
     #[test]
     fn behind_after_twenty_seconds() {
         let mut g = Guard::default();

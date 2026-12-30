@@ -53,6 +53,8 @@ pub enum Cmd {
     /// Stronger colours in the recording, 0 to 1.
     Colours(f32),
     Key,
+    /// How much to hold back (`lag::Ease`).
+    Ease(u8),
     Shot(mpsc::Sender<Result<shot::Raw>>),
     Stop,
 }
@@ -142,7 +144,7 @@ struct Stage {
     lost_told: Ticks,
     /// With a camera: the picture without it, for a camera that moves over a still screen.
     base: Option<ID3D11Texture2D>, base_pool: Option<TexturePool>,
-    camera: Option<Camera>, encoder: Encoder, out: MakeOut, camera_file: Option<EncoderConfig>, camera_encoder: Option<(Encoder, TexturePool)>, camera_failed: bool, key_due: bool,
+    camera: Option<Camera>, encoder: Encoder, out: MakeOut, camera_file: Option<EncoderConfig>, camera_encoder: Option<(Encoder, TexturePool)>, camera_failed: bool, /** Asked for then: a picture from before would not do. */ key_due: Option<Ticks>, ease: u8,
     timer: HANDLE, told: bool, any: bool,
 }
 impl Drop for Stage { fn drop(&mut self) { unsafe { let _ = CloseHandle(self.timer); } } }
@@ -169,7 +171,7 @@ impl Stage {
         let stage = Stage {
             pool: TexturePool::new(&gpu, size.0, size.1, format, 16), gpu, shared, white: c.screen.white, screen: c.screen, window: c.window, cursor: c.cursor, colours: c.colours, look: c.camera, size, hdr: e.hdr, format, interval, gop: e.gop_frames.max(1) as u64,
             source: None, retry: 0, wait: 0, window_check: 0, converter: None, painter: None, last: None, given: false, again: false, lost_told: 0, base: None, base_pool, camera, encoder, out,
-            camera_file: c.camera_file, camera_encoder: None, camera_failed: false, key_due: false, timer, told: false, any: false,
+            camera_file: c.camera_file, camera_encoder: None, camera_failed: false, key_due: None, ease: 0, timer, told: false, any: false,
         };
         Ok((stage, started))
     }
@@ -189,7 +191,9 @@ impl Stage {
             if self.sleep(at(start, tick) - t)? { return Ok(()); }
             if now() < at(start, tick) { continue; } // a command woke it
             let due = at(start, tick);
-            let fresh = self.picture(due)?;
+            // Every other picture stays as it was: nothing is copied for it, and the file's rate stays what it is.
+            let skip = self.ease >= 2 && self.interval < (SECOND / 35) as f64 && tick % 2 == 1 && self.last.is_some();
+            let fresh = !skip && self.picture(due)?;
             let shared = self.shared.clone();
             let stats = |f: fn(&Stats) -> &AtomicU64, n: u64| { f(&shared.stats).fetch_add(n, Relaxed); };
             if self.last.is_none() { (start, next, second) = (now() + interval as i64, 0, now()); continue; }
@@ -201,10 +205,12 @@ impl Stage {
                 next = tick;
             }
             while next <= tick {
-                if self.key_due || from_key >= self.gop {
+                // A little later than asked: the encoder's own grid may round the picture's time down.
+                if self.key_due.is_some_and(|t| at(start, next) >= t + SECOND / 1000) || from_key >= self.gop {
                     if next > 0 { self.encoder.request_key(); }
                     if let Some(c) = &self.camera_encoder { c.0.request_key(); }
-                    (self.key_due, from_key) = (false, 0);
+                    if self.key_due.is_some_and(|t| at(start, next) >= t + SECOND / 1000) { self.key_due = None; }
+                    from_key = 0;
                 }
                 if self.given { self.renew()?; }
                 let Some(last) = &self.last else { break };
@@ -253,7 +259,8 @@ impl Stage {
         for c in cmds {
             match c {
                 Cmd::Stop => return Ok(true),
-                Cmd::Key => self.key_due = true,
+                Cmd::Key => self.key_due = Some(now()),
+                Cmd::Ease(n) => { if (n > 0) != (self.ease > 0) { self.encoder.lighten(n > 0); } self.ease = n; }
                 Cmd::Cursor(on) => { self.cursor = on; if self.window.is_some() { self.reopen(); } }
                 Cmd::Camera(c) => self.look = c,
                 Cmd::Colours(k) => self.colours = k,
@@ -461,6 +468,13 @@ impl Encoder {
             Encoder::Card(v) => v.submit(picture, pts, duration),
             #[cfg(debug_assertions)]
             Encoder::Fake(v) => Ok(v.submit(pts, duration)),
+        }
+    }
+    fn lighten(&self, on: bool) {
+        match self {
+            Encoder::Card(v) => v.lighten(on),
+            #[cfg(debug_assertions)]
+            Encoder::Fake(_) => {}
         }
     }
     fn wait_room(&self, time: Duration) -> Result<bool> {

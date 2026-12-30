@@ -29,6 +29,7 @@ pub use export::{ExportConfig, FileExport};
 pub use gpu::Gpu;
 pub use mft::{Extension, missing_extension};
 pub use images::{Image, load_image, save_jpeg, save_png};
+pub use nvenc::driver_too_old;
 pub use play::AudioOut;
 pub use pool::{Picture, PoolTexture, TexturePool};
 pub use reader::{Frame, ReadOptions, VideoInfo, VideoReader};

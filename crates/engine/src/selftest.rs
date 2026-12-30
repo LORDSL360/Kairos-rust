@@ -39,8 +39,9 @@ impl Report {
 }
 
 /// Name, the most seconds it may take beside the recording's own, what it is.
-const STEPS: [(&str, u64, &str); 13] = [
-    ("cost", 200, "what recording costs a game that fills the card"),
+const STEPS: [(&str, u64, &str); 14] = [
+    // These two only when they are asked for.
+    ("cost", 260, "what recording costs a game that fills the card"), ("oncpu", 180, "the same settings, recorded on the CPU"),
     ("system", 60, "this PC"), ("desktop", 180, "the screen and the sound with the chosen settings"), ("window", 90, "one window"), ("sound", 90, "one program's sound"), ("hdr", 150, "HDR"),
     ("rates", 300, "every codec at the screen's size and higher rates"),
     ("colours", 90, "codecs and colours"), ("memory", 90, "what each part takes of the memory"), ("h264", 400, "the H.264 encoder"), ("hevc", 400, "the HEVC encoder"), ("av1", 400, "the AV1 encoder"), ("cpu", 300, "the CPU's encoder"),
@@ -63,7 +64,7 @@ pub fn run(settings: Settings, args: &[String]) -> i32 {
     let _job = end_together();
     let born = kairos_core::log::stamp(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64));
     put(&format!("Kairos {} self-test, {born} (UTC), {seconds} s, in {}", kairos_core::info::VERSION, folder.display()));
-    let steps: Vec<_> = STEPS.into_iter().filter(|s| only.as_ref().map_or(s.0 != "cost", |o| o.contains(&s.0)) && !(args.iter().any(|a| a == "--no-codecs") && ["colours", "memory", "h264", "hevc", "av1", "cpu"].contains(&s.0))).collect();
+    let steps: Vec<_> = STEPS.into_iter().filter(|s| only.as_ref().map_or(!matches!(s.0, "cost" | "oncpu"), |o| o.contains(&s.0)) && !(args.iter().any(|a| a == "--no-codecs") && ["colours", "memory", "h264", "hevc", "av1", "cpu"].contains(&s.0))).collect();
     let mut read = 0;
     let mut times = vec![];
     for (i, (name, most, what)) in steps.iter().enumerate() {
@@ -154,7 +155,7 @@ impl Console {
 }
 
 /// One step, in its own process.
-fn step(settings: Settings, args: &[String]) -> i32 {
+fn step(mut settings: Settings, args: &[String]) -> i32 {
     let name = args.first().map(String::as_str).unwrap_or("");
     if name == "stage" { return stage(args.get(1).and_then(|p| p.parse().ok()).unwrap_or(0)); }
     if name == "load" { return crate::cost::load(args.get(1).and_then(|p| p.parse().ok()).unwrap_or(0)); }
@@ -167,6 +168,7 @@ fn step(settings: Settings, args: &[String]) -> i32 {
     let done = match name {
         "system" => { system(&mut r, &settings, &folder); Ok(()) }
         "desktop" => desktop(&mut r, settings, seconds, &folder),
+        "oncpu" => { settings.video.on_cpu = true; desktop(&mut r, settings, seconds, &folder) }
         "cost" => cost(&mut r, settings, &folder),
         "window" => window(&mut r, settings, &folder),
         "sound" => sound(&mut r, settings, &folder),
@@ -395,14 +397,19 @@ fn cost(r: &mut Report, mut s: Settings, folder: &Path) -> Result<(), String> {
     perf::busy(true);
     // The game alone before and after each recording: a card gets warm and slower.
     let mut alone = load.measure(4.0);
-    for preset in ["p5", "p1"] {
+    let mut meter = perf::CardMeter::new(capture::adapter_of(&screen.device).and_then(|a| unsafe { a.GetDesc1().ok() }).map(|d| d.AdapterLuid).unwrap_or_default());
+    for (preset, ease) in [("p5", 0), ("p5", 1), ("p5", 2), ("p1", 0)] {
         s.video.preset = preset.into();
+        let mut busy = None;
         let mut sum = [0.0; 4];
         for _ in 0..3 {
             let want = Want { settings: s.clone(), screen: screen.clone(), window: None, game: 0, colours: 0.0, replay: true, clips: folder.into(), voice: false };
             let p = Pipeline::build(want, None, Hooks { lost: Box::new(|_| {}), ear: None }).map_err(|e| format!("the recording does not start: {e}"))?;
+            p.ease(ease);
             sleep(1.5);
+            meter.read();
             let on = load.measure(4.0);
+            busy = meter.read().or(busy);
             drop(p);
             sleep(0.7);
             let after = load.measure(4.0);
@@ -410,14 +417,14 @@ fn cost(r: &mut Report, mut s: Settings, folder: &Path) -> Result<(), String> {
             alone = after;
         }
         let less = (1.0 - sum[1] / sum[0]) * 100.0;
-        r.check(less < 8.0, format!("a game at the card's limit runs at {:.0} instead of {:.0} FPS ({less:.1} % less) at encoder speed {preset}; its longest waits are {:.1} ms, without Kairos {:.1}", sum[1], sum[0], sum[3], sum[2]));
+        r.check(less < 8.0, format!("a game at the card's limit runs at {:.0} instead of {:.0} FPS ({less:.1} % less) at encoder speed {preset}, held back {ease} of 2, the card {} % busy; its longest waits are {:.1} ms, without Kairos {:.1}", sum[1], sum[0], busy.map_or("?".into(), |b| b.to_string()), sum[3], sum[2]));
     }
     Ok(())
 }
 fn desktop(r: &mut Report, mut s: Settings, seconds: u32, folder: &Path) -> Result<(), String> {
     s.replay.enabled = true;
     s.replay.seconds = s.replay.seconds.max(seconds + 5);
-    let v = s.video.clone();
+    let v = s.video.recorded();
     let screen = screen_of(&s)?;
     let size = pipeline::size_of(&v, &s.camera, screen.size());
     let rate = pipeline::rate(&v, size);
@@ -472,6 +479,20 @@ fn desktop(r: &mut Report, mut s: Settings, seconds: u32, folder: &Path) -> Resu
                 let asked = Asked { codec: v.codec.into(), size, fps: v.fps, rate, still: true };
                 r.line("-- paused.mp4: a pause leaves no hole");
                 if let Err(e) = check(r, &paused, &asked, 4.0, 0.5) { r.check(false, e); }
+            }
+        }
+        Err(e) => r.check(false, e),
+    }
+    // Every step back and forth inside one file: its rate and its pictures' places must not change.
+    let eased = folder.join("eased.mp4");
+    match x.record(&eased) {
+        Ok(recorded) => {
+            for step in [1, 2, 0, 2, 0] { sleep(1.5); x.p.ease(step); }
+            sleep(1.5);
+            if x.stop(r, recorded) {
+                let asked = Asked { codec: v.codec.into(), size, fps: v.fps, rate, still: true };
+                r.line("-- eased.mp4: holding back and coming again leaves no trace but softer pictures");
+                if let Err(e) = check(r, &eased, &asked, 9.0, 0.5) { r.check(false, e); }
             }
         }
         Err(e) => r.check(false, e),

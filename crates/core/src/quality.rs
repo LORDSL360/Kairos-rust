@@ -43,12 +43,17 @@ fn even(n: u32) -> u32 { (n & !1).max(2) }
 pub fn resolutions(src_h: u32) -> Vec<OutputResolution> {
     std::iter::once(OutputResolution::Native).chain(HEIGHTS.iter().filter(|x| x.1 < src_h).map(|x| x.0)).collect()
 }
-/// What an encoder takes: the cards' H.264 is 4096 wide at most (a 32:9 screen at 1440p is wider); a processor does
-/// 1080p at 30 so a game keeps running beside it.
-pub fn limit(codec: VideoCodec, software: bool, (w, h): (u32, u32), fps: u32) -> ((u32, u32), u32) {
-    let fit = |w: u32, h: u32, k: f64| (even((w as f64 * k).round() as u32), even((h as f64 * k).round() as u32));
-    let size = if software && h > 1080 { fit(w, h, 1080.0 / h as f64) } else if codec == VideoCodec::H264 && w > 4096 { fit(w, h, 4096.0 / w as f64) } else { (w, h) };
-    (size, if software { fps.min(30) } else { fps })
+
+impl crate::settings::Video {
+    /// What is recorded of these settings: on the CPU H.264, at 1080p and 30 at most, so a game keeps running beside it.
+    pub fn recorded(&self) -> crate::settings::Video {
+        let mut v = self.clone();
+        if v.on_cpu {
+            (v.codec, v.hdr, v.fps) = (VideoCodec::H264, false, v.fps.min(30));
+            if v.resolution != OutputResolution::P720 { v.resolution = OutputResolution::P1080; }
+        }
+        v
+    }
 }
 
 /// The codecs in the order to try them on one card: the chosen one, then H.264 (it plays everywhere), HEVC, AV1.
@@ -102,8 +107,8 @@ mod tests {
         assert_eq!(output_size(P1080, 3440, 1440), (2580, 1080));
         assert_eq!(output_size(Native, 1367, 769), (1366, 768));
         assert_eq!(resolutions(1440), [Native, P1080, P720]);
-        assert_eq!(limit(H264, false, (5120, 1440), 60), ((4096, 1152), 60));
-        assert_eq!(limit(H264, true, (2560, 1440), 60), ((1920, 1080), 30));
+        let v = crate::settings::Video { on_cpu: true, codec: VideoCodec::Av1, hdr: true, fps: 144, resolution: OutputResolution::Native, ..Default::default() }.recorded();
+        assert_eq!((v.codec, v.hdr, v.fps, output_size(v.resolution, 2560, 1440), output_size(v.resolution, 1280, 720)), (H264, false, 30, (1920, 1080), (1280, 720)));
         assert_eq!(order(Hevc), [Hevc, H264, Av1]);
     }
     #[test]

@@ -72,7 +72,8 @@ pub struct Status {
     pub last_shot: Option<String>,
     /// The trouble now, in the user's language.
     pub error: Option<String>,
-    /// Where it is put right: "capture", "quality", "folder" (choose another clips folder) or "".
+    /// Where it is put right: "capture", "quality", "folder" (choose another clips folder), "audio", "cpu" (offer
+    /// to record on the CPU) or "".
     pub error_fix: String,
     pub clips_folder: String,
     pub camera_on: bool,
@@ -110,6 +111,10 @@ pub struct Caps {
     pub mics: Vec<Named>,
     pub speakers: Vec<Named>,
     pub cameras: Vec<Named>,
+    /// What "Default" means now: the playback device, and the microphone that is opened; the Bluetooth headsets' call microphones.
+    pub default_speaker: String,
+    pub default_mic: String,
+    pub hands_free: Vec<String>,
     /// Hardware encoders that start on this PC: "h264", "hevc", "av1".
     pub encoders: Vec<String>,
     pub gpu: String,

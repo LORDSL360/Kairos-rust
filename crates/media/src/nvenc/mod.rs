@@ -43,6 +43,9 @@ fn api() -> Result<&'static Api> {
     let a = load()?;
     Ok(API.get_or_init(|| a))
 }
+/// NVIDIA's driver said it knows no NVENC new enough.
+pub fn driver_too_old() -> bool { TOO_OLD.load(Relaxed) }
+static TOO_OLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 fn load() -> Result<Api> {
     unsafe {
         let m = LoadLibraryExW(w!("nvEncodeAPI64.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).inspect_err(|e| info!("NVENC: nvEncodeAPI64.dll: {e}"))?;
@@ -52,6 +55,7 @@ fn load() -> Result<Api> {
         let mut v = 0;
         ok("NvEncodeAPIGetMaxSupportedVersion", newest(&mut v))?;
         info!("NVENC: the driver knows version {}.{}", v >> 4, v & 15);
+        TOO_OLD.store(v < NEEDED, Relaxed);
         if v < NEEDED { return Err(because(E_NOTIMPL, &format!("the driver's NVENC is {}.{}, 12.1 is needed", v >> 4, v & 15))); }
         let mut list: NV_ENCODE_API_FUNCTION_LIST = std::mem::zeroed();
         list.version = NV_ENCODE_API_FUNCTION_LIST_VER;
@@ -336,7 +340,7 @@ struct Inside { n: u64, slot: i64, known: usize, _picture: Picture }
 const KNOWN: usize = 32;
 
 /// Everything `submit`'s side needs; one user at a time.
-struct Feed { picture: Box<NV_ENC_PIC_PARAMS>, init: Box<NV_ENC_INITIALIZE_PARAMS>, config: Box<NV_ENC_CONFIG>, known: Vec<Option<Known>>, inside: VecDeque<Inside>, /** It takes no other numbers while it runs. */ fixed: bool }
+struct Feed { picture: Box<NV_ENC_PIC_PARAMS>, init: Box<NV_ENC_INITIALIZE_PARAMS>, config: Box<NV_ENC_CONFIG>, known: Vec<Option<Known>>, inside: VecDeque<Inside>, /** It takes no other numbers while it runs. */ fixed: bool, /** What it was opened with, while it works the fast way. */ full: Option<(GUID, u32, u32)> }
 // Only used under its lock.
 unsafe impl Send for Feed {}
 impl Feed {
@@ -402,7 +406,7 @@ struct State {
     draining: bool, flushed: bool, stop: bool,
     grid: Grid,
     /// The numbers in use, and those the driver has still to be told.
-    asked: RateMode, rate: Option<RateMode>,
+    asked: RateMode, rate: Option<RateMode>, light: Option<bool>,
     /// The average asked of the encoder, trimmed so that the measured one is right.
     kbps: Option<u32>,
     ended: Option<Result<()>>,
@@ -442,8 +446,8 @@ impl Direct {
         let room = session.outputs.len();
         let inner = Arc::new(Inner {
             b, vbv: config.rcParams.vbvBufferSize != 0, session, wake: unsafe { CreateEventW(None, false, false, None)? }, key: AtomicBool::new(false), changed: Condvar::new(), gpu: gpu.clone(),
-            feed: Mutex::new(Feed { picture: NV_ENC_PIC_PARAMS::boxed(), init, config, known: Vec::with_capacity(16), inside: VecDeque::with_capacity(room + b as usize + 1), fixed: false }),
-            state: Mutex::new(State { queue: VecDeque::with_capacity(WAITING), sent: VecDeque::with_capacity(room + 1), submitted: 0, done: 0, draining: false, flushed: false, stop: false, grid: Grid::new(c.fps), asked: c.rate, rate: None, kbps: None, ended: None, gone: false, used: None, alive: Instant::now() }),
+            feed: Mutex::new(Feed { picture: NV_ENC_PIC_PARAMS::boxed(), init, config, known: Vec::with_capacity(16), inside: VecDeque::with_capacity(room + b as usize + 1), fixed: false, full: None }),
+            state: Mutex::new(State { queue: VecDeque::with_capacity(WAITING), sent: VecDeque::with_capacity(room + 1), submitted: 0, done: 0, draining: false, flushed: false, stop: false, grid: Grid::new(c.fps), asked: c.rate, rate: None, light: None, kbps: None, ended: None, gone: false, used: None, alive: Instant::now() }),
             c: c.clone(),
         });
         let Some(on_packet) = out.take() else { return Err(E_INVALIDARG.into()) };
@@ -472,6 +476,7 @@ impl Direct {
     }
     pub fn fill_every_hole(&self) { lock(&self.inner.state).grid.fill_all(); }
     pub fn request_key(&self) { self.inner.key.store(true, Relaxed); }
+    pub fn lighten(&self, on: bool) { lock(&self.inner.state).light = Some(on); }
     pub fn set_rate(&self, rate: RateMode) {
         if std::mem::discriminant(&rate) == std::mem::discriminant(&self.inner.c.rate) { let mut s = lock(&self.inner.state); (s.asked, s.rate) = (rate, Some(rate)); }
     }
@@ -566,7 +571,8 @@ impl Inner {
     }
     /// One picture into the driver. Ok(false): it is busy; what is under way brings the next try.
     fn encode(&self, f: &mut Feed, picture: Picture, slot: i64, key: bool) -> Result<bool> {
-        let (n, rate, kbps) = { let mut s = lock(&self.state); (s.submitted, s.rate.take(), s.kbps.take()) };
+        let (n, rate, kbps, light) = { let mut s = lock(&self.state); (s.submitted, s.rate.take(), s.kbps.take(), s.light.take()) };
+        if let Some(on) = light { self.lighten(f, on); }
         if let Some(rate) = kbps.map(|kbps| RateMode::Bitrate { kbps }).or(rate) { self.reconfigure(f, rate); }
         let known = f.map(&self.session, &self.c, &picture, n)?;
         f.inside.push_back(Inside { n, slot, known, _picture: picture });
@@ -600,14 +606,32 @@ impl Inner {
         (p.encodePicFlags, p.completionEvent) = (NV_ENC_PIC_FLAG_EOS, self.session.flushed.0);
         match self.session.call(self.session.api.0.nvEncEncodePicture, &mut *p) { NV_ENC_ERR_NEED_MORE_INPUT => Ok(()), s => self.session.told("EncodePicture (the end)", s) }
     }
+    /// One pass, no help from the game's cores and the fastest preset; or what it was opened with.
+    fn lighten(&self, f: &mut Feed, on: bool) {
+        if on == f.full.is_some() || f.fixed { return; }
+        let rc = &f.config.rcParams;
+        let now = (f.init.presetGUID, rc.multiPass, rc.flags);
+        let to = f.full.take().unwrap_or((PRESETS[0], NV_ENC_MULTI_PASS_DISABLED, now.2 & !(RC_enableAQ | RC_aqStrength)));
+        if on { f.full = Some(now); }
+        // A driver that keeps to its preset still leaves out the second pass.
+        for preset in [to.0, now.0] {
+            (f.init.presetGUID, f.config.rcParams.multiPass, f.config.rcParams.flags) = (preset, to.1, to.2);
+            match self.tell(f) { Ok(()) => { info!("encoder: {}{}", if on { "the fast way" } else { "as chosen again" }, if preset == to.0 { "" } else { ", at the same preset" }); return; } Err(e) => info!("encoder: it does not change its speed so: {e}") }
+        }
+        (f.init.presetGUID, f.config.rcParams.multiPass, f.config.rcParams.flags) = now;
+        f.full = if on { None } else { Some(to) };
+    }
+    fn tell(&self, f: &mut Feed) -> Result<()> {
+        let mut p = NV_ENC_RECONFIGURE_PARAMS::boxed();
+        p.reInitEncodeParams = *f.init;
+        p.reInitEncodeParams.encodeConfig = &mut *f.config;
+        self.session.told("ReconfigureEncoder", self.session.call(self.session.api.0.nvEncReconfigureEncoder, &mut *p))
+    }
     /// Other numbers from the next picture on.
     fn reconfigure(&self, f: &mut Feed, rate: RateMode) {
         if f.fixed { return; }
         set_rate(&mut f.config.rcParams, rate, self.vbv);
-        let mut p = NV_ENC_RECONFIGURE_PARAMS::boxed();
-        p.reInitEncodeParams = *f.init;
-        p.reInitEncodeParams.encodeConfig = &mut *f.config;
-        if let Err(e) = self.session.told("ReconfigureEncoder", self.session.call(self.session.api.0.nvEncReconfigureEncoder, &mut *p)) { warn!("encoder: goes on with the old rate: {e}"); f.fixed = true; }
+        if let Err(e) = self.tell(f) { warn!("encoder: goes on with the old rate: {e}"); f.fixed = true; }
     }
 
     /// The thread: asleep until the next picture's bits are there.

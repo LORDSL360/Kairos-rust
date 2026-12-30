@@ -8,6 +8,7 @@ use crate::sound::{self, Sound};
 use crate::recover::{Note, Notes};
 use crate::store;
 use crate::video::{self, Cmd, Video, Which};
+use std::sync::atomic::Ordering::Relaxed;
 use crate::{camera, perf, shot};
 use kairos_core::quality;
 use kairos_core::mp4::FileMeta;
@@ -71,10 +72,13 @@ pub fn rate(v: &VideoSettings, size: (u32, u32)) -> RateMode {
 /// Seconds between key pictures: what a save starts at.
 const KEY_SECONDS: u32 = 1;
 /// The chosen encoder speed, 1 to 5.
+/// The last start failed at the card's encoder: the CPU could do it, if the user wants that.
+pub static CARD_CANNOT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 fn preset(v: &VideoSettings) -> u8 { v.preset.trim_start_matches(['p', 'P']).parse().unwrap_or(5u8).clamp(1, 5) }
 /// What the encoder is asked for: exactly what was chosen. Only its speed gives way when it does not start so. B pictures only where
 /// the card's own interface has them.
 fn encoders(v: &VideoSettings, size: (u32, u32), hdr: bool) -> Vec<EncoderConfig> {
+    if v.on_cpu { return vec![EncoderConfig { codec: Codec::H264, width: size.0, height: size.1, fps: (v.fps, 1), rate: rate(v, size), gop_frames: KEY_SECONDS * v.fps, b_frames: 0, hdr: false, software: true, speed: 2 }]; }
     let speed = match preset(v) { 0..=2 => 0, 3 | 4 => 1, _ => 2 };
     (0..=speed).rev().map(|speed| EncoderConfig {
         codec: v.codec.into(), width: size.0, height: size.1, fps: (v.fps, 1), rate: rate(v, size),
@@ -97,7 +101,8 @@ impl Pipeline {
         let gpu = Gpu::new(capture::adapter_of(&want.screen.device).as_ref()).map_err(failed)?;
         perf::raise_gpu(&gpu);
         let s = &want.settings;
-        let v = &s.video;
+        let v = &s.video.recorded();
+        CARD_CANNOT.store(false, Relaxed);
         let size = size_of(v, &s.camera, want.screen.size());
         // HDR is a matter of HEVC and AV1, and of a screen that shows it.
         let hdr = v.hdr && want.screen.hdr && v.codec != VideoCodec::H264;
@@ -115,12 +120,14 @@ impl Pipeline {
         let (video, started) = Video::start(gpu.clone(), video::Config {
             screen: want.screen.clone(), window: want.window, cursor: s.capture.capture_cursor, colours: want.colours as f32, camera: s.camera.clone(), encoders: encoders(v, size, hdr), preset: preset(v),
             // The camera's file has the camera's own size and rate.
-            camera_file: camera_file.then(|| EncoderConfig { codec: Codec::H264, fps: (v.fps.min(30), 1), rate: RateMode::Quality { cq: 21, max_kbps: 16_000 }, gop_frames: v.fps.min(30), speed: 0, ..Default::default() }),
+            camera_file: camera_file.then(|| EncoderConfig { codec: Codec::H264, fps: (v.fps.min(30), 1), rate: RateMode::Quality { cq: 21, max_kbps: 16_000 }, gop_frames: v.fps.min(30), speed: if v.on_cpu { 2 } else { 0 }, software: v.on_cpu, ..Default::default() }),
         }, Box::new(move |track, which| r.video(track, which == Which::Camera)), Box::new(move |e: Error| {
             if let Some(f) = lost.lock().unwrap_or_else(|e| e.into_inner()).take() { f(e.to_string()); }
         })).map_err(|e| {
             // Nothing else is recorded in its place: the user decides.
             warn!("the encoder did not start: {e}");
+            CARD_CANNOT.store(!v.on_cpu, Relaxed);
+            if gpu.vendor == 0x10DE && !v.on_cpu && kairos_media::driver_too_old() { return text::t("status.nvidiaDriver"); }
             let name = format!("{}{}", Codec::from(v.codec).label(), if hdr { " HDR" } else { "" });
             text::tf("status.encoderCant", &[&name, &shape(size, v.fps)])
         })?;
@@ -218,6 +225,8 @@ impl Pipeline {
         if let Some(s) = &self.sound { s.configure(self.sound_config.clone()); }
     }
     pub fn colours(&mut self, k: f64) { if self.want.colours != k { self.want.colours = k; self.video.send(Cmd::Colours(k as f32)); } }
+    pub fn ease(&self, n: u8) { self.video.send(Cmd::Ease(n)); }
+    pub fn card(&self) -> windows::Win32::Foundation::LUID { self._gpu.luid }
     pub fn shot(&self) -> mpsc::Receiver<Result<shot::Raw>> { let (tx, rx) = mpsc::channel(); self.video.send(Cmd::Shot(tx)); rx }
     pub fn sound(&self) -> Option<&Sound> { self.sound.as_ref() }
     pub fn stats(&self) -> &video::Stats { self.video.stats() }
@@ -227,7 +236,7 @@ impl Pipeline {
     /// Whether other settings need another session; else they are taken over now.
     pub fn apply(&mut self, s: &Settings, voice: bool) -> bool {
         let old = &self.want.settings;
-        let video = |s: &Settings| { let mut v = s.video.clone(); v.more = Default::default(); v };
+        let video = |s: &Settings| { let mut v = s.video.clone(); (v.more, v.ease) = Default::default(); v };
         let camera = |s: &Settings| (s.camera.enabled, s.camera.device.clone(), s.camera.layout, s.camera.separate_file);
         let mode = |s: &Settings| (s.capture.mode, s.capture.monitor_id.clone());
         let sound = sound_config(s, voice);

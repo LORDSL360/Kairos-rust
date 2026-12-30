@@ -36,6 +36,22 @@ fn all(e: &IMMDeviceEnumerator, flow: EDataFlow) -> Vec<IMMDevice> {
         (0..c.GetCount().unwrap_or(0)).filter_map(|i| c.Item(i).ok()).collect()
     }
 }
+/// Windows's playback device, the microphone "Default" opens, and the hands-free ones.
+pub fn defaults() -> (String, String, Vec<String>) {
+    let Ok(e) = enumerator() else { return Default::default() };
+    let id = |render| find(&e, "default", render).map(|d| id_of(&d)).unwrap_or_default();
+    (id(true), id(false), all(&e, eCapture).iter().filter(|d| hands_free(d)).map(id_of).collect())
+}
+/// Spatial sound (Windows Sonic, Dolby Atmos, DTS) is on for Windows's playback device: a game hands its surround mix to
+/// Windows, and what Windows gives of that one program is the front left and right only, without the voices in the middle.
+pub fn spatial() -> bool {
+    unsafe {
+        let Ok(d) = enumerator().and_then(|e| e.GetDefaultAudioEndpoint(eRender, eConsole)) else { return false };
+        // It gives objects only while spatial sound is on; over HDMI (9) and S/PDIF (8) a home theatre may be behind it.
+        let objects = d.Activate::<ISpatialAudioClient>(CLSCTX_ALL, None).and_then(|c| c.GetMaxDynamicObjectCount()).unwrap_or(0);
+        objects > 0 && !matches!(property(&d, &PKEY_AudioEndpoint_FormFactor).as_str(), "8" | "9")
+    }
+}
 pub fn list(render: bool) -> Vec<Named> {
     let Ok(e) = enumerator() else { return vec![] };
     all(&e, if render { eRender } else { eCapture }).iter().map(|d| Named { id: id_of(d), name: name_of(d) }).collect()

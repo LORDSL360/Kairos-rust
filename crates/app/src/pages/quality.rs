@@ -24,7 +24,7 @@ struct QualityPage { drives: Vec<Drive>, looking: Task<Vec<Drive>>, memory: (u64
 #[derive(Clone, Debug, PartialEq)]
 pub struct Outcome { pub size: (u32, u32), pub fps: u32, pub codec: VideoCodec, pub hdr: bool, /** The most, or (`average`) what the file comes to. */ pub kbps: u32, pub average: bool, pub sound_kbps: u32 }
 pub fn outcome(s: &Settings, screen: (u32, u32), screen_hdr: bool, preset: QualityPreset) -> Outcome {
-    let v = &s.video;
+    let v = &s.video.recorded();
     let (w, h) = output_size(v.resolution, screen.0.max(2), screen.1.max(2));
     let size = if s.camera.enabled && s.camera.layout == CameraLayout::Vertical { let w = h.min(w).min(1440) & !1; (w, (w as f64 * 16.0 / 9.0).round() as u32 & !1) } else { (w, h) };
     let average = preset == QualityPreset::Custom;
@@ -44,7 +44,8 @@ fn can(encoders: Option<&[String]>, c: VideoCodec) -> bool { encoders.is_none_or
 
 /// What the chosen settings cannot have here, each said plainly. (words, it stops the recording)
 fn troubles(s: &Settings, m: Option<&Monitor>, encoders: Option<&[String]>, o: &Outcome) -> Vec<(String, bool)> {
-    let (v, mut all) = (&s.video, vec![]);
+    let (v, mut all) = (&s.video.recorded(), vec![]);
+    if v.on_cpu { return all; }
     if encoders.is_some_and(|e| e.is_empty()) { all.push((t("quality.noEncoder"), true)); }
     else if !can(encoders, v.codec) { all.push((tf("quality.cannotCodec", &[codec_name(v.codec)]), true)); }
     if v.codec == VideoCodec::H264 && (o.size.0 > 4096 || o.size.1 > 4096) { all.push((tf("quality.tooWide", &[&size_words(o.size.0, o.size.1)]), true)); }
@@ -71,6 +72,7 @@ impl Page for QualityPage {
             let encoders = caps(ctx).map(|c| c.encoders.clone());
             let encoders = encoders.as_deref();
             result(ui, ctx, m.as_ref(), size, hdr, encoders);
+            on_cpu(ui, ctx, encoders);
             presets(ui, ctx, size, hdr);
             self.format(ui, ctx, encoders);
             picture(ui, ctx, m.as_ref(), size);
@@ -95,7 +97,7 @@ fn result(ui: &mut Ui, ctx: &Ctx, m: Option<&Monitor>, size: (u32, u32), hdr: bo
                 ui.row(lay().fit().h(30.0), |ui| { ui.text(Text::new(p.as_str()).size(20.0).bold().color(ink)); });
             }
         });
-        ui.text(Text::new(format!("{} {}", t("quality.exact"), o.minute_words())).size(12.0).muted().wrap());
+        ui.text(Text::new(format!("{} {}", t(if ctx.settings.video.ease && !ctx.settings.video.on_cpu { "quality.exactEase" } else { "quality.exact" }), o.minute_words())).size(12.0).muted().wrap());
     });
     for (words, stops) in &all { ui.key(words, |ui| ui.notice(if *stops { ToastKind::Bad } else { ToastKind::Warning }, words)); }
     // The recorder's own word on it: it could not start so, or goes on as it was until the recording ends.
@@ -103,6 +105,15 @@ fn result(ui: &mut Ui, ctx: &Ctx, m: Option<&Monitor>, size: (u32, u32), hdr: bo
     if let Some(s) = status(ctx) {
         if let Some(e) = s.error.as_ref().filter(|_| s.encoder.is_empty() && !stops) { ui.notice(ToastKind::Bad, e); }
     }
+}
+
+/// The way out for a card that cannot record; not shown to anyone else.
+fn on_cpu(ui: &mut Ui, ctx: &mut Ctx, encoders: Option<&[String]>) {
+    let cannot = encoders.is_some_and(|e| e.is_empty()) || status(ctx).is_some_and(|s| s.error_fix == "cpu");
+    if !cannot && !ctx.settings.video.on_cpu { return; }
+    let mut changed = false;
+    ui.card(|ui| changed = ui.setting_toggle(&t("quality.onCpu"), &t("quality.onCpuTip"), &mut ctx.settings.video.on_cpu).changed);
+    if changed { ctx.saved(); }
 }
 
 fn presets(ui: &mut Ui, ctx: &mut Ctx, size: (u32, u32), hdr: bool) {
@@ -144,7 +155,8 @@ impl QualityPage {
         ui.card(|ui| {
             ui.heading(&t("quality.codec"));
             ui.space(12.0);
-            ui.row(lay().gap(10.0).align(Align::Stretch), |ui| for (c, about) in [(VideoCodec::Av1, "quality.codecAv1Tip"), (VideoCodec::Hevc, "quality.codecHevcTip"), (VideoCodec::H264, "quality.codecH264Tip")] {
+            let cpu = ctx.settings.video.on_cpu;
+            ui.enabled(!cpu, |ui| ui.row(lay().gap(10.0).align(Align::Stretch), |ui| for (c, about) in [(VideoCodec::Av1, "quality.codecAv1Tip"), (VideoCodec::Hevc, "quality.codecHevcTip"), (VideoCodec::H264, "quality.codecH264Tip")] {
                 let (on, able) = (ctx.settings.video.codec == c, can(encoders, c));
                 let r = ui.key(c, |ui| ui.enabled(able, |ui| ui.choice_card(on, lay().grow().gap(4.0), |ui| {
                     ui.row(lay().gap(10.0).min_h(24.0), |ui| {
@@ -154,7 +166,7 @@ impl QualityPage {
                     ui.text(Text::new(if able { t(about) } else { t("quality.cardCannot") }).size(12.0).muted().wrap());
                 })));
                 if r.clicked && !on && able { ctx.settings.video.codec = c; changed = true; }
-            });
+            }));
             if ctx.settings.video.codec == VideoCodec::Av1 {
                 if self.av1.is_none() && !self.av1_look.busy() && !ctx.demo() { self.av1_look = Task::run(&ctx.waker, av1_plays); }
                 if self.av1 == Some(false) {
@@ -168,7 +180,7 @@ impl QualityPage {
             }
             ui.space(8.0);
             ui.divider();
-            changed |= ui.setting_toggle(&t("quality.hdr"), &t("quality.hdrTip"), &mut ctx.settings.video.hdr).changed;
+            changed |= ui.enabled(!cpu, |ui| ui.setting_toggle(&t("quality.hdr"), &t("quality.hdrTip"), &mut ctx.settings.video.hdr).changed);
         });
         if changed { ctx.saved(); }
     }
@@ -270,6 +282,7 @@ fn picture(ui: &mut Ui, ctx: &mut Ctx, m: Option<&Monitor>, size: (u32, u32)) {
             changed |= r.settled();
             ui.row(lay().justify(Justify::Between), |ui| { ui.text(Text::new(t("quality.faster")).size(11.5).muted()); ui.text(Text::new(word.as_str()).size(12.0).medium()); ui.text(Text::new(t("quality.better")).size(11.5).muted()); });
         }));
+        if !v.on_cpu { ui.divider(); changed |= ui.setting_toggle(&t("quality.ease"), &t("quality.easeTip"), &mut v.ease).changed; }
     });
     if changed { ctx.saved(); }
 }

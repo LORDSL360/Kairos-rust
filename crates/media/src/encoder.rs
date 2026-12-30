@@ -139,6 +139,7 @@ struct State {
     /// The WAKE event came through: `submit` leaves all work to the thread.
     wakes: bool,
     grid: Grid,
+    light: Option<bool>,
     rate: Option<RateMode>,
     qp: Option<u32>,
     /// The average asked of the encoder, trimmed so that the measured one is right.
@@ -247,6 +248,8 @@ impl VideoEncoder {
     pub fn request_key(&self) { either!(self, e => e.request_key()) }
     /// Other numbers for the same mode, from the next picture on.
     pub fn set_rate(&self, rate: RateMode) { either!(self, e => e.set_rate(rate)) }
+    /// From the next picture on the fastest way there is, at the same size, rate and quality number; or the chosen one again.
+    pub fn lighten(&self, on: bool) { either!(self, e => e.lighten(on)) }
     /// Encodes what was given, hands out the last packets and stops. Dropping stops at once.
     pub fn finish(self) -> Result<()> { match self.way { Way::Direct(e) => e.finish(), Way::Foundation(e) => e.finish() } }
 }
@@ -270,7 +273,7 @@ impl Foundation {
             let (hardware, refused) = (events.is_some(), props.refused().len());
             let core = Arc::new(Core {
                 gpu, mft, events, props: Mutex::new(Free(props)), provides, out_size, qp,
-                state: Mutex::new(State { queue: VecDeque::with_capacity(WAITING), credits: 0, sent: VecDeque::with_capacity(16), fed: false, draining: false, drain_sent: false, stop: false, wakes: false, grid: Grid::new(config.fps), rate: None, qp: None, kbps: None, ended: None, gone: false, used: None, alive: Instant::now() }),
+                state: Mutex::new(State { queue: VecDeque::with_capacity(WAITING), credits: 0, sent: VecDeque::with_capacity(16), fed: false, draining: false, drain_sent: false, stop: false, wakes: false, grid: Grid::new(config.fps), light: None, rate: None, qp: None, kbps: None, ended: None, gone: false, used: None, alive: Instant::now() }),
                 changed: Condvar::new(), feeding: Mutex::new(()), key: AtomicBool::new(false), refused: AtomicUsize::new(refused), readback: Mutex::default(), config,
             });
             let mut sink = Sink::new(core.clone(), t, on_packet, b_frames);
@@ -319,6 +322,7 @@ impl Foundation {
     }
     fn fill_every_hole(&self) { lock(&self.core.state).grid.fill_all(); }
     fn request_key(&self) { self.core.key.store(true, Relaxed); }
+    fn lighten(&self, on: bool) { lock(&self.core.state).light = Some(on); }
     fn set_rate(&self, rate: RateMode) {
         if std::mem::discriminant(&rate) == std::mem::discriminant(&self.core.config.rate) { lock(&self.core.state).rate = Some(rate); }
     }
@@ -505,10 +509,11 @@ impl Core {
     }
     /// What was asked for since the last picture.
     fn before_picture(&self) {
-        let (rate, qp, kbps) = { let mut s = lock(&self.state); (s.rate.take(), s.qp.take(), s.kbps.take()) };
+        let (light, rate, qp, kbps) = { let mut s = lock(&self.state); (s.light.take(), s.rate.take(), s.qp.take(), s.kbps.take()) };
         let key = self.key.swap(false, Relaxed);
-        if rate.is_none() && qp.is_none() && kbps.is_none() && !key { return; }
+        if light.is_none() && rate.is_none() && qp.is_none() && kbps.is_none() && !key { return; }
         let mut p = lock(&self.props);
+        if let Some(on) = light { p.0.set("QualityVsSpeed", &CODECAPI_AVEncCommonQualityVsSpeed, if on { 100 } else { SPEEDS[self.config.speed.min(2) as usize] }); }
         match rate {
             Some(RateMode::Quality { cq, .. }) => if let Some((_, highest)) = self.qp { set_qp(&mut p.0, scaled_qp(self.config.codec, cq, highest), highest, self.config.codec); },
             Some(RateMode::Bitrate { kbps }) => { p.0.set("MeanBitRate", &CODECAPI_AVEncCommonMeanBitRate, bps(kbps)); }
@@ -840,6 +845,8 @@ fn highest_qp(p: &Props, codec: Codec) -> Option<u32> {
 }
 fn worst_qp(codec: Codec) -> u32 { if codec == Codec::Av1 { 63 } else { 51 } }
 
+/// Media Foundation's number for each speed.
+const SPEEDS: [u32; 3] = [15, 50, 85];
 fn prepare(gpu: &Gpu, c: &EncoderConfig, mft: IMFTransform, control: eAVEncCommonRateControlMode, b_frames: u32) -> Result<Opened> {
     let hardware = !c.software;
     unsafe {
@@ -850,7 +857,7 @@ fn prepare(gpu: &Gpu, c: &EncoderConfig, mft: IMFTransform, control: eAVEncCommo
         let mut p = Props::of(&mft);
         let mut notes = vec![];
         p.set("RateControlMode", &CODECAPI_AVEncCommonRateControlMode, control.0 as u32);
-        p.set("QualityVsSpeed", &CODECAPI_AVEncCommonQualityVsSpeed, [15u32, 50, 85][c.speed.min(2) as usize]);
+        p.set("QualityVsSpeed", &CODECAPI_AVEncCommonQualityVsSpeed, SPEEDS[c.speed.min(2) as usize]);
         let mut highest = highest_qp(&p, c.codec);
         match c.rate {
             RateMode::Quality { cq, max_kbps } => {

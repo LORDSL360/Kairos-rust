@@ -96,6 +96,10 @@ section!(Video {
     custom_cq: u32 = 22,
     custom_mbps: u32 = 40,
     preset: String = "p5".into(),
+    /// The user chose it for a card that cannot record: nothing falls back to it by itself.
+    on_cpu: bool = false,
+    /// Under pressure recording goes easier on the game for as long as it lasts (`lag::Ease`).
+    ease: bool = true,
 });
 section!(Replay {
     enabled: bool = true,
@@ -402,6 +406,8 @@ fn is_full(p: &str) -> bool {
 /// Videos\Kairos, where the original Kairos's clips are too. (Windows's real Videos folder: `kairos_win::videos_folder`,
 /// set at start through KNOWN_VIDEOS.)
 pub static KNOWN_VIDEOS: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+/// Where clips go when neither the chosen folder nor Videos can be written: outside what security programs guard.
+pub fn last_clips() -> PathBuf { PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_else(|| "/".into())).join("Kairos") }
 pub fn default_clips() -> PathBuf {
     KNOWN_VIDEOS.get().cloned().unwrap_or_else(|| PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_else(|| "/".into())).join("Videos")).join("Kairos")
 }

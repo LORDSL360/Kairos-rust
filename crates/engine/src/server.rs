@@ -28,10 +28,11 @@ fn answer(bus: &Bus, r: Request) -> Reply {
 fn caps() -> Caps {
     let screens = displays::all();
     let (encoders, gpu) = encoders(screens.iter().find(|s| s.primary).map_or("", |s| &s.device));
+    let (default_speaker, default_mic, hands_free) = sound::devices::defaults();
     Caps {
         monitors: screens.into_iter().map(|s| { let (width, height) = s.size(); Monitor { id: s.id, name: s.name, width, height, hz: s.hz, primary: s.primary, hdr: s.hdr } }).collect(),
         windows: games::windows().into_iter().map(|a| Named { id: format!("{}:{}:{}.exe", a.title.replace(':', "#3A"), a.class.replace(':', "#3A"), a.exe), name: if a.title.is_empty() { a.exe } else { a.title } }).collect(),
-        mics: sound::devices::list(false), speakers: sound::devices::list(true), cameras: camera::list(), encoders, gpu, audio_apps: playing(),
+        mics: sound::devices::list(false), speakers: sound::devices::list(true), cameras: camera::list(), default_speaker, default_mic, hands_free, encoders, gpu, audio_apps: playing(),
     }
 }
 /// The card's formats. Asked of the driver once a run: it takes a device.

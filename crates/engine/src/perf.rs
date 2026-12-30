@@ -63,6 +63,28 @@ pub fn hardware_scheduling(luid: LUID) -> bool {
     }
 }
 
+/// How busy a card is, from two looks: the share of the time its busiest engine worked, as Task Manager shows it.
+pub struct CardMeter { luid: LUID, nodes: Vec<i64>, at: i64 }
+impl CardMeter {
+    pub fn new(luid: LUID) -> CardMeter { CardMeter { luid, nodes: vec![], at: 0 } }
+    /// 0 to 100; None: the first look, or Windows does not say.
+    pub fn read(&mut self) -> Option<u32> {
+        use windows::Wdk::Graphics::Direct3D::*;
+        let ask = |kind, node: u32| {
+            let mut q = D3DKMT_QUERYSTATISTICS { Type: kind, AdapterLuid: self.luid, ..Default::default() };
+            q.Anonymous.QueryNode = D3DKMT_QUERYSTATISTICS_QUERY_NODE { NodeId: node };
+            // Its result comes back in the same place.
+            (unsafe { D3DKMTQueryStatistics(std::hint::black_box(&mut q)) }.0 >= 0).then_some(q)
+        };
+        let nodes = unsafe { ask(D3DKMT_QUERYSTATISTICS_ADAPTER, 0)?.QueryResult.AdapterInformation.NodeCount }.min(64);
+        let now = kairos_win::now();
+        let all: Vec<i64> = (0..nodes).map(|n| ask(D3DKMT_QUERYSTATISTICS_NODE, n).map_or(0, |q| unsafe { q.QueryResult.NodeInformation.GlobalInformation.RunningTime })).collect();
+        let (before, then) = (std::mem::replace(&mut self.nodes, all), std::mem::replace(&mut self.at, now));
+        if before.len() != self.nodes.len() || before.is_empty() || now - then < 1_000_000 { return None; }
+        self.nodes.iter().zip(&before).map(|(a, b)| ((a - b).max(0) as f64 * 100.0 / (now - then) as f64).round().min(100.0) as u32).max()
+    }
+}
+
 /// Gives Windows back the memory of the start or of a session that ended: the heaps' reserves, then every page nobody uses now.
 pub fn trim() {
     use windows::Win32::System::Memory::{HeapOptimizeResources, HeapSetInformation};

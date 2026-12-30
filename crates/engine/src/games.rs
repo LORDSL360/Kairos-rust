@@ -129,7 +129,7 @@ fn folder_name(a: &App, kind: Kind) -> String {
     names::folder_for(&names::App { exe: &a.exe, path, product: product.as_deref(), title: Some(&a.title).filter(|t| !t.is_empty()).map(|t| t.as_str()) })
 }
 /// The product name in a program's version information, else its description.
-fn product(p: &Path) -> Option<String> {
+pub fn product(p: &Path) -> Option<String> {
     unsafe {
         let p = wide(p);
         let size = GetFileVersionInfoSizeW(PCWSTR(p.as_ptr()), None);

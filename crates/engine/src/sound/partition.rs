@@ -30,11 +30,7 @@ pub struct Input<'a> {
     pub own_name: &'a str,
 }
 
-/// Sound mixers whose program plays every app again (or their devices' sound): recorded from the apps themselves instead.
-pub fn is_mixer(name: &str) -> bool {
-    let n: String = name.chars().filter(|c| !matches!(c, ' ' | '.' | '-' | '_')).collect::<String>().to_lowercase();
-    ["steelseriessonar", "goxlr", "wavelink", "mixline", "voicemeeter", "nvidiabroadcast"].iter().any(|m| n.contains(m))
-}
+pub use kairos_core::mixers::is_program as is_mixer;
 
 /// Windows's own and game libraries: their tree holds far more than the game.
 const NEVER_LAUNCHERS: [&str; 27] = [

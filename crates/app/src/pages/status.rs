@@ -282,7 +282,7 @@ fn numbers(ui: &mut Ui, ctx: &Ctx) {
 
 /// What needs the user, each with the way out of it.
 fn notices(ui: &mut Ui, ctx: &mut Ctx) {
-    enum Fix { Go(PageId), Folder, None }
+    enum Fix { Go(PageId), Folder, Cpu, None }
     let mut all: Vec<(ToastKind, String, String, Fix)> = vec![];
     if ctx.engine.original_runs() { all.push((ToastKind::Warning, t("status.originalRuns"), t("status.changeKeys"), Fix::Go(PageId::Hotkeys))); }
     if let Some(s) = ctx.engine.status() {
@@ -291,6 +291,8 @@ fn notices(ui: &mut Ui, ctx: &mut Ctx) {
                 "capture" => (t("nav.capture"), Fix::Go(PageId::Capture)),
                 "quality" => (t("nav.quality"), Fix::Go(PageId::Quality)),
                 "folder" => (t("status.chooseFolder"), Fix::Folder),
+                "audio" => (t("nav.audio"), Fix::Go(PageId::Audio)),
+                "cpu" => (t("quality.onCpu"), Fix::Cpu),
                 _ => (String::new(), Fix::None),
             };
             all.push((ToastKind::Warning, e.clone(), words, fix));
@@ -304,7 +306,7 @@ fn notices(ui: &mut Ui, ctx: &mut Ctx) {
         ui.key(n, |ui| ui.row(lay().min_h(48.0).pads(16.0, 7.0, 8.0, 7.0).gap(12.0).radius(18.0).bg(ink.fade(0.12)), |ui| {
             ui.icon(icon, 20.0, ink);
             ui.text_in(Text::new(&words).wrap(), lay().grow());
-            if !button.is_empty() && Button::new(&button).small().show(ui).clicked { match fix { Fix::Go(p) => ctx.go(p), Fix::Folder => choose_folder(ui, ctx), Fix::None => {} } }
+            if !button.is_empty() && Button::new(&button).small().show(ui).clicked { match fix { Fix::Go(p) => ctx.go(p), Fix::Folder => choose_folder(ui, ctx), Fix::Cpu => { ctx.settings.video.on_cpu = true; ctx.saved(); } Fix::None => {} } }
         }));
     }
     let mut picking = ctx.take::<Picking>();

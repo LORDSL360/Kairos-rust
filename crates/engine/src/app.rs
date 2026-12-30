@@ -8,7 +8,7 @@ use crate::replay::{Job, Saved};
 use crate::sound::Sound;
 use crate::toast::{self, Icon};
 use crate::tray::{self, Item, Tray};
-use crate::{chime, displays, lag, perf, shot, trail};
+use crate::{chime, displays, lag, perf, shot, tips, trail};
 use kairos_core::ipc::*;
 use kairos_core::library::{self, Kind};
 use kairos_core::marks::{Marks, PathList};
@@ -49,6 +49,9 @@ const TROPHY: usize = 7;
 const TROPHY_CLIP: usize = 8;
 /// Events that came while the app was at work inside a call.
 const DRAIN: usize = 9;
+/// The next look for a newer Kairos.
+const UPDATE: usize = 11;
+const UPDATE_MS: u32 = 6 * 3600 * 1000;
 /// The PC has been locked for a while.
 const LOCKED: usize = 10;
 /// A lock shorter than this keeps the replay, as leaving a game for as long does.
@@ -67,6 +70,7 @@ pub enum Event {
     Saved(Result<Saved, String>, String, bool),
     /// The last run's replay, which ended without closing it, was looked at.
     Recovered(Option<(Saved, String)>),
+    Tip(Tip),
     Recorded(Done),
     Shot(Result<PathBuf, String>, String, bool),
     Action(String),
@@ -76,6 +80,8 @@ pub enum Event {
     Colours(f64),
     Ask(Request, mpsc::Sender<Reply>),
 }
+/// Said once, when no game is in front.
+pub enum Tip { Recorder(tips::Recorder), Update(String) }
 /// Hands events to the main thread from any other.
 #[derive(Clone)]
 pub struct Bus { to: mpsc::Sender<Event>, window: isize }
@@ -98,6 +104,9 @@ struct App {
     error: Option<String>, retry: Ticks, failures: u32, again: bool,
     saving: bool, record: Record, marks: Vec<Ticks>, last_clip: Option<PathBuf>, last_shot: Option<PathBuf>, pointer: Vec<(f64, f32, f32)>, undo: Option<PathBuf>, flash: bool,
     listener: Option<Sound>, asked_levels: Ticks, awake: bool, typing: bool, guard: lag::Guard, told_behind: bool, low_disk: Ticks, stopped_pictures: u32, folder_note: Option<String>, trimmed: bool, settings_wait: bool,
+    /// `alone`: since when the replay runs, for the one look at who else records (then 0). `spatial`: spatial sound is on; when it was looked at.
+    ease: lag::Ease, card: Option<perf::CardMeter>,
+    tips: Vec<Tip>, alone: Option<Ticks>, spatial: Arc<AtomicBool>, spatial_look: Ticks,
 }
 /// The full recording: asked for (the encoder's first picture is waited for), running, or ending.
 enum Record { No, Asked(Ticks), On { name: String, path: PathBuf, since: Ticks, paused: bool }, Ending { name: String, path: PathBuf } }
@@ -215,7 +224,7 @@ impl App {
             window, hotkeys: Hotkeys::new(window, move |a| b.send(Event::Action(a))), tray: Tray::new(window), bus, events, settings, engine: Engine::Off, number: 0, games: Games::new(), looks: 0,
             voice: Arc::new(voice), vibrance: None, colours: false, trophies: None, cards: Default::default(), paused, asleep: false, locked: false, locked_long: false, gone: false, leaving: None, error: None, retry: 0, failures: 0, again: false, saving: false,
             record: if record { Record::Asked(now()) } else { Record::No }, marks: vec![], last_clip: None, last_shot: None, pointer: vec![], undo: None, flash: false, listener: None, asked_levels: 0, awake: false, typing: false,
-            guard: Default::default(), told_behind: false, low_disk: 0, stopped_pictures: 0, folder_note: None, trimmed: false, settings_wait: false,
+            guard: Default::default(), told_behind: false, low_disk: 0, stopped_pictures: 0, folder_note: None, trimmed: false, settings_wait: false, ease: Default::default(), card: None, tips: vec![], alone: None, spatial: Default::default(), spatial_look: 0,
         }
     }
     fn timer_in(&self, id: usize, ms: u32) { unsafe { SetCoalescableTimer(Some(self.window), id, ms, None, if ms > 1000 { ms / 5 } else { 0 }); } }
@@ -245,6 +254,7 @@ impl App {
         let filters = self.settings.filters.clone();
         if !filters.games.is_empty() || !filters.leftovers.is_empty() { behind(move || kairos_gaming::filters::repair(&filters)); }
         self.last_clip = None;
+        self.timer_in(UPDATE, 90_000);
         self.front_changed();
         self.update();
     }
@@ -308,6 +318,7 @@ impl App {
         self.again = false;
         self.guard.reset();
         self.told_behind = false;
+        (self.ease, self.card) = Default::default();
         if !new { spawn("Close", move || { drop(old); bus.send(Event::Closed(n)); }); return; }
         // Only one capture of the microphone at a time.
         self.listener = None;
@@ -359,10 +370,16 @@ impl App {
     /// The clips folder, or Videos\Kairos while that one cannot be written.
     fn clips_folder(&mut self) -> PathBuf {
         let own = self.settings.clips();
-        if usable(&own) { self.folder_note = None; return own; }
-        let other = kairos_core::settings::default_clips();
-        self.folder_note = Some(if usable(&other) { text::tf("status.folderFallback", &[&text::ltr(&other.to_string_lossy())]) } else { text::t("status.folderNone") });
-        other
+        let refused = match usable(&own) { Ok(()) => { self.folder_note = None; return own; } Err(refused) => refused };
+        let other = [kairos_core::settings::default_clips(), kairos_core::settings::last_clips()].into_iter().find(|f| *f != own && usable(f).is_ok());
+        let shown = |p: &Path| text::ltr(&p.to_string_lossy());
+        self.folder_note = Some(match &other {
+            // Windows's guard for the user's folders, or an antivirus's.
+            Some(o) if refused && guarded(&own) => text::tf("status.folderBlocked", &[&shown(&own), &shown(o)]),
+            Some(o) => text::tf("status.folderFallback", &[&shown(o)]),
+            None => text::t("status.folderNone"),
+        });
+        other.unwrap_or(own)
     }
 
     // ------------------------------------------------------------ events
@@ -415,6 +432,7 @@ impl App {
             LISTEN => { self.stop_timer(LISTEN); self.listen(); }
             TYPED => { self.stop_timer(TYPED); self.typing(false); }
             FLASH => { self.stop_timer(FLASH); self.flash = false; self.show(); }
+            UPDATE => { self.timer_in(UPDATE, UPDATE_MS); if self.settings.general.check_updates && !kairos_core::paths::own_data() { let b = self.bus.clone(); behind(move || if tips::due() && let Some(v) = tips::look_for_update() { b.send(Event::Tip(Tip::Update(v))); }); } }
             TROPHY => { self.stop_timer(TROPHY); self.next_card(); }
             TROPHY_CLIP => { self.stop_timer(TROPHY_CLIP); let (quick, seconds) = trophies::clip_of(&self.settings.replay); self.save(if quick { Which::Quick } else { Which::Last(seconds) }, None); }
             hotkeys::TIMER => for a in self.hotkeys.look() { self.action(&a, false); },
@@ -459,6 +477,7 @@ impl App {
             },
             Event::Saved(r, name, voice) => self.saved(r, name, voice),
             Event::Recovered(r) => self.recovered(r),
+            Event::Tip(t) => { self.tips.push(t); self.tell(); }
             Event::Recorded(d) => self.recorded(d),
             Event::Shot(r, name, voice) => self.shot_taken(r, name, voice),
             Event::Action(a) => self.action(&a, false),
@@ -539,15 +558,21 @@ impl App {
         let t = now();
         self.show();
         self.note();
+        self.tell();
+        self.look_around(t);
         let Engine::On(p) = &self.engine else { return };
         let s = p.stats();
         let (due, bad) = (s.due.load(Relaxed), s.late.load(Relaxed) + s.lost.load(Relaxed));
         self.guard.look(t, bad, due);
+        self.go_easy(t);
+        let Engine::On(p) = &self.engine else { return };
         // No picture out of the encoder for ten seconds while it gets them: it hangs.
         let stuck = p.newest() != 0 && t - p.newest() > 10 * SECOND && !self.away() && !self.locked;
         if self.guard.behind_for(t, 60 * SECOND) && !std::mem::replace(&mut self.told_behind, true) {
             warn!("recording cannot keep up: {:.0} % of the pictures", self.guard.share().unwrap_or(0.0) * 100.0);
             toast::show(&text::t("status.error"), &text::t("status.behind"), Icon::Warning);
+            // Another recorder may be the cause.
+            self.look_for_recorder();
         }
         if let Some(e) = p.replay_failed() {
             warn!("replay: {e}");
@@ -675,10 +700,47 @@ impl App {
         let name = self.name(0);
         if let Some((notes, note)) = self.pipeline().and_then(|p| p.note(&name)) { behind(move || notes.write(note)); }
     }
+    /// Under pressure the game goes first; the chosen quality comes back with the end of it.
+    fn go_easy(&mut self, t: Ticks) {
+        let (on, playing) = (self.settings.video.ease && !self.settings.video.on_cpu, self.playing());
+        let Engine::On(p) = &self.engine else { return };
+        // The card is looked at only while it matters.
+        let card = if on && (playing || self.ease.step() > 0) { self.card.get_or_insert_with(|| perf::CardMeter::new(p.card())).read() } else { self.card = None; None };
+        let to = if on { self.ease.look(t, self.guard.share(), card, playing) } else if self.ease.step() > 0 { self.ease = Default::default(); Some(0) } else { None };
+        let Some(n) = to else { return };
+        info!("pressure: step {n} (card {} %, {:.0} % of the pictures late)", card.map_or("?".into(), |c| c.to_string()), self.guard.share().unwrap_or(0.0) * 100.0);
+        p.ease(n);
+        // What was lost before says nothing about now.
+        self.guard.reset();
+    }
+    /// What a user should know once: never over a game.
+    fn tell(&mut self) {
+        if self.tips.is_empty() || self.playing() { return; }
+        match self.tips.remove(0) {
+            Tip::Recorder(r) => { toast::show(&text::t("toast.otherRecorder"), &text::tf("toast.otherRecorderDetail", &[&text::ltr(&r.name)]), Icon::Tip); r.told(); }
+            // An open window shows it itself.
+            Tip::Update(v) => if !kairos_win::is_held(kairos_core::info::UI_MUTEX) {
+                toast::show_file(&text::tf("toast.update", &[&text::ltr(&v)]), &text::t("toast.updateDetail"), Icon::Tip, Some(kairos_core::paths::program().join(kairos_core::info::UI_EXE)));
+                tips::update_told(&v);
+            },
+        }
+    }
+    fn look_for_recorder(&self) { let b = self.bus.clone(); behind(move || if let Some(r) = tips::recorder() { info!("another recorder: {}", r.name); b.send(Event::Tip(Tip::Recorder(r))); }); }
+    /// Now and then while something records: who else does (once, a minute after the start), and whether spatial sound is on.
+    fn look_around(&mut self, t: Ticks) {
+        if !matches!(self.engine, Engine::On(_)) { return; }
+        match self.alone { None => self.alone = Some(t), Some(since) if since != 0 && t - since > 60 * SECOND => { self.alone = Some(0); self.look_for_recorder(); } _ => {} }
+        if t - self.spatial_look < 60 * SECOND && self.spatial_look != 0 { return; }
+        self.spatial_look = t;
+        if !pipeline::sound_config(&self.settings, false).single_programs() { self.spatial.store(false, Relaxed); return; }
+        let s = self.spatial.clone();
+        behind(move || s.store(crate::sound::devices::spatial(), Relaxed));
+    }
+    /// A game, or anything that fills its screen, is in front.
+    fn playing(&self) -> bool { kairos_win::fore::front().is_some_and(|f| f.full_screen && f.class != "Progman" && f.class != "WorkerW" || self.games.now.as_ref().is_some_and(|g| g.pid == f.pid)) }
     /// A card for a file; away from games a click on it opens the file.
     fn toast_file(&self, title: &str, detail: &str, file: &Path) {
-        let front = kairos_win::fore::front();
-        let play = front.is_some_and(|f| f.full_screen && f.class != "Progman" && f.class != "WorkerW" || self.games.now.as_ref().is_some_and(|g| g.pid == f.pid));
+        let play = self.playing();
         toast::show_file(&text::t(title), detail, Icon::Saved, (!play).then(|| file.to_path_buf()));
     }
     /// Kairos's own lists, the pointer's way inside the clip, the folder's limit, and the cloud's copy alone when the user wants that.
@@ -899,7 +961,7 @@ impl App {
     }
     /// The trouble to show, the worst first, and where the window puts it right (`Status::error_fix`).
     fn trouble(&self) -> Option<(String, &'static str)> {
-        if let Some(e) = &self.error { return Some((e.clone(), "quality")); }
+        if let Some(e) = &self.error { return Some((e.clone(), if pipeline::CARD_CANNOT.load(Relaxed) && !self.settings.video.on_cpu { "cpu" } else { "quality" })); }
         let note = self.folder_note.clone().map(|n| (n, "folder"));
         let Some(p) = self.pipeline() else { return note };
         let s = p.stats();
@@ -911,7 +973,7 @@ impl App {
             CaptureMode::Window if p.want().window.is_none() => capture("status.captureGone"),
             CaptureMode::Window if s.window_gone.load(Relaxed) => capture(if p.want().window.is_some_and(|h| unsafe { IsWindow(Some(HWND(h as _))) }.as_bool()) { "status.captureNoPicture" } else { "status.captureGone" }),
             _ => None,
-        })
+        }).or_else(|| self.spatial.load(Relaxed).then(|| (text::t("status.spatialSound"), "audio")))
     }
     fn status(&mut self) -> Status {
         let p = self.pipeline();
@@ -964,7 +1026,7 @@ impl App {
         let line = Item::default;
         let (recording, rec_paused) = match self.record { Record::On { paused, .. } => (true, paused), _ => (false, false) };
         let mut v = vec![];
-        if let Some(u) = update() { v.extend([Item { accent: true, ..item("update", text::tf("tray.update", &[&text::ltr(&u)]), "") }, line()]); }
+        if let Some(u) = tips::update() { v.extend([Item { accent: true, ..item("update", text::tf("tray.update", &[&text::ltr(&u)]), "") }, line()]); }
         v.push(item("save", text::t("tray.save"), &h.save));
         if self.settings.replay.quick_enabled { v.push(item("quick", text::tf("tray.quick", &[&text::duration(self.settings.replay.quick_seconds as u64)]), &h.quick)); }
         v.push(item("screenshot", text::t("tray.screenshot"), &h.screenshot));
@@ -998,12 +1060,6 @@ impl App {
 enum Which { All, Quick, Last(u32) }
 
 fn spawn(name: &str, f: impl FnOnce() + Send + 'static) { if let Err(e) = std::thread::Builder::new().name(name.into()).spawn(f) { warn!("no thread for {name}: {e}"); } }
-/// The newer Kairos the window found the last time it looked, until its card is closed.
-fn update() -> Option<String> {
-    let kept: serde_json::Value = serde_json::from_slice(&std::fs::read(kairos_core::paths::local().join("update.json")).ok()?).ok()?;
-    let v = kept["found"]["version"].as_str()?;
-    (kept["dismissed"] != v && kairos_core::info::newer(v, kairos_core::info::VERSION)).then(|| v.into())
-}
 /// Has Explorer make a file's picture, which it keeps.
 fn thumbnail(file: &Path) {
     unsafe {
@@ -1023,13 +1079,16 @@ fn in_time(f: impl FnOnce() + Send + 'static) {
 static UNDER_WAY: AtomicUsize = AtomicUsize::new(0);
 /// Small file work, behind everything else.
 fn behind(f: impl FnOnce() + Send + 'static) { spawn("Files", move || { perf::background_thread(); kairos_win::com(false); f(); }); }
-fn usable(folder: &Path) -> bool {
-    if folder.as_os_str().is_empty() || std::fs::create_dir_all(folder).is_err() { return false; }
+/// Clips can be written there; else whether Windows refused it.
+fn usable(folder: &Path) -> Result<(), bool> {
+    if folder.as_os_str().is_empty() { return Err(false); }
     let probe = folder.join(format!(".kairos-{}", std::process::id()));
-    let ok = std::fs::write(&probe, b"").is_ok();
+    let r = std::fs::create_dir_all(folder).and_then(|_| std::fs::write(&probe, b""));
     let _ = std::fs::remove_file(probe);
-    ok
+    r.map_err(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
 }
+/// Under the user's own folders, or everyone's: what security programs guard.
+fn guarded(folder: &Path) -> bool { ["USERPROFILE", "PUBLIC"].iter().filter_map(std::env::var_os).chain(kairos_win::videos_folder().map(Into::into)).any(|root| folder.starts_with(root)) }
 /// What a failed write is to the user.
 fn reason(e: &std::io::Error) -> &'static str { if matches!(e.raw_os_error(), Some(112 | 39)) || e.kind() == std::io::ErrorKind::StorageFull { "toast.notSaved.disk" } else { "toast.notSaved.write" } }
 /// The run value. A run with a data folder of its own never touches the installed one's.

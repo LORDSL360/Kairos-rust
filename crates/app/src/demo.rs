@@ -80,13 +80,16 @@ fn pretend(ctx: &mut Ctx, what: &str) {
         "paused" => { s.replay = false; s.paused = true; }
         "waiting" => { s.replay = false; s.waiting_for_game = true; s.encoder.clear(); }
         "trouble" => { (s.error, s.error_fix) = (Some(kairos_core::text::t("status.behind")), "quality".into()); s.keys_taken = vec!["Alt+F8".into()]; }
+        "cpu" => { s.replay = false; s.encoder.clear(); (s.error, s.error_fix) = (Some(kairos_core::text::tf("status.encoderCant", &["H.264", "2560×1440, 60 FPS"])), "cpu".into()); }
         "error" => { s.replay = false; s.error = Some(kairos_core::text::t("status.error")); }
         _ => {}
     }
-    let caps = Caps {
+    let sonar = what.starts_with("sonar");
+    if sonar { ctx.settings.audio.layout = kairos_core::settings::AudioLayout::Together; }
+    let caps = Caps { default_speaker: "s".into(), default_mic: "m".into(), hands_free: if sonar { vec!["m".into()] } else { vec![] },
         monitors: vec![Monitor { id: "a".into(), name: "ASUS VG27AQ".into(), width: 2560, height: 1440, hz: 240, primary: true, hdr: true }, Monitor { id: "b".into(), name: "DELL U2415".into(), width: 1920, height: 1200, hz: 60, primary: false, hdr: false }],
         windows: vec![Named { id: "Northwind:UnrealWindow:Northwind-Win64-Shipping.exe".into(), name: "Northwind".into() }],
-        mics: vec![Named { id: "m".into(), name: "Microphone (HyperX QuadCast)".into() }], speakers: vec![Named { id: "s".into(), name: "Headphones (Realtek Audio)".into() }], cameras: vec![Named { id: "c".into(), name: "Logitech StreamCam".into() }],
+        mics: vec![Named { id: "m".into(), name: "Microphone (HyperX QuadCast)".into() }], speakers: if sonar { vec![Named { id: "s".into(), name: "SteelSeries Sonar - Gaming (SteelSeries Sonar Virtual Audio Device)".into() }, Named { id: "h".into(), name: "Headphones (Arctis Nova 5)".into() }] } else { vec![Named { id: "s".into(), name: "Headphones (Realtek Audio)".into() }] }, cameras: vec![Named { id: "c".into(), name: "Logitech StreamCam".into() }],
         encoders: vec!["h264".into(), "hevc".into(), "av1".into()], gpu: "NVIDIA GeForce RTX 4070 Ti SUPER".into(), audio_apps: vec![Named { id: "Spotify".into(), name: "Spotify".into() }],
     };
     if what == "offline" { ctx.engine.pretend(None, None, None); } else { ctx.engine.pretend(Some(s), Some(caps), Some(Load { cpu: 0.4, memory: 34 << 20, encoder: Some(18.0) })); }

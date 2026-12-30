@@ -77,8 +77,9 @@ fn run(s: &Shared, muxer: Muxer<File>, path: PathBuf, sound: bool) -> Done {
         drop(q);
         for p in &packets { let s = &mut seen[(p.track > 0) as usize]; *s = (*s).max(p.dts + p.duration); }
         if let Some(at) = pause { w.pause(at); }
-        let failed = packets.iter().try_for_each(|p| if stop.is_some_and(|t| w.after(p, t)) { Ok(()) } else { w.packet(p) }).err();
+        // Before the packets: the key picture it asked for may be among them already.
         if let Some(from) = resume { w.resume(from); }
+        let failed = packets.iter().try_for_each(|p| if stop.is_some_and(|t| w.after(p, t)) { Ok(()) } else { w.packet(p) }).err();
         marks.extend(new_marks.iter().filter_map(|&m| w.place(m)));
         s.bytes.store(w.muxer.bytes(), Relaxed);
         s.length.store((w.muxer.seconds() * 1000.0) as u64, Relaxed);

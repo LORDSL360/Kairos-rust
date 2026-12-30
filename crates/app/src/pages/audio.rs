@@ -28,11 +28,7 @@ fn single_apps() -> bool {
     static CAN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *CAN.get_or_init(|| kairos_win::reg::read_string(windows::Win32::System::Registry::HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion", "CurrentBuildNumber").and_then(|b| b.parse::<u32>().ok()).is_none_or(|b| b >= 19041))
 }
-/// Sound mixers that play every app again: left out of "other sounds" until the user puts one back (as `partition::is_mixer`).
-fn is_mixer(name: &str) -> bool {
-    let n: String = name.chars().filter(|c| !matches!(c, ' ' | '.' | '-' | '_')).collect::<String>().to_lowercase();
-    ["steelseriessonar", "goxlr", "wavelink", "mixline", "voicemeeter", "nvidiabroadcast"].iter().any(|m| n.contains(m))
-}
+use kairos_core::mixers::{self, is_program as is_mixer};
 fn icon(k: AudioSourceKind) -> &'static str {
     match k { AudioSourceKind::Game => "game-controller", AudioSourceKind::Discord => "chats-circle", AudioSourceKind::Microphone | AudioSourceKind::Input => "microphone", AudioSourceKind::App => "app-window", _ => "speaker-high" }
 }
@@ -155,6 +151,8 @@ impl AudioPage {
                     });
                     ui.col(lay().pads(34.0, 0.0, 0.0, 0.0), |ui| {
                         if let Some(s) = same { warn_line(ui, &tf("audio.rowSameDevice", &[&s])); }
+                        if r.kind == AudioSourceKind::Microphone { mic_notes(ui, caps, &ctx.settings.audio.mic_device, many && !r.muted); }
+                        if r.kind == AudioSourceKind::Input && many && !r.muted && caps.mics.iter().any(|m| m.id == r.target && mixers::whole_mix(&m.name).is_some()) { warn_line(ui, &tf("audio.rowWholeMix", &[&name(r)])); }
                         if r.kind == AudioSourceKind::App && is_mixer(&r.target) && !r.muted { warn_line(ui, &tf("audio.rowMixerApp", &[&name(r)])); }
                         if self.open.contains(&key) { changed |= more(ui, r, file[n], &mut ctx.settings.audio.mic_device, caps); }
                         if r.kind == AudioSourceKind::OtherSounds { changed |= others(ui, &mut ctx.settings.audio.other_left_out, &mut ctx.settings.audio.other_kept_in, caps); }
@@ -188,6 +186,7 @@ impl AudioPage {
                         ui.setting(&t("audio.volume"), "", |ui| ui.row(lay().w(300.0).gap(10.0), |ui| changed |= self.volume(ui, &mut volume)));
                         let items = devices(all, &device, true);
                         changed |= choose(ui, &t("audio.device"), "", &mut device, &items, 300.0);
+                        if mic { mic_notes(ui, caps, &device, ctx.settings.audio.system); } else if !(ctx.settings.audio.source_audio_only && single_apps()) { note(ui, mixers::speaker_note(&caps.speakers, &device, &caps.default_speaker)); }
                         if mic { changed |= ui.setting_toggle(&t("audio.noise"), &t("audio.noiseTip"), &mut ctx.settings.audio.noise_suppression).changed; }
                     });
                 }
@@ -199,6 +198,16 @@ impl AudioPage {
     }
 }
 
+fn note(ui: &mut Ui, n: Option<mixers::Note>) {
+    if let Some((key, words)) = n { let words: Vec<String> = words.iter().map(|w| ltr(w)).collect(); warn_line(ui, &tf(key, &words.iter().map(String::as_str).collect::<Vec<_>>())); }
+}
+/// A microphone that is a mixer's whole mix `beside` other sound, or a Bluetooth headset's.
+fn mic_notes(ui: &mut Ui, caps: &kairos_core::ipc::Caps, device: &str, beside: bool) {
+    let n = if beside { mixers::mic_note(&caps.mics, device, &caps.default_mic) } else { None };
+    if n.is_some() { return note(ui, n); }
+    let id = if matches!(device, "" | "default") { &caps.default_mic } else { device };
+    if caps.hands_free.iter().any(|h| h == id) && let Some(m) = caps.mics.iter().find(|m| m.id == id) { warn_line(ui, &tf("audio.micBluetooth", &[&ltr(&m.name)])); }
+}
 /// The other row that records the same input device, when both are heard.
 fn twin(rows: &[AudioSource], n: usize, mic: &str) -> Option<String> {
     let device = |r: &AudioSource| match r.kind { AudioSourceKind::Microphone => mic.to_string(), AudioSourceKind::Input => r.target.clone(), _ => String::new() };

@@ -9,7 +9,7 @@ use std::sync::mpsc::{Sender, channel};
 #[derive(Clone, Copy, Default)]
 struct Manners { /** How long a picture takes. */ ms: u64, /** What the card can. */ no_b: bool, no_two_pass: bool, no_10_bit: bool, refuses_all: bool, /** The how manieth call says busy, fails, or never ends. */ busy_at: u64, fail_at: u64, hang_at: u64, wrong_size: bool }
 #[derive(Default)]
-struct Notes { faults: Vec<String>, manners: Manners, /** Of the last session. */ rates: Vec<(u32, u32, u32, u8)>, sessions: u32, open: u32, config: Option<(i32, u32, u32, u32, u32)>, most_known: usize }
+struct Notes { faults: Vec<String>, manners: Manners, /** Of the last session. */ rates: Vec<(u32, u32, u32, u8)>, sessions: u32, open: u32, config: Option<(i32, u32, u32, u32, u32)>, most_known: usize, /** Of each reconfiguration: the preset, the passes, whether the game's cores help. */ speeds: Vec<(GUID, u32, bool)>, keeps_preset: bool }
 static NOTES: Mutex<Option<Notes>> = Mutex::new(None);
 fn notes<R>(f: impl FnOnce(&mut Notes) -> R) -> R { f(lock(&NOTES).get_or_insert_default()) }
 fn hold(ok: bool, what: &str) -> bool { if !ok { notes(|n| n.faults.push(what.into())); } ok }
@@ -103,7 +103,10 @@ unsafe extern "system" fn init(e: *mut c_void, p: *mut NV_ENC_INITIALIZE_PARAMS)
 unsafe extern "system" fn reconfigure(e: *mut c_void, p: *mut NV_ENC_RECONFIGURE_PARAMS) -> S {
     let p = unsafe { &*p };
     if !hold(p.version == 0xf101000c && p.reInitEncodeParams.version == 0xf106000c && p.flags == 0 && card(e).ready, "reconfigure") { return NO; }
-    keep_rate(read_config(&p.reInitEncodeParams));
+    let c = read_config(&p.reInitEncodeParams);
+    let now = (p.reInitEncodeParams.presetGUID, c.rcParams.multiPass, c.rcParams.flags & RC_enableAQ != 0);
+    if notes(|n| { n.speeds.push(now); n.keeps_preset && now.0 == PRESETS[0] }) { return NO; }
+    keep_rate(c);
     0
 }
 unsafe extern "system" fn make(e: *mut c_void, p: *mut NV_ENC_CREATE_BITSTREAM_BUFFER) -> S {
@@ -309,6 +312,30 @@ fn the_rate_is_what_was_chosen() {
     drop(e);
     notes(|n| assert_eq!(n.rates, [(2, 25_000_000, 25_000_000, 0)]));
     r.clean();
+}
+#[test]
+fn it_goes_easy_and_comes_back() {
+    for keeps in [false, true] {
+        let r = Run::new(Manners::default());
+        notes(|n| n.keeps_preset = keeps);
+        let e = r.start(&config(2)).unwrap();
+        e.lighten(false);
+        r.feed(&e, 0..3);
+        e.lighten(true);
+        r.feed(&e, 3..30);
+        std::thread::sleep(Duration::from_millis(500));
+        e.lighten(false);
+        r.feed(&e, 30..33);
+        e.finish().unwrap();
+        notes(|n| {
+            let s = std::mem::take(&mut n.speeds);
+            let (first, last) = (s[0], *s.last().unwrap());
+            assert!(first == (PRESETS[0], NV_ENC_MULTI_PASS_DISABLED, false) && last.0 != PRESETS[0] && last.1 != NV_ENC_MULTI_PASS_DISABLED && last.2, "{s:?}");
+            assert_eq!(s.len(), if keeps { 3 } else { 2 }, "{s:?}");
+            if keeps { assert_eq!(s[1], (last.0, NV_ENC_MULTI_PASS_DISABLED, false)); }
+        });
+        r.clean();
+    }
 }
 #[test]
 fn helpers_may_go_but_size_and_depth_not() {

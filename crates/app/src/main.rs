@@ -24,6 +24,7 @@ fn main() {
     match args.first().map(String::as_str) {
         Some(kairos_gaming::steam::HELPER_FLAG) => std::process::exit(kairos_gaming::steam::helper_main(&args[1..])),
         Some(kairos_captions::WORKER) => { kairos_win::start("captions"); std::process::exit(kairos_captions::worker()) }
+        Some("--look-for-update") => { kairos_win::start("studio"); if kairos_share::update::due() && let Err(e) = kairos_share::update::check().wait() { warn!("update: {e:?}"); } return; }
         Some("--uninstall-cleanup") => { kairos_win::start("studio"); return clean_up(); }
         #[cfg(debug_assertions)]
         Some("--render") => { kairos_win::start("render"); std::process::exit(demo::render(&args[1..])) }

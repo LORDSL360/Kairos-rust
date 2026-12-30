@@ -24,6 +24,7 @@ mod server;
 mod shot;
 mod sound;
 mod store;
+mod tips;
 mod toast;
 mod trail;
 mod tray;
